@@ -19,7 +19,7 @@ summary: Integrate current official main while preserving fork security, desktop
 ## Scope and tracking
 
 Merge official `https://github.com/HJK6/pentacle.git` main at
-`a4c7928e78cff0355a6a94370d217ed104dc5065` into personal-fork main from
+`09a0546788db790cdcc9eb3a3dae904fafa9c670` into personal-fork main from
 `https://github.com/Suyogry/pentacle.git` at
 `b9fce16c013694292b082b9452ee5476fc50d973`. Work in isolated worktree
 `pentacle-upstream-20261121` on `sync/upstream-2026-11-21`; backup ref
@@ -31,6 +31,13 @@ found that official main had advanced from `7eee1de8` to `a4c7928e`; backup ref
 `backup/pre-late-upstream-2026-11-21` pins that accepted intermediate
 candidate. The late delta contains 58 total commits, 43 of them non-merge,
 across 158 files; a merge-tree simulation reports no conflicts.
+After exact candidate `e16462a3` received final QA acceptance, the required
+promotion refetch found a final 10-commit (six non-merge), 29-file official
+delta from `a4c7928e` to `09a05467`. It adds ranked assistant priorities,
+authenticated priority CLI commands, lane activity presentation and the store
+diagnostic race repair; it also removes one accepted quarantine entry. Merge
+simulation against `e16462a3` is conflict-free. Backup ref
+`backup/pre-final-upstream-2026-11-21` pins that accepted candidate.
 
 The separate feature branches remain unchanged: agent-work observability at
 `9b2b0a5faddc342488c10afec1b0d21b3e602c10`, optional code context at
@@ -88,6 +95,13 @@ certification or impossibility of lazy imports.
 - [x] Rerun `git diff --check`, conflict-marker and ancestry checks, dependency
   audits, credential scans and process catalog validation on the expanded
   candidate.
+- [ ] Independent spec QA accepts the final `a4c7928e..09a05467` catch-up and
+  its proportionate validation: every changed/new Python and Node test, the
+  complete Node gate, both builds, focused fork auth/security regressions,
+  quarantine/admission checks, exact changed daemon/store/priority files and a
+  renewed disposable authenticated daemon rehearsal. Reuse the already
+  classified 13,923-case broad result only outside this final delta's changed
+  surfaces; do not claim unexecuted broad coverage.
 - [ ] Independent final QA accepts the frozen integration candidate and cold-
   reads the public setup/security documentation.
 - [ ] Refetch both remotes, fast-forward local main only after acceptance, push
@@ -97,15 +111,13 @@ certification or impossibility of lazy imports.
 
 ## Current checkpoint
 
-Renewed independent spec QA accepted the expanded plan at `ccd29454`. Merge
-commit `8aadca25` contains both that reviewed fork state and official
-`a4c7928e`, with no late textual conflicts. The exact-candidate Node gate,
-618-test changed-Python gate, both builds, focused fork regressions and the
-disposable authenticated daemon rehearsal pass. After correcting a command-line
-marker override, the applicable broad daemon selector contains exactly the same
-217 previously classified failing node IDs as the accepted intermediate and 53
-additional passes from late upstream. No production behavior or test was
-weakened. Next: record final integrity/audit/catalog evidence, freeze the
-evidence commit, obtain new independent exact-candidate final QA, then refetch,
-promote, push and read back continuity. No runtime, credential or installed app
-has changed.
+Exact candidate `e16462a3` received independent final QA acceptance, but the
+required promotion refetch found official main had advanced again to
+`09a05467`. The accepted candidate is pinned at
+`backup/pre-final-upstream-2026-11-21`; your fork remote remains unchanged at
+`b9fce16c`. The final official delta is 10 commits (six non-merge) across 29
+files and merge simulation is conflict-free. Next: independent review of this
+bounded scope, merge it, run every changed test plus complete Node/build,
+focused security/admission and disposable runtime gates, then obtain new exact-
+candidate final QA before another refetch and promotion. No runtime, credential
+or installed app has changed.

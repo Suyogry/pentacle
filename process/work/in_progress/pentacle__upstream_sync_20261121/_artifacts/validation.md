@@ -171,3 +171,15 @@ not broad runtime certification.
 Independent spec QA cycle 1 rejected integration in the live source checkout.
 The sync branch now has a dedicated worktree and the spec requires unchanged
 PID/instance/config readbacks around promotion.
+
+## Final promotion refetch
+
+Independent final QA accepted exact candidate `e16462a3`, but the required
+promotion refetch advanced official main from `a4c7928e` to `09a05467`; fork
+remote main remained `b9fce16c`. The final official range contains 10 commits,
+six non-merge commits and 29 changed files. It touches lane UI, authenticated
+assistant-priority commands, daemon `server.py`, `store.py`, priority modules
+and their tests, and removes one quarantine entry. Merge simulation against the
+accepted candidate reports no conflict. The accepted candidate is pinned at
+`backup/pre-final-upstream-2026-11-21`; promotion remains stopped pending
+renewed bounded validation and exact-candidate final QA.
