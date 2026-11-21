@@ -29,8 +29,8 @@ base is `c7c702d2043d392f6f6a340425265c1dfa79cb27`: 224 upstream-only and 44
 fork-only commits. A final refetch after candidate `b0d118d3` was accepted
 found that official main had advanced from `7eee1de8` to `a4c7928e`; backup ref
 `backup/pre-late-upstream-2026-11-21` pins that accepted intermediate
-candidate. The late delta contains 44 non-merge commits across 158 files and a
-merge-tree simulation reports no conflicts.
+candidate. The late delta contains 58 total commits, 43 of them non-merge,
+across 158 files; a merge-tree simulation reports no conflicts.
 
 The separate feature branches remain unchanged: agent-work observability at
 `9b2b0a5faddc342488c10afec1b0d21b3e602c10`, optional code context at
@@ -46,36 +46,48 @@ authenticated web proxy, Electron isolation and desktop compatibility,
 provider sign-in/limits fixes, dependency upgrades, and private-credential test
 boundaries. Do not promote any feature branch into main.
 
-The merge simulation reports one textual conflict in
+The original merge through `7eee1de8` reported one textual conflict in
 `services/chat-stream-v2/tests/test_exchange_repair_checkpoint.py`. Resolve it
 by retaining the fork's connection/auth fixture behavior and applying
 upstream's non-placeholder report summary. Do not choose an entire side. Verify
 there are no conflict markers or unexpected deletions of protected fork files.
+That conflict is already resolved in intermediate merge `126f8bba`; the late
+`b0d118d3` + `a4c7928e` merge simulation reports no conflicts.
 
 This is a source integration and personal-fork push. PID 805 currently runs the
 daemon directly from the main checkout, so integration and all pre-promotion
 tests stay in the isolated worktree. Record the daemon command, source-tree,
 launch-plist and credential-file metadata as private/preimage evidence. Run an
 authenticated daemon-stats continuity read before and after main promotion;
-the PID, instance identity, launch-plist hash and credential metadata must stay
+  the PID, instance identity, launch-plist hash and credential metadata must stay
 unchanged. Do not restart the daemon or change credentials, service launch
 configuration, installed desktop artifacts, provider accounts, or microphone
 state. Main promotion changes the source files visible to that process, but an
-unchanged PID proves no runtime activation of newly imported code.
+unchanged PID proves process continuity and no restart, not broad runtime
+certification or impossibility of lazy imports.
 
 ## Acceptance and validation
 
-- [x] Independent spec QA accepts the preservation boundaries and validation
-  plan before the merge is finalized.
-- [x] The merge contains both parent histories, resolves the single conflict by
-  contract, preserves protected fork security/desktop behavior, and leaves all
-  feature refs byte-identical.
-- [x] Run conflict-file and affected authentication/mic/desktop/web tests,
-  desktop and web builds, the repository Node gate, and the broad chat-stream
-  daemon suite in an isolated environment. Classify failures against unchanged
-  inputs; do not weaken tests or use automatic dependency fixes.
-- [x] Run `git diff --check`, conflict-marker and ancestry checks, dependency
-  audits, and verify no private credentials or runtime receipts enter the tree.
+- [x] The intermediate `7eee1de8` candidate received independent spec and
+  final QA, retained both histories, resolved its one conflict by contract,
+  preserved protected refs and completed its recorded focused/Node/build,
+  broad-daemon classification, integrity and audit gates.
+- [ ] Renewed independent spec QA accepts the expanded `a4c7928e` scope and
+  validation plan before the late merge is performed.
+- [ ] The final merge contains `a4c7928e`, preserves the intermediate fork
+  security/desktop behavior and leaves all protected feature refs byte-identical.
+- [ ] Run all new/changed Python and Node tests, the complete Node gate, both
+  builds, focused fork security/provider/limits checks and the applicable broad
+  daemon gate on the expanded candidate. Classify failures against unchanged
+  fork or pristine-upstream inputs; do not weaken tests or use automatic fixes.
+- [ ] Run a non-promoting real-adapter rehearsal using a disposable daemon
+  process, scratch store and credential registry, real websocket/CLI clients
+  and bounded cleanup. Prove authenticated stats/ping, anonymous denial,
+  relevant provider/status reads, process exit and removal of only owned
+  temporary resources. Do not reuse the live daemon, credentials or paths.
+- [ ] Rerun `git diff --check`, conflict-marker and ancestry checks, dependency
+  audits, credential scans and process catalog validation on the expanded
+  candidate.
 - [ ] Independent final QA accepts the frozen integration candidate and cold-
   reads the public setup/security documentation.
 - [ ] Refetch both remotes, fast-forward local main only after acceptance, push
@@ -94,6 +106,7 @@ agent-orch reliability code, and coordinated deployment/runtime code; it does
 not change the fork's daemon `server.py`, mic server, Electron `main.js`,
 preload bridge, dependency manifests or lockfile. Validate the expanded scope
 with renewed spec QA, all new/changed Python and Node tests, the complete Node
-gate, desktop/web builds, focused fork security/provider/limits checks,
-integrity scans, and a new exact-candidate final QA. No runtime, credential or
-installed app has changed.
+gate, desktop/web builds, focused fork security/provider/limits checks, the
+broad daemon gate, a disposable real-daemon rehearsal, integrity scans, and a
+new exact-candidate final QA. No runtime, credential or installed app has
+changed.

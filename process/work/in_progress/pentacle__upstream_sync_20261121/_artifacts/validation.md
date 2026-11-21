@@ -95,8 +95,8 @@ production behavior or tests to restore anonymous localhost access.
 
 ## Late upstream expansion
 
-The mandatory final refetch found 44 additional non-merge upstream commits
-between `7eee1de8` and `a4c7928e`, changing 158 files. A merge-tree simulation
+The mandatory final refetch found 58 additional upstream commits, 43 of them
+non-merge, between `7eee1de8` and `a4c7928e`, changing 158 files. A merge-tree simulation
 against `b0d118d3` succeeds without conflicts. The late delta adds next-web
 lane/question views, design-library changes, provider-usage freshness,
 admission/quarantine infrastructure, agent-orch reliability work, and
@@ -104,7 +104,11 @@ coordinated deployment/runtime changes. It does not touch daemon `server.py`,
 the mic server, Electron `main.js`, the preload bridge, `package.json`, or
 `package-lock.json`. The expanded candidate requires renewed spec and final QA,
 all new/changed Python and Node tests, the complete Node gate, both builds,
-focused fork security/provider/limits checks and final integrity/readback gates.
+focused fork security/provider/limits checks, the applicable broad daemon gate,
+a disposable real-daemon rehearsal and final integrity/readback gates. The
+rehearsal must use scratch credentials and paths and must not touch the live
+daemon. Unchanged live PID after promotion establishes continuity/no restart,
+not broad runtime certification.
 
 ## Pre-promotion live continuity preimage
 
