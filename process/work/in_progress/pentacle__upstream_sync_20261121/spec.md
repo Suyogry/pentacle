@@ -61,16 +61,16 @@ unchanged PID proves no runtime activation of newly imported code.
 
 ## Acceptance and validation
 
-- [ ] Independent spec QA accepts the preservation boundaries and validation
+- [x] Independent spec QA accepts the preservation boundaries and validation
   plan before the merge is finalized.
-- [ ] The merge contains both parent histories, resolves the single conflict by
+- [x] The merge contains both parent histories, resolves the single conflict by
   contract, preserves protected fork security/desktop behavior, and leaves all
   feature refs byte-identical.
-- [ ] Run conflict-file and affected authentication/mic/desktop/web tests,
+- [x] Run conflict-file and affected authentication/mic/desktop/web tests,
   desktop and web builds, the repository Node gate, and the broad chat-stream
   daemon suite in an isolated environment. Classify failures against unchanged
   inputs; do not weaken tests or use automatic dependency fixes.
-- [ ] Run `git diff --check`, conflict-marker and ancestry checks, dependency
+- [x] Run `git diff --check`, conflict-marker and ancestry checks, dependency
   audits, and verify no private credentials or runtime receipts enter the tree.
 - [ ] Independent final QA accepts the frozen integration candidate and cold-
   reads the public setup/security documentation.
@@ -81,10 +81,14 @@ unchanged PID proves no runtime activation of newly imported code.
 
 ## Current checkpoint
 
-The first independent spec review rejected use of the live daemon's source
-checkout. Main has been restored to fork main and the sync branch moved to the
-isolated worktree. Both remotes are fetched; the merge simulation auto-merges
-every shared file except the one bounded test conflict described above. An
-authenticated pre-promotion daemon-stats read passed without restart. Next:
-bounded spec re-review, then perform the merge and validate the combined
-contracts in isolation.
+Independent spec QA accepted commit `1278aa6d`. Merge commit `126f8bba` has
+both intended parents and the single conflict was resolved by contract. All
+focused security, mic, desktop, web and conflict tests pass; both builds and
+the complete Node gate pass. The broad daemon run completed with 13,653 passes
+and exposed only failures classified against unchanged inputs: 215 reproduce
+on fork main, two reproduce on pristine official main, and one imported test
+used an invented, unregistered operator credential. That fixture now issues a
+real scratch credential and its whole 98-test file passes. Detailed evidence
+is in `_artifacts/validation.md`. Next: commit the fixture/evidence repair,
+freeze the exact candidate for independent final QA, then refetch, promote and
+push normally if accepted. No runtime, credential or installed app changed.

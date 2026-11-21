@@ -928,14 +928,17 @@ def test_mail_validation_and_disabled(fields):
     exercise(check, packet_mode=True)
 
 
-def test_mail_operator_no_stream_token_through_server_dispatch():
-    from _shared.operator_auth import ConnectionTrust
+def test_mail_operator_no_stream_token_through_server_dispatch(tmp_path):
+    from _shared.operator_auth import ConnectionTrust, OperatorCredentialRegistry
     from test_remote_rpc_admission import Peer
     async def check(rig):
         server = Server(store=rig.store, sessions=rig.h.sessions)
         server.handlers.update(rig.runtime.wire_handlers())
         peer = Peer()
-        server._connection_trust[peer] = ConnectionTrust('v2', 'fixture-mail-credential', 'pentacle-mobile')
+        registry = OperatorCredentialRegistry(tmp_path / 'operator-credentials.json')
+        credential_id, _ = registry.issue('pentacle-mobile', label='external mail fixture')
+        server.operator_credential_registry = registry
+        server._connection_trust[peer] = ConnectionTrust('v2', credential_id, 'pentacle-mobile')
         frames = await server._dispatch(json.dumps({'type':'external_work.mail', 'request_id':'mail-dispatch',
             'tag':'dispatch', 'mail_id':'fixture-id', 'at':int(T0)}), websocket=peer)
         assert frames[0]['type'] == 'external_work.mail.ok', frames

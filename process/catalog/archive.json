@@ -1,5 +1,26 @@
 [
   {
+    "id": "spec_claude_callback_compat_20261112",
+    "path": "work/completed/pentacle__claude_callback_compat_20261112/spec.md",
+    "title": "Qualify Claude callback sign-in with the real CLI",
+    "type": "spec",
+    "canonical": false,
+    "updated_at": "2026-11-12",
+    "source_path": "work/completed/pentacle__claude_callback_compat_20261112/spec.md",
+    "tags": [
+      "authentication",
+      "compatibility"
+    ],
+    "summary": "Reproduce the reported Claude 2.1.318 browser handoff failure and qualify a bounded repair.",
+    "related": [
+      "work_claude_callback_compat_20261112"
+    ],
+    "status": "completed",
+    "machine": "local",
+    "owner": "maintainer",
+    "completed_at": "2026-11-12"
+  },
+  {
     "id": "spec_daemon_auth",
     "path": "work/completed/pentacle__daemon_auth/spec.md",
     "title": "Require credentials for local daemon clients",
@@ -290,6 +311,27 @@
     "machine": "local",
     "owner": "maintainer",
     "completed_at": "2026-10-27"
+  },
+  {
+    "id": "work_claude_callback_compat_20261112",
+    "path": "work/completed/pentacle__claude_callback_compat_20261112/summary.md",
+    "title": "Qualify Claude callback sign-in with the real CLI",
+    "type": "work",
+    "canonical": false,
+    "updated_at": "2026-11-12",
+    "source_path": "work/completed/pentacle__claude_callback_compat_20261112/summary.md",
+    "tags": [
+      "authentication",
+      "compatibility"
+    ],
+    "summary": "Reproduce the reported Claude 2.1.318 browser handoff failure and qualify a bounded repair.",
+    "related": [
+      "spec_claude_callback_compat_20261112"
+    ],
+    "status": "completed",
+    "machine": "local",
+    "owner": "maintainer",
+    "completed_at": "2026-11-12"
   },
   {
     "id": "work_daemon_auth",

@@ -16,12 +16,15 @@ summary: Integrate current official main while preserving fork security, desktop
 
 # Upstream integration checkpoint
 
-Official main `7eee1de8` is fetched and compared with personal-fork main
-`b9fce16c`. Independent spec QA found that the daemon runs source from the main
-checkout, so main was restored and the sync branch moved to the isolated
-`pentacle-upstream-20261121` worktree. The backup ref and live source/config
-preimages are recorded, and an authenticated pre-promotion daemon-stats read
-passed without restart. A merge simulation found one bounded test conflict; all
-other shared files merge automatically. Next: bounded spec re-review,
-contract-based conflict resolution, validation, and normal fork-main promotion.
-No runtime, credential, installed app, or feature branch has been changed.
+Official main `7eee1de8` is merged with personal-fork main `b9fce16c` in the
+isolated `pentacle-upstream-20261121` worktree. Merge commit `126f8bba` retains
+both histories and resolves the one predicted test conflict by preserving the
+fork's authenticated connection behavior plus upstream's real report summary.
+Focused security, mic, desktop, web and conflict tests pass, both builds pass,
+and the full Node gate passes. Broad daemon failures were compared against the
+unchanged fork and official upstream; the only integration-specific issue was
+an imported test that invented an unregistered operator credential. Its
+scratch fixture now issues a real credential and the complete affected file
+passes. The live daemon, credentials, installed app and protected feature refs
+remain unchanged. Next: independent final QA, refetch, normal main promotion,
+push and continuity readback.

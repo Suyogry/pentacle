@@ -1,12 +1,89 @@
 # Upstream integration validation
 
-Candidate: pending.
+Merge commit before the test-fixture/evidence repair:
+`126f8bba24d120e018105d02b7b9f516b0e43cc2`.
+
+The final candidate SHA is frozen explicitly when independent final QA is
+dispatched; this file is part of that candidate.
 
 Preimage fork main: `b9fce16c013694292b082b9452ee5476fc50d973`
 
 Official main: `7eee1de89f3c8a8e52fd637445e6a95c984fc1de`
 
-Validation evidence will be recorded after the merge candidate is frozen.
+## Merge and isolation
+
+- Independent spec QA accepted exact spec commit
+  `1278aa6deaa9f790e2d58241544e4997ecda2a8c` after the live-checkout
+  isolation repair.
+- Merge commit `126f8bba24d120e018105d02b7b9f516b0e43cc2` has parents
+  `1278aa6deaa9f790e2d58241544e4997ecda2a8c` and
+  `7eee1de89f3c8a8e52fd637445e6a95c984fc1de`.
+- The one conflict, `test_exchange_repair_checkpoint.py`, retained separate
+  authenticated sockets and `from_stream_id` while accepting upstream's
+  non-placeholder report summary. Its full file passes: 170 tests.
+- `git diff --check`, conflict-marker scans and both-parent ancestry checks
+  pass. The integration worktree is isolated from the live main checkout.
+- Protected feature refs remain byte-identical:
+  `9b2b0a5faddc342488c10afec1b0d21b3e602c10`,
+  `7bda1cf7d871a4d37278d91f18058e5b464a3d4a`, and
+  `c9757199674f79eac04b59e6ed0dc8f24488267f`.
+
+## Passing gates
+
+- `npm ci`: passed; 383 packages installed without automatic fixes.
+- Mandatory daemon/operator/dead-connection/loopback/fanout/spawn auth set:
+  98 passed, 10 skipped, one warning.
+- All mic-server tests: 485 passed plus two subtests, 74.38 seconds.
+- Conflict-file suite: 170 passed.
+- Selected desktop security, mic security, authenticated web host/Tailscale,
+  provider relogin/transport/UI/fork and web-server tests: passed.
+- `npm run build:web`: passed.
+- `npm run build:desktop`: passed.
+- Full `npm test`, with the repository Python 3.14 virtual environment first
+  on `PATH`: passed; every listed file reported `pass` and clean cleanup. The
+  first concurrent attempt hit its global ceiling in `question_option_b`, but
+  that file passed 13/13 in isolation and the serialized complete rerun passed.
+- Production dependency audit, `npm audit --omit=dev --audit-level=moderate`:
+  zero vulnerabilities.
+- Full development audit: six moderate `minimatch` findings in the
+  electron-builder toolchain. The suggested forced fix is breaking and was not
+  applied.
+- The integration-specific external-work fixture repair passes its exact test
+  and the full affected file: 98 passed.
+
+## Broad daemon classification
+
+The non-smoke daemon suite, excluding the independently classified
+`test_account_repin_state_machine.py`, completed in 2,728.32 seconds:
+13,653 passed, 218 failed, 17 skipped, 6 deselected, 13 warnings, and 115
+subtests passed. The failures were not treated as candidate regressions without
+baseline comparison.
+
+- 207 failures across 38 shared files reproduce on untouched fork main. A
+  structured candidate/baseline comparison found exactly one candidate-only
+  shared failure.
+- Eight earlier alphabetic failures (three account-repin matrix, five
+  admission-visibility) reproduce exactly on untouched fork main.
+- Two failures in the upstream-only ordinary-recovery file reproduce on a
+  pristine detached worktree at official `7eee1de8`; that file otherwise has
+  43 passes.
+- The one candidate-only failure was a newly imported test that inserted a
+  fabricated `ConnectionTrust` credential ID. The fork correctly failed closed
+  because the credential was absent from its registry. The test now issues and
+  registers a scratch operator credential; production code is unchanged, the
+  exact test passes, and the full 98-test file passes.
+
+Additional pre-existing harness limits were reproduced on unchanged fork main:
+
+- Socket connection diagnostics: 9 failed and 23 passed because the tests
+  expect anonymous loopback authority that the fork intentionally removed.
+- The lifecycle handoff smoke case times out waiting after unauthenticated
+  setup on both candidate and fork main.
+- The account-repin state-machine matrix exceeds both 60- and 120-second
+  per-case ceilings on candidate and unchanged fork main.
+
+These comparisons preserve the mandatory-auth contract rather than weakening
+production behavior or tests to restore anonymous localhost access.
 
 ## Pre-promotion live continuity preimage
 
