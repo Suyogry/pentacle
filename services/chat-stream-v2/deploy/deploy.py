@@ -1833,7 +1833,10 @@ def _declared_release_scope(declarations, *, historical=False):
 
 def release_exclusions(service, repo, *, now=None):
     """Evaluate exclusions from the installed catalog at this occurrence."""
-    machines = _release_machines_file(service, repo)
+    return _catalog_release_exclusions(_release_machines_file(service, repo), now=now)
+
+
+def _catalog_release_exclusions(machines, *, now=None):
     try:
         value = json.loads(Path(machines).read_text()) if machines else {}
     except (OSError, ValueError):
@@ -2311,6 +2314,7 @@ def deploy(service: ServiceConfig, *, release_checkout: Path, ref: str,
            coordinated_plan: Path | None = None, coordinated_receipt: Path | None = None,
            prepare_only: bool = False, smoke_accounts: Sequence[str] | None = None,
            recovery_authorization: Path | None = None, recovery_go_tell_id: str | None = None,
+           first_qualification_go: Path | None = None,
            read_timing_receipt: Path | None = None,
            ordinary_recovery_bundle: Path | None = None, recover_ordinary: Path | None = None,
            ordinary_recovery_authorization: Path | None = None, ordinary_recovery_status: Path | None = None,
@@ -2330,6 +2334,8 @@ def deploy(service: ServiceConfig, *, release_checkout: Path, ref: str,
             or recovery_authorization is None or not recovery_go_tell_id):
         raise DeployError("recovery controller authorization requires --rollback --coordinated-receipt and --recovery-go-tell-id")
     coordinated_mode = coordinated_plan is not None or coordinated_receipt is not None or prepare_only
+    if first_qualification_go is not None and (not coordinated_mode or prepare_only or recover_ordinary or ordinary_read):
+        raise DeployError("first qualification GO requires coordinated apply or rollback")
     if smoke_accounts is not None and coordinated_mode:
         raise DeployError('account mapping belongs in coordinated intent')
     if coordinated_mode and (service.name != "chat-streamd-v2" or skip_kickstart):
@@ -2358,17 +2364,32 @@ def deploy(service: ServiceConfig, *, release_checkout: Path, ref: str,
                     boot_wait_seconds=boot_wait_seconds, log_guard_dir=log_guard_dir,
                     read_timing_receipt=read_timing_receipt)
                 transaction = coordinated.Transaction(adapter, root)
+                qualification_args = (
+                    {"first_qualification_go": first_qualification_go} if first_qualification_go is not None else {}
+                )
                 if rollback:
                     return transaction.rollback(coordinated_receipt, authorization=recovery_authorization,
-                                                go_tell_id=recovery_go_tell_id)
+                                                go_tell_id=recovery_go_tell_id, **qualification_args)
                 if prepare_only:
                     return transaction.prepare(coordinated_plan, coordinated_receipt)
-                return transaction.apply(coordinated_plan, coordinated_receipt)
-            return _deploy_ordinary(service, release_checkout=repo, ref=ref, rollback=rollback,
-                gate_evidence=gate_evidence, deployer_stream_id=deployer_stream_id,
-                skip_kickstart=skip_kickstart, log_guard_dir=log_guard_dir,
-                boot_wait_seconds=boot_wait_seconds, smoke_accounts=smoke_accounts,
-                read_timing_receipt=read_timing_receipt, ordinary_recovery_bundle=ordinary_recovery_bundle, runner=runner)
+                return transaction.apply(coordinated_plan, coordinated_receipt, **qualification_args)
+            recording = (service.name == "chat-streamd-v2" and not rollback and not skip_kickstart
+                         and os.environ.get("PENTACLE_RELEASE_ATTEMPT_RECORDS"))
+            forward = _ForwardReceipt(recording) if recording else None
+            try:
+                result = _deploy_ordinary(service, release_checkout=repo, ref=ref, rollback=rollback,
+                    gate_evidence=gate_evidence, deployer_stream_id=deployer_stream_id,
+                    skip_kickstart=skip_kickstart, log_guard_dir=log_guard_dir,
+                    boot_wait_seconds=boot_wait_seconds, smoke_accounts=smoke_accounts,
+                    read_timing_receipt=read_timing_receipt, ordinary_recovery_bundle=ordinary_recovery_bundle,
+                    **({"forward_receipt": forward} if forward else {}), runner=runner)
+            except (DeployError, coordinated.Invalid):
+                if forward:
+                    forward.complete(None)
+                raise
+            if forward:
+                forward.complete(result)
+            return result
     except (coordinated.Invalid, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
         raise DeployError(str(exc)) from exc
 
@@ -2406,6 +2427,42 @@ def _write_test_profile(repo, service, profile):
     return path
 
 
+class _ForwardReceipt:
+    """Retain ordinary forward outcomes independently of the rotating stamp."""
+
+    def __init__(self, root):
+        self.root = Path(root).expanduser()
+        self.path = None
+
+    def bind(self, prior, target):
+        if prior == target:
+            return
+        self.path = self.root / (uuid.uuid4().hex + ".json")
+        self.value = {"target_sha": target, "prior_sha": prior, "result": "pending",
+                      "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+        self.save()
+
+    def complete(self, stamp):
+        if self.path is None:
+            return
+        self.value["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if stamp is None:
+            self.value["result"] = "refused"
+        else:
+            self.value["result"] = "complete"
+            names = ("disposition", "serving", "client_delivery", "front_desk", "slow_consumer", "fleet_smoke")
+            self.value["stamp"] = {name: stamp[name] for name in names if name in stamp}
+        self.save()
+
+    def save(self):
+        try:
+            coordinated.private_directory(self.root)
+            coordinated.atomic_json(self.path, self.value)
+        except (OSError, ValueError, coordinated.Invalid) as exc:
+            # Evidence loss cannot change activation or rollback authority.
+            print(f"scorecard forward receipt unavailable: {type(exc).__name__}", file=sys.stderr)
+
+
 def _deploy_ordinary(
     service: ServiceConfig,
     *,
@@ -2420,6 +2477,7 @@ def _deploy_ordinary(
     smoke_accounts: Sequence[str] | None = None,
     read_timing_receipt: Path | None = None,
     ordinary_recovery_bundle: Path | None = None,
+    forward_receipt: _ForwardReceipt | None = None,
     runner: Runner,
 ) -> dict[str, object]:
     repo = release_checkout.expanduser().resolve()
@@ -2444,6 +2502,8 @@ def _deploy_ordinary(
         _checked(("git", "fetch", "origin", fetch_ref), repo, runner)
         sha = _resolve_sha(repo, deploy_ref, runner)
     _verify_origin_reachable(repo, sha, runner)
+    if forward_receipt is not None:
+        forward_receipt.bind(prior_sha, sha)
     helper_identity_equal = _code_identity_at(repo, prior_sha, runner) == _code_identity_at(repo, sha, runner)
     ancestry = coordinated.ordinary_guard(repo, prior_stamp, rollback=rollback, helper_identity_equal=helper_identity_equal)
     if not helper_identity_equal:
@@ -2716,6 +2776,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--recovery-controller-authorization", type=Path,
                         help="Private FD authorization for recovering the receipt from a replacement controller (rollback only).")
     parser.add_argument("--recovery-go-tell-id", help="Ledger id of the FD GO tell quoting the authorization digest.")
+    parser.add_argument("--first-qualification-go", type=Path,
+                        help="Private FD authorization for this sealed bootstrap host apply or rollback.")
     parser.add_argument('--account', action='append', default=None, help='PROVIDER=ALIAS or HOST/PROVIDER=ALIAS for ordinary full-matrix smoke')
     parser.add_argument("--deployer-stream-id", default=None)
     parser.add_argument("--log-guard-dir", default=None, help="Override the service log guard directory checked before deploy.")
@@ -2763,6 +2825,7 @@ def main(argv: list[str] | None = None) -> int:
             smoke_accounts=args.account,
             recovery_authorization=args.recovery_controller_authorization,
             recovery_go_tell_id=args.recovery_go_tell_id,
+            first_qualification_go=args.first_qualification_go,
             read_timing_receipt=args.read_timing_receipt,
             ordinary_recovery_bundle=args.ordinary_recovery_bundle,
             recover_ordinary=args.recover_ordinary,
