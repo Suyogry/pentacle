@@ -21,10 +21,12 @@ summary: Integrate current official main while preserving fork security, desktop
 Merge official `https://github.com/HJK6/pentacle.git` main at
 `7eee1de89f3c8a8e52fd637445e6a95c984fc1de` into personal-fork main from
 `https://github.com/Suyogry/pentacle.git` at
-`b9fce16c013694292b082b9452ee5476fc50d973`. Work in
-`sync/upstream-2026-11-21`; backup ref `backup/pre-upstream-2026-11-21` pins the
-fork preimage. Merge base is `c7c702d2043d392f6f6a340425265c1dfa79cb27`:
-166 upstream-only and 44 fork-only commits.
+`b9fce16c013694292b082b9452ee5476fc50d973`. Work in isolated worktree
+`pentacle-upstream-20261121` on `sync/upstream-2026-11-21`; backup ref
+`backup/pre-upstream-2026-11-21` pins the fork preimage. The live source
+checkout remains on fork main until an accepted candidate is promoted. Merge
+base is `c7c702d2043d392f6f6a340425265c1dfa79cb27`: 166 upstream-only and 44
+fork-only commits.
 
 The separate feature branches remain unchanged: agent-work observability at
 `9b2b0a5faddc342488c10afec1b0d21b3e602c10`, optional code context at
@@ -46,10 +48,16 @@ by retaining the fork's connection/auth fixture behavior and applying
 upstream's non-placeholder report summary. Do not choose an entire side. Verify
 there are no conflict markers or unexpected deletions of protected fork files.
 
-This is a source integration and personal-fork push. Do not change credentials,
-service launch configuration, installed desktop artifacts, provider accounts,
-microphone state, or running processes. A checkout update is not runtime
-activation.
+This is a source integration and personal-fork push. PID 805 currently runs the
+daemon directly from the main checkout, so integration and all pre-promotion
+tests stay in the isolated worktree. Record the daemon command, source-tree,
+launch-plist and credential-file metadata as private/preimage evidence. Run an
+authenticated daemon-stats continuity read before and after main promotion;
+the PID, instance identity, launch-plist hash and credential metadata must stay
+unchanged. Do not restart the daemon or change credentials, service launch
+configuration, installed desktop artifacts, provider accounts, or microphone
+state. Main promotion changes the source files visible to that process, but an
+unchanged PID proves no runtime activation of newly imported code.
 
 ## Acceptance and validation
 
@@ -68,11 +76,15 @@ activation.
   reads the public setup/security documentation.
 - [ ] Refetch both remotes, fast-forward local main only after acceptance, push
   normally to `Suyogry/pentacle` main, and verify remote main plus protected
-  feature refs. No force push or runtime activation.
+  feature refs. Confirm authenticated daemon continuity before/after promotion
+  with unchanged PID/instance/config preimages. No force push or runtime restart.
 
 ## Current checkpoint
 
-The repository and all linked worktrees are clean. Both remotes are fetched.
-The merge simulation auto-merges every shared file except the one bounded test
-conflict described above. Next: independent spec QA, then perform the merge on
-the sync branch and validate the combined contracts.
+The first independent spec review rejected use of the live daemon's source
+checkout. Main has been restored to fork main and the sync branch moved to the
+isolated worktree. Both remotes are fetched; the merge simulation auto-merges
+every shared file except the one bounded test conflict described above. An
+authenticated pre-promotion daemon-stats read passed without restart. Next:
+bounded spec re-review, then perform the merge and validate the combined
+contracts in isolation.
