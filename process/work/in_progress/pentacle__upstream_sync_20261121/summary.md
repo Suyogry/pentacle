@@ -21,9 +21,12 @@ but the required promotion refetch found official main advanced from
 `a4c7928e` to `09a05467`. Your fork remote remains at its recorded preimage.
 The final official delta is 10 commits (six non-merge), 29 files, covering
 ranked assistant priorities, authenticated priority commands, lane activity UI,
-and a store diagnostic race fix; merge simulation is conflict-free. The
-accepted candidate is pinned at `backup/pre-final-upstream-2026-11-21`. Next:
-independent spec review of the bounded catch-up, merge and proportionate exact-
-surface validation, renewed disposable daemon rehearsal and exact-candidate
+and a store diagnostic race fix. Merge simulation reports one conflict in the
+screen/operator proof test. Its resolution must preserve the fork's seat-token
+path and no-operator-credential assertion while adding upstream's authenticated
+assistant-priority proof coverage. The accepted candidate is pinned at
+`backup/pre-final-upstream-2026-11-21`. Next: independent spec review of the
+bounded catch-up, combined conflict resolution and proportionate exact-surface
+validation, renewed disposable daemon rehearsal and exact-candidate
 final QA, then another refetch, normal push and continuity readback. The live
 daemon, credentials, installed app and protected feature refs remain unchanged.

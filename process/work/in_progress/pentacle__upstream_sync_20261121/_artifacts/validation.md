@@ -180,6 +180,10 @@ remote main remained `b9fce16c`. The final official range contains 10 commits,
 six non-merge commits and 29 changed files. It touches lane UI, authenticated
 assistant-priority commands, daemon `server.py`, `store.py`, priority modules
 and their tests, and removes one quarantine entry. Merge simulation against the
-accepted candidate reports no conflict. The accepted candidate is pinned at
+accepted candidate reports one conflict in
+`services/agent-orch/tests/test_screen_operator_proof.py`. The combined
+resolution contract preserves the fork's seat-token/no-operator-credential
+coverage and adds upstream's authenticated assistant-priority proof case. The
+accepted candidate is pinned at
 `backup/pre-final-upstream-2026-11-21`; promotion remains stopped pending
 renewed bounded validation and exact-candidate final QA.

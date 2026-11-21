@@ -36,7 +36,12 @@ promotion refetch found a final 10-commit (six non-merge), 29-file official
 delta from `a4c7928e` to `09a05467`. It adds ranked assistant priorities,
 authenticated priority CLI commands, lane activity presentation and the store
 diagnostic race repair; it also removes one accepted quarantine entry. Merge
-simulation against `e16462a3` is conflict-free. Backup ref
+simulation against `e16462a3` reports one conflict in
+`services/agent-orch/tests/test_screen_operator_proof.py`. Resolve it by
+preserving the fork's seat-token fixture path, request selection and
+no-operator-credential regression, then appending upstream's authenticated
+`test_assistant_priorities_operator_uses_proof`; do not take either whole side.
+Backup ref
 `backup/pre-final-upstream-2026-11-21` pins that accepted candidate.
 
 The separate feature branches remain unchanged: agent-work observability at
@@ -101,7 +106,9 @@ certification or impossibility of lazy imports.
   quarantine/admission checks, exact changed daemon/store/priority files and a
   renewed disposable authenticated daemon rehearsal. Reuse the already
   classified 13,923-case broad result only outside this final delta's changed
-  surfaces; do not claim unexecuted broad coverage.
+  surfaces; do not claim unexecuted broad coverage. Run the entire conflict
+  file plus wsclient/priority CLI and seat/operator authentication regressions
+  after the combined resolution.
 - [ ] Independent final QA accepts the frozen integration candidate and cold-
   reads the public setup/security documentation.
 - [ ] Refetch both remotes, fast-forward local main only after acceptance, push
@@ -116,8 +123,8 @@ required promotion refetch found official main had advanced again to
 `09a05467`. The accepted candidate is pinned at
 `backup/pre-final-upstream-2026-11-21`; your fork remote remains unchanged at
 `b9fce16c`. The final official delta is 10 commits (six non-merge) across 29
-files and merge simulation is conflict-free. Next: independent review of this
-bounded scope, merge it, run every changed test plus complete Node/build,
+files and has one bounded security-test conflict. Next: independent review of
+this scope, combined conflict resolution, every changed test plus complete Node/build,
 focused security/admission and disposable runtime gates, then obtain new exact-
 candidate final QA before another refetch and promotion. No runtime, credential
 or installed app has changed.
