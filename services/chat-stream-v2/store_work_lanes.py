@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import time
 import uuid
 from typing import Any, Callable
 
+log = logging.getLogger(__name__)
+
 from work_lane_members import validate_members, validate_title
 from _shared.lane_icons import validate_icon
+from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_lead_lost, members_working, seat_live, seat_working
 from store_work_index import (ensure_work_index_schema, member_ids, members_conn, _state_conn,
                               effective_membership_conn, effective_membership_ids_conn,
@@ -97,6 +101,127 @@ LIST_LIMIT_MAX = 200
 DAEMON_ACTOR = "daemon:reconciler"
 
 
+class WorkLaneGoalUnresolved(ValueError):
+    """The first named epic the daemon has not observed as a goal of this lane."""
+    code = "work_lane_goal_unresolved"
+
+    def __init__(self, epic_id: str):
+        self.epic_id = epic_id
+        super().__init__(f"{self.code}: {epic_id}")
+
+
+MAX_GOALS = 16
+
+
+def _validate_goal_ids(payload: dict[str, Any]) -> list[str]:
+    """1 to 16 distinct epic ids. Missing or empty is required; any other bad shape invalid."""
+    goals = payload.get("goals")
+    if goals is None or (isinstance(goals, list) and not goals):
+        raise ValueError("work_lane_goal_required")
+    # Validate element shape/id before set() uniqueness: an unhashable dict/list
+    # element would otherwise raise TypeError here instead of the specified refusal.
+    if (not isinstance(goals, list) or len(goals) > MAX_GOALS
+            or any(not isinstance(epic, str) or not EPIC_ID.fullmatch(epic) for epic in goals)
+            or len(set(goals)) != len(goals)):
+        raise ValueError("work_lane_payload_invalid")
+    return goals
+
+
+def _require_pending_goals_conn(conn, goals: list[str], target_lane_id: str) -> None:
+    """Every named epic must sit in the work index as a valid, unique charter naming this lane.
+
+    A charter the scan read as valid and unique but whose lane is not yet known
+    is kept under the ``pending`` key (``advance_goals``). Index unavailability,
+    an invalid or duplicated charter and a charter naming another lane all leave
+    no matching pending facts, so adopt refuses them with the first offender.
+    """
+    state = _state_conn(conn)
+    observations = state.get("goal_observations", {})
+    for epic in goals:
+        # The index being unavailable makes every pending record uncertain, so a
+        # lingering pending entry never admits a lane while the scan is down.
+        pending = (observations.get(epic) or {}).get("pending") if state.get("available") else None
+        if not pending or (pending.get("facts") or {}).get("lane_id") != target_lane_id:
+            raise WorkLaneGoalUnresolved(epic)
+
+
+def _accept_goals_conn(conn, goals: list[str], lane_id: str, stamp: str) -> None:
+    """Mark the named charters accepted for ``lane_id`` in the same adopt transaction.
+
+    This changes the stored work-index state, so any index pass prepared before
+    the adoption is recomputed against it by ``reconcile_work_observations``'s
+    changed-base check and cannot overwrite the acceptance.
+    """
+    state = _state_conn(conn)
+    observations = dict(state.get("goal_observations", {}))
+    for epic in goals:
+        record = dict(observations.get(epic) or {})
+        pending = record.pop("pending", None) or {}
+        record.update(facts=pending.get("facts"), source_hash=pending.get("source_hash"),
+                      path=pending.get("path"), quality="fresh", error=None)
+        observations[epic] = record
+    state["goal_observations"] = observations
+    conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
+                 "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
+                 (json.dumps(state, separators=(",", ":")),))
+
+
+class WorkLaneCloseBlocked(ValueError):
+    """Current effective work that prevents a manual terminal transition."""
+
+    def __init__(self, lane, work_status):
+        self.code = "work_lane_close_" + work_status
+        available = lane["_work_index_available"]
+        members = lane["_members"]
+        goals = lane["_goals"]
+        by_goal = {goal_id(epic): epic for epic in goals}
+        affected_members = []
+        for member in members:
+            observation = member["observation"]
+            quality = observation["quality"]
+            status = member.get("_goal_status", member.get("status"))
+            if quality == "fresh" and status in ("completed", "deprecated"):
+                continue
+            epic = by_goal.get(member.get("goal_id"))
+            affected_members.append({"spec_id": member["spec_id"], "source": "goal" if epic else "explicit",
+                                     "epic_id": epic, "status": status, "quality": quality,
+                                     "error": observation.get("error")})
+        affected_goals = []
+        for wire, epic in by_goal.items():
+            record = goals[epic]
+            group = [member for member in members if member.get("goal_id") == wire]
+            if record["quality"] != "fresh" or goal_progress(group)["state"] != "done":
+                affected_goals.append({"epic_id": epic, "quality": record["quality"], "error": record.get("error")})
+        self.details = {"lane_id": lane["lane_id"], "lane_version": lane["version"], "index_available": available,
+                        "members": affected_members, "member_count": len(affected_members),
+                        "goals": affected_goals, "goal_count": len(affected_goals)}
+        instruction = ("Finish or transfer the listed work and empty goals to their visible destination."
+                       if work_status == "unfinished" else
+                       "Verify the exact source ID before correcting an explicit entry. Restore unreadable sources "
+                       "and retry after a fresh sweep.")
+        super().__init__(f"{instruction} Read agent-orch work-lane show <lane> --members --json. "
+                         "For explicit membership, use set-members with the current version and the full ordered list. "
+                         "For goal membership, update the spec/summary pair or charter through the publisher. "
+                         "To retain the work here, use set-state --to paused --parked --reason.")
+
+
+def require_finished_lane(lane):
+    status = lane_work_status(lane["_goals"], lane["_members"], lane["_work_index_available"])
+    if status != "finished":
+        raise WorkLaneCloseBlocked(lane, status)
+
+
+def require_finished_routing_lane_conn(conn, lane):
+    if lane.get("work_state") is None:
+        return
+    ids = effective_membership_ids_conn(conn)
+    snapshot = effective_membership_conn(conn, spec_ids=effective_member_ids(conn, lane, ids), snapshot=ids)
+    facts = {**lane, "_members": members_conn(conn, lane, snapshot), "_work_index_available": ids["state"]["available"],
+             "_goals": {epic: record for epic, record in ids["goals"].items()
+                        if record["facts"]["lane_id"] == lane["lane_id"]}}
+    require_finished_lane(facts)
+
+
 class WorkLaneMemberConflict(ValueError):
     """Stable wire code with the conflicting product-lane identity kept separate."""
     code = "work_lane_member_conflict"
@@ -170,7 +295,7 @@ def _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor
                 _text(parking if parking is not None else payload.get("reason"), UPDATE_TEXT_MAX,
                       "work_lane_override_reason_required", required=True)
             if payload["to"] == "active":
-                _require_qualifying_lead(lane, conn)
+                _require_lead_or_work_seat(lane, conn)
             if payload["to"] in {"paused", "blocked"} and parking is None:
                 _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_reason_required", required=True)
                 _text(payload.get("next_action"), UPDATE_TEXT_MAX, "work_lane_next_action_required", required=True)
@@ -188,6 +313,47 @@ from store_lane_hues import (ensure_lane_hues_schema, enter_open_conn, prepare_h
                              repair_hues_conn, hue_transaction)
 
 
+def ensure_latest_report_schema(conn) -> None:
+    from work_report_freshness import ensure_schema
+    ensure_schema(conn)
+    conn.execute("CREATE TABLE IF NOT EXISTS v2_work_item_latest_report ("
+                 "spec_id TEXT PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, report_id TEXT NOT NULL)")
+
+
+def record_latest_report_conn(conn, report: dict) -> bool:
+    attribution = (report.get("usage_snapshot") or {}).get("attribution") or {}
+    spec_id = (report.get("status_freshness") or {}).get("spec_id") or attribution.get("spec_id")
+    if (report.get("status") != "done" or report.get("completion_kind") == "seat_only"
+            or attribution.get("mode") != "exclusive_primary" or not spec_id):
+        return False
+    kind = {"accept": "review_passed", "reject": "review_failed"}.get(report.get("qa_verdict"), "reported_done")
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["created_at"]))
+    return bool(conn.execute("INSERT INTO v2_work_item_latest_report (spec_id,kind,at,report_id) VALUES (?,?,?,?) "
+        "ON CONFLICT(spec_id) DO UPDATE SET kind=excluded.kind,at=excluded.at,report_id=excluded.report_id "
+        "WHERE excluded.at >= v2_work_item_latest_report.at",
+        (spec_id, kind, at, report["report_id"])).rowcount)
+
+
+def enrich_latest_reports_conn(conn, members: list[dict]) -> None:
+    for member in members:
+        row = conn.execute("""SELECT l.kind,l.at,l.report_id,
+            json_extract(r.status_freshness,'$.covers_event'),
+            json_extract(r.status_freshness,'$.spec_id'),
+            json_extract(r.status_freshness,'$.report_id'),
+            json_extract(r.status_freshness,'$.source_revisions'), r.created_at
+            FROM v2_work_item_latest_report l LEFT JOIN v2_reports r USING(report_id)
+            WHERE l.spec_id=?""", (member["spec_id"],)).fetchone()
+        member["_latest_event"] = {"kind": row[0], "at": row[1]} if row else None
+        member["_latest_report_id"] = row[2] if row else None
+        member["_latest_report_epoch"] = row[7] if row else None
+        if row and row[3] and row[4] == member["spec_id"] and row[5] == row[2]:
+            member["_status_reflected_report"] = row[2]
+        if row and row[6] and row[4] == member["spec_id"] and row[5] == row[2]:
+            if json.loads(row[6]) == member.get("_progress_source_revisions"):
+                # A delayed scan of the already reported edit is not an update after the report.
+                member["_progress_precedes_report"] = row[2]
+
+
 def ensure_work_lane_schema(conn: sqlite3.Connection) -> None:
     """Additive migration only: nullable columns, a new table, partial indexes."""
     present = {row[1] for row in conn.execute("PRAGMA table_info(v2_assistant_composite_lanes)")}
@@ -196,6 +362,7 @@ def ensure_work_lane_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE v2_assistant_composite_lanes ADD COLUMN {column} {ddl}")
     upgrade_events(conn, WORK_LANE_EVENTS_DDL)
     ensure_work_index_schema(conn)
+    ensure_latest_report_schema(conn)
     ensure_work_lane_episodes_schema(conn)
     for ddl in WORK_LANE_INDEX_DDL:
         conn.execute(ddl)
@@ -507,7 +674,7 @@ def record_routing_confirmation_conn(conn, *, lane_id: str, stream_id: str, oper
     )
 
 
-def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None = None) -> list[dict[str, Any]]:
+def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None = None, external_config=None) -> list[dict[str, Any]]:
     states = WORK_STATES if include_done else OPEN_WORK_STATES
     ids_snapshot = effective_membership_ids_conn(conn)
     index_available = bool(ids_snapshot["state"]["available"])
@@ -522,10 +689,16 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
     named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
     snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
     route_dispatch_map = resolved_route_dispatch_map(conn)
+    from store_external_work import current_packets_conn
+    external = current_packets_conn(conn, config=external_config)
     for lane in lanes:
+        lane["_external_packets"] = external
         lane["_members"] = members_conn(conn, lane, snapshot)
+        enrich_latest_reports_conn(conn, lane["_members"])
         enrich_goals_conn(conn, lane, snapshot)
         lane["_work_index_available"] = index_available
+        lane["_has_work_seat"] = _has_work_seat_conn(conn, lane)
+        lane["_has_external_work"] = _has_external_work(lane)
         marks = ",".join("?" for _ in PRODUCT_OPERATIONS)
         fd_stamp = conn.execute(
             f"SELECT MAX(created_at) FROM v2_work_lane_events WHERE lane_id=? AND operation IN ({marks})",
@@ -582,7 +755,8 @@ class _WorkLanesStoreMixin:
                                      lane_id=lane_id, expected=expected_lane_version, payload=payload,
                                      actor=actor_stream_id, generation=actor_generation,
                                      binding_name=binding_name, env_binding=env_binding,
-                                     confirmation=confirmation, digest=digest, fault=fault, live_sessions=live_sessions)
+                                     confirmation=confirmation, digest=digest, fault=fault, live_sessions=live_sessions,
+                                     external_config=getattr(self, "external_work_config", None))
                 conn.commit()
                 return result
             except BaseException:
@@ -614,7 +788,7 @@ class _WorkLanesStoreMixin:
                         "event_id": e["publication_event_id"], "ts": e["created_at"],
                         "source_id": e["source_id"]} for e in events if e.get("update_kind")]
             prepare_hues_conn(conn, [lane_id])
-            row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id)), None)
+            row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id, external_config=getattr(self, "external_work_config", None))), None)
             lane = lane_row_conn(conn, lane_id)
             internal_members = row["_members"] if row is not None else members_conn(conn, lane)
             # Public Store members retain the observation contract. Projection
@@ -629,6 +803,20 @@ class _WorkLanesStoreMixin:
             with hue_transaction(conn):
                 return _op(conn)
         return await self.submit(coherent)
+
+    async def work_item_lane_membership(self, spec_id: str) -> dict:
+        """Admission uses effective membership in every state, in one store read."""
+        def read(conn):
+            from store_work_index import index_status_conn
+            status = index_status_conn(conn)
+            if status["available"] is False:
+                return {"available": False, "lane_ids": []}
+            snapshot = effective_membership_ids_conn(conn)
+            ids = [row["lane_id"] for row in conn.execute(
+                "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL ORDER BY lane_id")
+                if spec_id in effective_member_ids(conn, dict(row), snapshot)]
+            return {"available": status["available"], "lane_ids": ids}
+        return await self.submit(read)
 
     async def open_lanes_for_spec(self, spec_id: str) -> list[dict[str, Any]]:
         """Non-done product lanes whose membership names this canonical spec."""
@@ -647,7 +835,7 @@ class _WorkLanesStoreMixin:
 
     async def work_lane_rows(self, *, include_done: bool = False) -> list[dict[str, Any]]:
         # Internal attendance/episode/aggregation readers never allocate hues.
-        return await self.submit(lambda conn: work_lane_rows_conn(conn, include_done=include_done))
+        return await self.submit(lambda conn: work_lane_rows_conn(conn, include_done=include_done, external_config=getattr(self, "external_work_config", None)))
 
     async def work_lane_snapshot(self, *, include_done: bool = False,
                                  select_rows: Callable | None = None):
@@ -658,7 +846,7 @@ class _WorkLanesStoreMixin:
         """
         def _op(conn):
             with hue_transaction(conn):
-                rows = work_lane_rows_conn(conn, include_done=include_done)
+                rows = work_lane_rows_conn(conn, include_done=include_done, external_config=getattr(self, "external_work_config", None))
                 if select_rows is not None:
                     selected = select_rows(rows)
                     prepare_hues_conn(conn, [row["lane_id"] for row in selected])
@@ -731,6 +919,31 @@ class _WorkLanesStoreMixin:
             return _adopt_preview_conn(conn, composite_stream_id, env_binding)
         return await self.submit(_op)
 
+    async def reconcile_lane_lifecycle(self) -> dict[str, Any]:
+        """Complete, settle and reopen lanes from their goals (spec §2 and §3, option A).
+
+        Runs after the work index is reconciled and before the inventory frame is
+        built. Every transition is certain: an uncertain lane is never completed
+        or reopened in either direction.
+        """
+        def _op(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = _reconcile_lane_lifecycle_conn(conn, external_config=getattr(self, "external_work_config", None))
+                conn.commit()
+                return result
+            except BaseException:
+                conn.rollback()
+                raise
+        return await self.submit(_op)
+
+    async def lane_id_for(self, adoption_key: str, composite_stream_id: str) -> str:
+        """The lane id a new adopt of ``adoption_key`` would assign; writes nothing."""
+        key = _text(adoption_key, 300, "work_lane_adoption_key_invalid", required=True)
+        if not key.startswith(("spec:", "stream:", "request:")):
+            raise ValueError("work_lane_adoption_key_invalid")
+        return derive_lane_id(composite_stream_id, key)
+
 
 def _insert_event(conn, *, event_id, lane, operation, source_id, actor, generation, prior, nxt,
                   expected, payload, stamp, digest=None, update_kind=None, update_id=None,
@@ -794,9 +1007,33 @@ def _assigned_seats_conn(conn, spec_ids: list[str]) -> list[dict[str, str]]:
         (*spec_ids, *spec_ids))]
 
 
+def _has_work_seat_conn(conn, lane: dict[str, Any]) -> bool:
+    members = lane.get("_members")
+    if members is None:
+        enriched = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane["lane_id"])), None)
+        members = enriched.get("_members", []) if enriched else []
+    ids = [m["spec_id"] for m in members if m.get("status") not in ("completed", "deprecated")]
+    for assigned in _assigned_seats_conn(conn, ids):
+        row = _session_conn(conn, assigned["stream_id"])
+        if row and seat_live(row) and not (_is_composite(row) or _protected(row) or row.get("_fd_backend")) and row.get("role") != "planner":
+            return True
+    return False
+
+
+def _require_lead_or_work_seat(lane, conn):
+    if not _has_work_seat_conn(conn, lane) and not _has_external_work(lane):
+        _require_qualifying_lead(lane, conn)
+
+
+def _has_external_work(lane):
+    ids = {m["spec_id"] for m in lane.get("_members") or []}
+    return any(row["spec_id"] in ids for row in (lane.get("_external_packets") or {}).get("packets", []))
+
+
 def _lead_lost_conn(lane: dict[str, Any], conn) -> bool:
     lead = _session_conn(conn, lane["bound_stream_id"]) if lane.get("bound_stream_id") else None
-    return lane_lead_lost({**lane, "_qualifies": work_lane_lead_qualifies(lane, lead)})
+    return lane_lead_lost({**lane, "_qualifies": work_lane_lead_qualifies(lane, lead),
+                           "_has_work_seat": _has_work_seat_conn(conn, lane), "_has_external_work": _has_external_work(lane)})
 
 
 def _override_audit(actor: str, generation: str, action: str, prior: str, nxt: str,
@@ -807,8 +1044,17 @@ def _override_audit(actor: str, generation: str, action: str, prior: str, nxt: s
             "reason": reason}
 
 
+def _lane_work_status_conn(conn, lane_id: str) -> str:
+    """'finished' | 'unfinished' | 'uncertain' for one enriched lane row."""
+    row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id)), None)
+    if row is None:
+        return "uncertain"
+    return lane_work_status(row.get("_goals") or {}, row.get("_members") or [],
+                            bool(row.get("_work_index_available")))
+
+
 def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, payload, actor, generation,
-                binding_name, env_binding, confirmation, digest, fault, live_sessions=()) -> dict[str, Any]:
+                binding_name, env_binding, confirmation, digest, fault, live_sessions=(), external_config=None) -> dict[str, Any]:
     from store_assistant_binding import _binding_conn
     binding = _binding_conn(conn, env_binding or {}, name=binding_name, include_target=False)
     if (not actor or not generation or binding.get("stream_id") != actor
@@ -839,6 +1085,10 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         lane = lane_row_conn(conn, lane_id)
         if lane is None or lane["stream_id"] != stream_id or lane.get("work_state") is None:
             raise ValueError("work_lane_not_found")
+        if operation == "set_state":
+            enriched = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id, external_config=external_config)), None)
+            if enriched:
+                lane.update({key: enriched[key] for key in ("_members", "_goals", "_work_index_available", "_external_packets", "_has_work_seat", "_has_external_work")})
         _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor)
         if expected != int(lane["version"]):
             raise ValueError("assistant_lane_version_conflict")
@@ -853,6 +1103,15 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if set(payload) - allowed or payload.get("to") not in WORK_STATES:
                 raise ValueError("work_lane_payload_invalid")
             to = payload["to"]
+            # Manual reopening is the only other way into the open inventory. It
+            # refuses unless the lane certainly has unfinished work, and reports
+            # uncertainty rather than opening a lane on stale data.
+            if prior_state == "done" and to in OPEN_WORK_STATES:
+                reopen_status = _lane_work_status_conn(conn, lane["lane_id"])
+                if reopen_status == "finished":
+                    raise ValueError("work_lane_goal_required")
+                if reopen_status == "uncertain":
+                    raise ValueError("work_lane_goal_unresolved")
             parking = _parking_reason(payload)
             was_parked = prior_state == "paused" and bool(lane.get("parked_at"))
             park_changed = to == "paused" and was_parked != (parking is not None)
@@ -883,7 +1142,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             changes["work_state"] = to
             changes["work_state_reason"] = "reopened" if prior_state == "done" else "fd"
             if to == "active":
-                _require_qualifying_lead(lane, conn)
+                _require_lead_or_work_seat(lane, conn)
                 if lane.get("bound_stream_id") == actor:
                     raise ValueError("work_lane_lead_ineligible")
             if to in {"paused", "blocked"} and parking is None:
@@ -901,9 +1160,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if to == "done":
                 outcome = _text(payload.get("outcome"), UPDATE_TEXT_MAX, "work_lane_outcome_required",
                                 required=True)
-                changes["done_at"] = stamp
-                if lane.get("owner_kind") == "operator" and consumed is not None:
-                    changes["work_state_reason"] = "operator_confirmed"
+                require_finished_lane(lane)
+                changes.update(done_at=stamp, work_state_reason="goals_done")
                 update = ("lane_completed", "transition", outcome)
             elif prior_state == "blocked" and to in ("active", "paused"):
                 resolution = _text(payload.get("resolution"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
@@ -1061,7 +1319,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
 
 def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_binding, stamp):
     allowed = {"adoption_key", "title", "summary", "owner_kind", "work_state", "blocker", "lead",
-               "visible_chat", "lane_id", "emit_started", "evidence", "members", "no_spec_reason"}
+               "visible_chat", "lane_id", "emit_started", "evidence", "members", "no_spec_reason", "goals"}
     if set(payload) - allowed:
         raise ValueError("work_lane_payload_invalid")
     key = _text(payload.get("adoption_key"), 300, "work_lane_adoption_key_invalid", required=True)
@@ -1103,8 +1361,16 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
     emit = payload.get("emit_started", False)
     if not isinstance(emit, bool):
         raise ValueError("work_lane_payload_invalid")
-    members, reason = validate_members(payload.get("members", []), payload.get("no_spec_reason"))
     target_id = payload.get("lane_id")
+    # The lane id the charter must name: the existing routing row for a promotion,
+    # the derived id for a new lane. Both are checked before any write.
+    target_lane_id = str(target_id) if target_id is not None else derive_lane_id(stream_id, key)
+    goals = _validate_goal_ids(payload)
+    _require_pending_goals_conn(conn, goals, target_lane_id)
+    # Valid observed goals justify a lane, so goals-only adoption needs no members
+    # and no no_spec_reason (spec Creation 1.6); missing goals already refused above.
+    members, reason = validate_members(payload.get("members", []), payload.get("no_spec_reason"),
+                                       allow_empty_without_reason=True)
     columns = {"work_state": state, "work_state_reason": "fd", "blocker": blocker, "owner_kind": owner,
                "title": title, "visible_chat_stream_id": chat, "visible_chat_generation": chat_gen,
                "adoption_key": key, "first_admitted_at": stamp, "updated_at": stamp,
@@ -1129,12 +1395,15 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
         if state == "active":
             _require_qualifying_lead(columns, conn)
         member_conflicts_conn(conn, stream_id, members, refuse=True)
-        lane_id = "wl-" + hashlib.sha256((stream_id + "\x00" + key).encode()).hexdigest()[:24]
+        lane_id = target_lane_id
         columns.update(lane_id=lane_id, stream_id=stream_id, phase="discussion", summary=summary,
                        version=1, created_at=stamp)
         names = ",".join(columns)
         conn.execute(f"INSERT INTO v2_assistant_composite_lanes({names}) VALUES ({','.join('?' for _ in columns)})",
                      tuple(columns.values()))
+    # Accept the named charters for this lane inside the one adopt transaction,
+    # so `work-lane show` returns the goals from the moment the lane exists.
+    _accept_goals_conn(conn, goals, lane_id, stamp)
     lane = lane_row_conn(conn, lane_id)
     if state == "active":
         _require_qualifying_lead(lane, conn)
@@ -1205,6 +1474,9 @@ def _adopt_preview_conn(conn, composite_stream_id: str, env_binding) -> list[dic
             provenance = []
         out.append({
             "adoption_key": key, "title": _readable_title(row.get("title") or row.get("objective"), sid),
+            # Display-only: the id a new-lane adopt would assign. `adopt --apply`
+            # never sends it, and a new-lane entry carries no `lane_id`.
+            "new_lane_id": derive_lane_id(composite_stream_id, key),
             "lead": {"stream_id": sid, "generation": row.get("session_generation")},
             "visible_chat": {"stream_id": sid, "generation": row.get("session_generation")},
             "owner_kind": None,
@@ -1258,6 +1530,147 @@ def _adopt_preview_conn(conn, composite_stream_id: str, env_binding) -> list[dic
         candidate["member_conflicts"] = member_conflicts_conn(
             conn, composite_stream_id, candidate["members"], candidate.get("lane_id"))
     return out
+
+
+def _open_completed_episode_conn(conn, lane_id: str, stamp: str) -> None:
+    """Open one ``completed`` episode so the FD gets the existing alert once.
+
+    An uncleared ``completed`` episode opened under today's rule before the
+    release is kept; no second one is opened while the lane stays done."""
+    if conn.execute("SELECT 1 FROM v2_work_lane_episodes WHERE lane_id=? AND kind='completed' "
+                    "AND cleared_at IS NULL", (lane_id,)).fetchone():
+        return
+    sequence = conn.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM v2_work_lane_episodes "
+                            "WHERE lane_id=? AND kind='completed'", (lane_id,)).fetchone()[0]
+    episode_id = f"{lane_id}:completed:{sequence}"
+    fact = {"lane_id": lane_id, "kind": "completed", "episode_id": episode_id, "opened_at": stamp,
+            "family": "work_lane.v1", "principal": "daemon:work-lanes", "condition": "active"}
+    conn.execute("INSERT INTO v2_work_lane_episodes "
+                 "(episode_id,lane_id,kind,sequence,opened_at,emitted_ref,fact_json) VALUES (?,?,?,?,?,NULL,?)",
+                 (episode_id, lane_id, "completed", sequence, stamp,
+                  json.dumps(fact, sort_keys=True, separators=(",", ":"))))
+
+
+def _complete_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
+    """An open lane with no unfinished work becomes done, no confirmation, no publication."""
+    new_version = int(lane["version"]) + 1
+    goals = sorted((lane.get("_goals") or {}).keys())
+    cur = conn.execute(
+        "UPDATE v2_assistant_composite_lanes SET work_state='done', work_state_reason='goals_done',"
+        " done_at=?, blocker=NULL, parked_at=NULL, parked_reason=NULL, version=?, updated_at=? "
+        "WHERE lane_id=? AND version=?", (stamp, new_version, stamp, lane["lane_id"], lane["version"]))
+    if cur.rowcount != 1:
+        raise ValueError("assistant_lane_version_conflict")
+    event_id = f"lifecycle:done:{lane['lane_id']}:{new_version}"
+    _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
+                  actor=DAEMON_ACTOR, generation=None, prior=lane["work_state"], nxt="done",
+                  expected=None, payload={"to": "done", "auto": "goals_done", "goals": goals}, stamp=stamp)
+    _open_completed_episode_conn(conn, lane["lane_id"], stamp)
+    repair_hues_conn(conn)
+
+
+def _settle_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
+    """A hand-closed lane with no unfinished work is marked settled; state and done_at stay."""
+    new_version = int(lane["version"]) + 1
+    cur = conn.execute(
+        "UPDATE v2_assistant_composite_lanes SET work_state_reason='goals_done', version=? "
+        "WHERE lane_id=? AND version=?", (new_version, lane["lane_id"], lane["version"]))
+    if cur.rowcount != 1:
+        raise ValueError("assistant_lane_version_conflict")
+    event_id = f"lifecycle:settled:{lane['lane_id']}:{new_version}"
+    _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
+                  actor=DAEMON_ACTOR, generation=None, prior="done", nxt="done",
+                  expected=None, payload={"to": "done", "auto": "settled"}, stamp=stamp)
+
+
+def _reopen_lane_conn(conn, lane: dict[str, Any], stamp: str) -> bool:
+    """A settled lane with unfinished work moves done to paused; never active or parked.
+
+    A member conflict leaves the lane done and is logged for the front desk."""
+    members = [member["spec_id"] for member in lane.get("_members") or []]
+    conflicts = member_conflicts_conn(conn, lane["stream_id"], members, lane["lane_id"])
+    if conflicts:
+        log.info("work lane reopen deferred lane_id=%s member_conflict=%s", lane["lane_id"], conflicts[0])
+        return False
+    new_version = int(lane["version"]) + 1
+    cur = conn.execute(
+        "UPDATE v2_assistant_composite_lanes SET work_state='paused', work_state_reason='reopened',"
+        " blocker=NULL, version=?, updated_at=? WHERE lane_id=? AND version=?",
+        (new_version, stamp, lane["lane_id"], lane["version"]))
+    if cur.rowcount != 1:
+        raise ValueError("assistant_lane_version_conflict")
+    event_id = f"lifecycle:reopen:{lane['lane_id']}:{new_version}"
+    _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
+                  actor=DAEMON_ACTOR, generation=None, prior="done", nxt="paused",
+                  expected=None, payload={"to": "paused", "auto": "work_added"}, stamp=stamp)
+    enter_open_conn(conn, lane["lane_id"])
+    prepare_hues_conn(conn, [lane["lane_id"]])
+    repair_hues_conn(conn)
+    return True
+
+
+def _lifecycle_lane_rows_conn(conn, external_config=None) -> list[dict[str, Any]]:
+    """Every product lane with just the inputs the lifecycle rule needs.
+
+    Lighter than ``work_lane_rows_conn``: only membership, goals and index
+    availability, never the lead, chat, hue, episode or trail projection."""
+    ids_snapshot = effective_membership_ids_conn(conn)
+    index_available = bool(ids_snapshot["state"]["available"])
+    lanes = [dict(row) for row in conn.execute(
+        "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL")]
+    named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
+    snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
+    from store_external_work import current_packets_conn
+    external = current_packets_conn(conn, config=external_config)
+    for lane in lanes:
+        lane.pop("hue_open_order", None)
+        lane["_members"] = members_conn(conn, lane, snapshot)
+        lane["_external_packets"] = external
+        enrich_latest_reports_conn(conn, lane["_members"])
+        enrich_goals_conn(conn, lane, snapshot)
+        lane["_work_index_available"] = index_available
+    return lanes
+
+
+def _reconcile_lane_lifecycle_conn(conn, external_config=None) -> dict[str, Any]:
+    stamp = _now()
+    completed: list[str] = []
+    settled: list[str] = []
+    reopened: list[str] = []
+    resumed: list[str] = []
+    for lane in _lifecycle_lane_rows_conn(conn, external_config):
+        # Spec F's reversible archive mark is skipped by settling and reopening.
+        if lane.get("archived_at"):
+            continue
+        status = lane_work_status(lane.get("_goals") or {}, lane.get("_members") or [],
+                                  bool(lane.get("_work_index_available")))
+        state = lane["work_state"]
+        if state in OPEN_WORK_STATES:
+            if status == "finished":
+                _complete_lane_conn(conn, lane, stamp)
+                completed.append(lane["lane_id"])
+            elif state == "paused" and not lane.get("parked_at") and (_has_work_seat_conn(conn, lane) or _has_external_work(lane)):
+                version = int(lane["version"]) + 1
+                cur = conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='active', work_state_reason='work_started', version=?, updated_at=? WHERE lane_id=? AND version=?",
+                                   (version, stamp, lane["lane_id"], lane["version"]))
+                if cur.rowcount != 1:
+                    raise ValueError("assistant_lane_version_conflict")
+                event_id = f"lifecycle:resume:{lane['lane_id']}:{version}"
+                _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
+                              actor=DAEMON_ACTOR, generation=None, prior="paused", nxt="active", expected=None,
+                              payload={"to": "active", "auto": "work_started"}, stamp=stamp)
+                resumed.append(lane["lane_id"])
+        elif state == "done":
+            if lane.get("work_state_reason") != "goals_done":
+                # Hand-closed: settle once it certainly has no unfinished work.
+                if status == "finished":
+                    _settle_lane_conn(conn, lane, stamp)
+                    settled.append(lane["lane_id"])
+            elif status == "unfinished":
+                # Settled: reopen the moment it certainly has unfinished work.
+                if _reopen_lane_conn(conn, lane, stamp):
+                    reopened.append(lane["lane_id"])
+    return {"completed": completed, "settled": settled, "reopened": reopened, "resumed": resumed}
 
 
 def new_request_id(prefix: str = "wl") -> str:

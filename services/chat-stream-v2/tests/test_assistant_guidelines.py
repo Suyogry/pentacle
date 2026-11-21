@@ -412,3 +412,90 @@ def test_delivery_bookkeeping_stays_bounded_for_many_advisor_requests():
         finally:
             sqlite_store.stop()
     asyncio.run(go())
+
+
+def test_unconfirmed_advisor_baseline_does_not_wedge_later_tells(tmp_path, monkeypatch):
+    # Live 2026-11-15: one baseline stayed committed_pending_proof (role-baseline
+    # input is SYSTEM, so retained proof never matches) and every later tell was refused.
+    from sessions import VerbError
+    files(tmp_path, monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(ag.time, 'time', lambda: now[0])
+    async def go():
+        tmux = RecordingClaude()
+        comms, store, sessions = _comms(tmux)
+        try:
+            await sessions.open(HOST, NAME, provider='claude')
+            binding = Rulings(STREAM_ID)
+            generation = binding.current['generation'] = (await store.fetch_session(HOST, NAME))['session_generation']
+            service = ag.AssistantGuidelines(store, Composite(), binding, comms, env={'PENTACLE_ASSISTANT_GUIDELINES_ENABLED': 'on'})
+            comms.guidelines = service
+            await service.advisor_record(STREAM_ID, generation, 'old', 'guidelines:stuck', 'committed_pending_proof')
+            await comms.tell({'to_stream_id': STREAM_ID, 'message': 'first', 'tell_id': 'p1', 'from_stream_id': PEER, '_auth_context': PEER_AUTH})
+            assert len(tmux.pastes) == 2 and 'advisor one' in tmux.pastes[0] and tmux.pastes[1].endswith('first')
+            assert (await service.inspect(STREAM_ID))['delivery_status'] == 'delivered'
+            # Input that may still sit unsubmitted holds advisor tells for a bounded window only.
+            await service.advisor_record(STREAM_ID, generation, 'old', 'guidelines:typed', 'pasted_unsubmitted')
+            with pytest.raises(VerbError, match='guidelines delivery is unconfirmed'):
+                await comms.tell({'to_stream_id': STREAM_ID, 'message': 'second', 'tell_id': 'p2', 'from_stream_id': PEER, '_auth_context': PEER_AUTH})
+            assert len(tmux.pastes) == 2
+            now[0] += 601
+            await comms.tell({'to_stream_id': STREAM_ID, 'message': 'third', 'tell_id': 'p3', 'from_stream_id': PEER, '_auth_context': PEER_AUTH})
+            assert len(tmux.pastes) == 4 and tmux.pastes[3].endswith('third')
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_brief_gathers_only_at_delivery_and_identity_stays_file_only(tmp_path, monkeypatch):
+    async def go():
+        files(tmp_path, monkeypatch)
+        clock=[1000];monkeypatch.setattr(ag.time,'time',lambda:clock[0])
+        comp=Composite();store=Store();comms=RecordingComms()
+        service=ag.AssistantGuidelines(store,comp,Rulings(),comms,env={'PENTACLE_ASSISTANT_GUIDELINES_ENABLED':'1'})
+        calls=[]
+        async def brief(reason,binding=None):
+            calls.append(reason);return '[front desk brief] changing '+str(len(calls))
+        service.brief=SimpleNamespace(text=brief)
+        await service.front_desk()
+        identity=(await service._read_record('front_desk'))['identity']
+        assert calls==['bind']
+        assert '[front desk brief]' in comms.sent[-1]['text']
+        await service.inspect('host:desk');await service.front_desk()
+        await service.front_desk(previous=200000,current=50000)
+        assert len(calls)==1
+        clock[0]+=600
+        await service.front_desk()
+        assert len(calls)==2
+        assert (await service._read_record('front_desk'))['identity']==identity
+        comp.current={'stream_id':'host:new','generation':'g2'}
+        await service.front_desk()
+        assert calls[-1]=='rebind' and len(comms.sent)==3
+    asyncio.run(go())
+
+
+def test_brief_changed_files_restore_and_deferred_compaction(tmp_path, monkeypatch):
+    async def go():
+        files(tmp_path,monkeypatch);now=[1000];monkeypatch.setattr(ag.time,'time',lambda:now[0])
+        comp=Composite();store=Store();comms=RecordingComms()
+        service=ag.AssistantGuidelines(store,comp,Rulings(),comms,env={'PENTACLE_ASSISTANT_GUIDELINES_ENABLED':'1'})
+        calls=[]
+        async def text(reason,binding=None):calls.append(reason);return '[front desk brief] '+reason
+        service.brief=SimpleNamespace(text=text)
+        await service.front_desk()
+        (tmp_path/'agents/assistant_baseline.md').write_text('changed')
+        await service.front_desk()  # changed-file pending already set
+        await service.front_desk(previous=200000,current=50000)
+        now[0]+=600;await service.front_desk()
+        assert calls==['bind','compaction']
+        now[0]+=600
+        (tmp_path/'agents/assistant_baseline.md').write_text('changed again')
+        await service.front_desk();assert calls[-1]=='requested'
+        comp.current['generation']='g2';await service.front_desk();assert calls[-1]=='restore'
+        record=await service._read_record('front_desk')
+        record.update(delivery_status='pasted_unsubmitted',pending=False)
+        await service._write_record('front_desk',record)
+        await service.front_desk(previous=200000,current=50000)
+        assert (await service._read_record('front_desk'))['pending_reason']=='compaction'
+        assert len(calls)==4
+    asyncio.run(go())

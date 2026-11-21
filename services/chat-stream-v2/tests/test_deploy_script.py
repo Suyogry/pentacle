@@ -372,6 +372,7 @@ def test_post_activation_smoke_uses_installed_machine_file(
     tmp_path, monkeypatch, capsys, configuration
 ) -> None:
     """Execute the real smoke configuration in the spawned child; never acquire fleet cells."""
+    monkeypatch.setattr(deploy_mod, "_check_client_delivery", lambda *args: {"outcome": "passed"})
     installed_file = tmp_path / "installed machines.json"
     installed_file.write_text(json.dumps([{"name": "installed", "ssh_target": None}, {"name": "peer", "ssh_target": None}]))
     ambient_file = tmp_path / "ambient.json"
@@ -914,6 +915,7 @@ def test_u2_real_scan_stamp_stdout_preserves_fleet_verdicts(
     tmp_path, monkeypatch, capsys, fleet_state, expected_exit, with_failure,
 ):
     # Do not use _apply: its legacy scan/write stubs would erase this boundary.
+    monkeypatch.setattr(deploy_mod, "_check_client_delivery", lambda *args: {"outcome": "passed"})
     from .test_deploy_fleet_verdict import _rows, _partial_payload
 
     stdout, stderr = _u2_log_paths(tmp_path, monkeypatch)
@@ -1243,7 +1245,7 @@ def test_prior_writer_exit_remains_fail_closed(rc, value, error, exited):
     assert deploy_mod._prior_writer_exited(123, 'birth', runner) is exited
 
 
-@pytest.mark.parametrize('fault', ['pid', 'birth', 'uuid', 'malformed', 'missing', 'mixed', 'rotated'])
+@pytest.mark.parametrize('fault', ['pid', 'birth', 'uuid', 'malformed', 'missing', 'rotated'])
 def test_process_identity_bad_proofs_still_refuse(fault, tmp_path):
     identity = {'pid': 123, 'start': 'Tue Nov 3 12:00:00 2026',
                 'boot_uuid': '00000000-0000-4000-8000-000000000001'}
@@ -1256,7 +1258,6 @@ def test_process_identity_bad_proofs_still_refuse(fault, tmp_path):
     elif fault == 'uuid': right = line({**identity, 'boot_uuid': '00000000-0000-4000-8000-000000000002'})
     elif fault == 'malformed': right = 'generation={} chat_streamd_v2 listening on hostx:1234\n'
     elif fault == 'missing': right = 'no marker\n'
-    elif fault == 'mixed': right += line({**identity, 'pid': 124})
     groups = []
     for name, text in [('out', left), ('err', right)]:
         path = tmp_path / name

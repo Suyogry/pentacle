@@ -266,7 +266,7 @@ def direct_dispatch_envelope(
         f"--request-id publish:{dispatch_id} --composite-stream-id {config.stream_id} "
         f"--dispatch-id {dispatch_id} --reply-to-message-id {input_id} "
         f"{question_arg}--publish-kind prose --response-state final "
-        "--message <safely quoted final answer>"
+        "--owes <none or safely quoted label> --message <safely quoted final answer>"
     )
     original_json = json.dumps(original_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     wire_body = (
@@ -379,9 +379,11 @@ class AssistantComposite:
         sessions: Any = None,
     ) -> None:
         self.store = store
+        from assistant_owed import OwedItems
+        self.owed = OwedItems(self)
         self.sessions = sessions
         from front_desk_digest import FrontDeskDigest
-        self.front_desk_digest = FrontDeskDigest(store, lambda: self.config)
+        self.front_desk_digest = FrontDeskDigest(store, lambda: self.config, lambda: self.sessions)
         self.env_config = config
         self.config = config
         self.router = router
@@ -1719,7 +1721,8 @@ class AssistantComposite:
             "type", "request_id", "composite_stream_id", "dispatch_id",
             "reply_to_message_id", "reply_to_question_id", "publish_kind", "message",
             "attachment_ids", "evidence_refs", "response_state", "reply_to_message_ids",
-            "note_type", "ref",
+            "note_type", "ref", "note_reason",
+            "owes", "owes_due", "owes_spec", "owes_lane", "closes",
         }
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
             raise ValueError("assistant_publish_payload_invalid")
@@ -1833,9 +1836,10 @@ class AssistantComposite:
             "attachment_ids": attachment_ids,
             "evidence_refs": evidence_refs,
         }
-        for field in ("note_type", "ref"):
-            if field in msg:
-                canonical_payload[field] = msg[field]
+        # A trimmed `note_reason` is stored but never rendered (strict_publication).
+        notes = {field: msg[field].strip() if field == "note_reason" and isinstance(msg[field], str) else msg[field]
+                 for field in ("note_type", "ref", "note_reason") if field in msg}
+        canonical_payload.update(notes)
         if response_state is not None:
             canonical_payload["response_state"] = response_state
         if reply_to_message_ids is not None:
@@ -1870,9 +1874,8 @@ class AssistantComposite:
             # Mirror correlation matches a turn's proactive publication by seat and generation.
             event["raw"]["actor_generation"] = actor_generation
             event["raw"]["published_by"] = {"stream_id": actor_stream_id, "generation": actor_generation}
-            for field in ("note_type", "ref"):
-                if field in msg:
-                    event[field] = event["raw"][field] = msg[field]
+            for field, value in notes.items():
+                event[field] = event["raw"][field] = value
         stored = await self.store.record_assistant_composite_publication(
             stream_id=self.config.stream_id, publication_key=publication_key,
             dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,
@@ -1888,12 +1891,19 @@ class AssistantComposite:
             proactive_binding_name=self.config.name if proactive else None,
             proactive_env_binding=self._env_binding() if proactive else None,
             reply_to_message_ids=reply_to_message_ids,
+            owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if k in msg},
+            owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
         )
-        await self.refresh_activity()
         if not stored.get("duplicate"):
             self._advance_summary(stored["event"])
-            if self.broadcast is not None:
-                await self.broadcast({"type": "chat.event", "event": stored["event"]})
+        # A proactive retry can follow a committed publication whose live fanout
+        # was interrupted. Replay its durable event identity; clients deduplicate
+        # live/history overlap by daemon_seq. Activity refresh must not prevent
+        # delivery of a note that has already committed.
+        if self.broadcast is not None and (proactive or not stored.get("duplicate")):
+            await self.broadcast({"type": "chat.event", "event": stored["event"]})
+        await self.refresh_activity()
+        if not stored.get("duplicate"):
             # One push per committed user-facing reply.  The publish-key dedup means
             # replays/reconnects (duplicate=True) never re-push.
             if (self.reply_push is not None and kind == "prose" and response_state == "final"):
@@ -1908,6 +1918,8 @@ class AssistantComposite:
             "type": "assistant.publish.ok", "publication_key": publication_key,
             "event_id": stored["event_id"], "duplicate": bool(stored.get("duplicate")),
             "closed_dispatch_ids": list(stored.get("closed_dispatch_ids") or []),
+            "owed_id": stored.get("owed_id"),
+            "closed_owed_ids": stored.get("closed_owed_ids", []),
         }
 
     async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:

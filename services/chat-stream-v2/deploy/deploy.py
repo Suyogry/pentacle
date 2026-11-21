@@ -195,15 +195,28 @@ def _read_stamp(repo: Path, service: ServiceConfig) -> dict[str, object]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+from deploy.ordinary_recovery import ACTIVE as _ORDINARY_RECOVERY
+
 def _write_stamp(repo: Path, service: ServiceConfig, stamp: dict[str, object]) -> None:
     path = _stamp_path(repo, service)
+    durable = _ORDINARY_RECOVERY.get()
+    if durable is not None:
+        durable.publish(path, (json.dumps(stamp, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(), 0o600)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         fd = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(stamp, indent=2, sort_keys=True) + "\n")
+            stream.write(json.dumps(stamp, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary_path, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -352,6 +365,7 @@ def _gate_environment(repo: Path, service: ServiceConfig | None = None) -> dict[
         "PATH": path,
         "PYTHON": str(python),
         "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
         **_gate_tier_timeouts(),
     }
 
@@ -795,6 +809,10 @@ def _usage_collector_plist_path() -> Path:
 
 
 def _write_bytes(path: Path, contents: bytes) -> None:
+    durable = _ORDINARY_RECOVERY.get()
+    if durable is not None:
+        durable.publish(path, contents)
+        return
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         temporary.write_bytes(contents)
@@ -898,6 +916,16 @@ def _ensure_launchd_environment(
     *,
     launchd_environment: Sequence[tuple[str, str]] | None = None,
 ) -> bool:
+    if _ORDINARY_RECOVERY.get() is not None:
+        path = _launchd_plist_path(service.launchd_label)
+        value = plistlib.loads(path.read_bytes())
+        current = value.setdefault("EnvironmentVariables", {})
+        changes = dict(launchd_environment or service.launchd_environment)
+        changed = any(current.get(k) != v for k, v in changes.items())
+        if changed:
+            current.update(changes)
+            _write_plist(path, value)
+        return changed
     current = _launchd_environment(service.launchd_label)
     plist_path = _launchd_plist_path(service.launchd_label)
     changed = False
@@ -927,6 +955,11 @@ def _ensure_launchd_standard_error_path(service: ServiceConfig, runner: Runner) 
     emergency = str(Path(current).expanduser().parent / LAUNCHD_EMERGENCY_STDERR_NAME)
     if current == emergency:
         return False
+    if _ORDINARY_RECOVERY.get() is not None:
+        path = _launchd_plist_path(service.launchd_label)
+        value = plistlib.loads(path.read_bytes()); value["StandardErrorPath"] = emergency
+        _write_plist(path, value)
+        return True
     _checked(
         ("plutil", "-replace", "StandardErrorPath", "-string", emergency, str(_launchd_plist_path(service.launchd_label))),
         REPO_ROOT,
@@ -1573,7 +1606,7 @@ def _scan_slow_consumer_window(
         )
         return {**scan, "attribution": attribution, "scan_complete": True, "inputs": inputs,
                 "selected_inputs": [item for group in selected for item in group],
-                "old_generation": {"basis": "pre-marker range: outgoing tail plus incoming boot logs",
+                "old_generation": {"basis": "retained ranges outside the activated generation",
                                    "inputs": [item for group in preceding for item in group],
                                    "classifier": prior_scan},
                 "bytes_read": sum(i["bytes_read"] for i in inputs),
@@ -1755,7 +1788,8 @@ def _verify_direct_restoration(service, repo, stamp, boot, runner, runtime=None)
     env = plist.get("EnvironmentVariables", {})
     machines = env.get("PENTACLE_MACHINES_FILE", "")
     policy = coordinated.read_json(env.get("PENTACLE_PROVIDER_ACCOUNT_POLICY", ""))
-    scope = coordinated.host_scope(machines, _declared_release_scope(stamp.get("release_exclusions", [])))
+    scope = coordinated.host_scope(machines, _declared_release_scope(
+        stamp.get("release_exclusions", []), historical=True))
     accounts = runtime.account_snapshot(policy, runtime.database(plist),
         accounts=stamp.get("smoke_accounts"), scope=scope)
     bindings = [b for b in accounts["selected_bindings"] if b["host"] in scope["included_hosts"]]
@@ -1775,10 +1809,14 @@ def _notify_failed_checks(repo, service, sha, checks, runner):
     failed = {name: result for name, result in checks.items() if result.get("outcome") != "passed"}
     if not failed:
         return
+    delivery = failed.get("client_delivery", {})
+    dedup_key = f"release-check:{sha}"
+    if delivery.get("classification") == "delivery_failure" and delivery.get("correlation_id"):
+        dedup_key += ":" + delivery["correlation_id"]
     _checked((_resolve_agent_orch(repo, service), "notify", "--producer", "release-check",
         "--severity", "critical", "--title", "BLOCKER: active release has failed checks",
         "--message", json.dumps({"sha": sha, "checks": failed}, sort_keys=True),
-        "--dedup-key", f"release-check:{sha}"), repo, runner)
+        "--dedup-key", dedup_key), repo, runner)
 
 
 def _release_machines_file(service, repo):
@@ -1787,37 +1825,104 @@ def _release_machines_file(service, repo):
     return str((path if path.is_absolute() else repo / path).resolve()) if value else ""
 
 
-def _declared_release_scope(declarations):
+def _declared_release_scope(declarations, *, historical=False):
     return [{"host": row["host"], "reason": row["reason"],
-             "authority": row["readiness_item"]} for row in declarations]
+             "authority": row["readiness_item"]} for row in declarations
+            if row.get("status") == "active" or (historical and "status" not in row)]
 
 
-def release_exclusions(service, repo):
-    """Read the one installed declaration home; FD removes closed readiness items."""
+def release_exclusions(service, repo, *, now=None):
+    """Evaluate exclusions from the installed catalog at this occurrence."""
     machines = _release_machines_file(service, repo)
     try:
         value = json.loads(Path(machines).read_text()) if machines else {}
     except (OSError, ValueError):
-        # The existing fleet report records a missing or malformed catalog.
-        # Do not add a pre-activation refusal or exclude any host for it.
+        # The fleet check independently records unusable machine configuration.
         return []
     rows = value.get("release_exclusions", []) if isinstance(value, dict) else []
-    if not isinstance(rows, list) or any(not isinstance(row, dict)
-            or set(row) != {"host", "reason", "readiness_item"}
-            or any(not isinstance(row[k], str) or not row[k].strip() for k in row)
-            for row in rows):
-        raise DeployError("release exclusions require host, reason and readiness_item")
-    if rows:
+    if not isinstance(rows, list):
+        return [{"status": "invalid", "validation_error": "exclusions_must_be_a_list"}]
+
+    now = now if now is not None else datetime.now(timezone.utc)
+    legacy_fields = {"host", "reason", "readiness_item"}
+    fields = legacy_fields | {"owner", "starts_at", "expires_at"}
+    decisions = []
+    for row in rows:
+        if not isinstance(row, dict) or any(
+                not isinstance(value, str) or not value.strip() or len(value) > 1024
+                for value in row.values()):
+            decisions.append({"status": "invalid", "validation_error": "invalid_exclusion_fields"})
+            continue
+        record = {key: value for key, value in row.items() if key in fields}
+        if set(row) == legacy_fields:
+            decisions.append({**record, "status": "migration_required"})
+            continue
         try:
-            coordinated.host_scope(machines, _declared_release_scope(rows))
-        except coordinated.Invalid as exc:
-            raise DeployError(str(exc)) from exc
-    return rows
+            if set(row) != fields:
+                raise ValueError("invalid exclusion fields")
+            start, end = (datetime.fromisoformat(row[key].replace("Z", "+00:00"))
+                          for key in ("starts_at", "expires_at"))
+            if start.utcoffset() is None or end.utcoffset() is None or end <= start:
+                raise ValueError("invalid exclusion window")
+        except ValueError:
+            decisions.append({**record, "status": "invalid", "validation_error": "invalid_exclusion_window"})
+            continue
+        status = "pending" if now < start else "expired" if now >= end else "active"
+        decisions.append({**record, "status": status})
+
+    active = _declared_release_scope(decisions)
+    if active:
+        try:
+            coordinated.host_scope(machines, active)
+        except (OSError, ValueError, coordinated.Invalid):
+            return [{**row, "status": "invalid", "validation_error": "invalid_exclusion_scope"}
+                    if row["status"] == "active" else row for row in decisions]
+    return decisions
+
+
+def _client_delivery_cause(service, repo):
+    """The installed catalog can route recurrence to an existing work item."""
+    try:
+        machines = json.loads(Path(_release_machines_file(service, repo)).read_bytes())
+    except (OSError, ValueError):
+        return None
+    item = machines.get("client_delivery_incident") if isinstance(machines, dict) else None
+    return item if isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}", item) else None
+
+
+def _check_client_delivery(service, repo, sha, pid, process_start, runner):
+    failure = {"outcome": "failed", "classification": "infrastructure", "phase": "precondition",
+               "release_sha": sha, "reason": "client_probe_unavailable"}
+    try:
+        probe = runner((str(_venv_python(repo, service)),
+                        str(repo / V2_SERVICE_PATH / "tools/release_client_delivery.py"),
+                        "--target-sha", sha, "--active-pid", str(pid or 0)), repo)
+        report = _smoke_payload(probe)
+        if report.get("release_sha") != sha:
+            return failure
+        identity = report.get("active_instance") or {}
+        if report.get("phase") != "precondition":
+            if (not process_start or identity.get("pid") != pid or identity.get("sha") != sha
+                    or _process_start(pid, runner) != process_start
+                    or _launchd_state(service.launchd_label, runner).pid != pid):
+                return {**report, **failure, "reason": "active_instance_unconfirmed"}
+            identity["process_start"] = process_start
+        if probe.returncode == 0 and report.get("outcome") == "passed":
+            assertions = report.get("assertions") or {}
+            if (report.get("teardown") == "passed" and all(assertions.get(name) == "passed"
+                    for name in ("subscribe", "publish", "receive", "reconnect", "recover", "merge"))):
+                return report
+        if probe.returncode and report.get("outcome") == "failed":
+            return report
+    except Exception:
+        # The process or transport may contain credentials in its output.
+        return failure
+    return failure
 
 
 def run_post_release_checks(service, repo, sha, stamp, *, runner,
                             prior_log_size=None, prior_pid=None, prior_start=None, boot=None,
-                            fleet_smoke_check=None, no_outgoing_writer=None):
+                            fleet_smoke_check=None, no_outgoing_writer=None, nightly_receipt=None):
     """Shared ordinary/coordinated/nightly reports. Never restarts a service."""
     if boot is None:
         state = _launchd_state(service.launchd_label, runner)
@@ -1838,13 +1943,15 @@ def run_post_release_checks(service, repo, sha, stamp, *, runner,
             checks["fleet_smoke"] = fleet_smoke_check()
         else:
             machines_file = _release_machines_file(service, repo)
-            declarations = _declared_release_scope(stamp.get("release_exclusions", []))
+            decisions = stamp.get("release_exclusions", [])
+            declarations = _declared_release_scope(decisions)
             accounts = stamp.get("smoke_accounts", [])
             args = tuple(arg for entry in accounts for arg in ("--account", entry))
             if "test_profile" in stamp:
                 frozen = _write_test_profile(repo, service, stamp["test_profile"])
-                if _release_test_profile(repo, service, runner) != stamp["test_profile"]:
-                    raise DeployError("test profile/settings drift before canary")
+                current_profile = _release_test_profile(repo, service, runner)
+                if current_profile["providers"] != stamp["test_profile"]["providers"]:
+                    raise DeployError("test_prompt profile drift before canary")
                 args += ("--test-profile-snapshot", str(frozen))
             smoke = runner(("/usr/bin/env", "-u", "PENTACLE_MACHINES_JSON", "-u", "PENTACLE_SMOKE_HOSTS",
                 "-u", "PENTACLE_SMOKE_ACCOUNTS", "-u", "PENTACLE_SMOKE_EXCLUDED_HOSTS",
@@ -1854,8 +1961,17 @@ def run_post_release_checks(service, repo, sha, stamp, *, runner,
             checks["fleet_smoke"] = _fleet_smoke_verdict(smoke, machines_file,
                 accounts=accounts, test_profile=stamp.get("test_profile"),
                 declared_exclusions=declarations or None)
+            fleet = checks["fleet_smoke"]
+            issues = [row for row in decisions
+                      if row.get("status", "migration_required") in {"invalid", "migration_required"}]
+            if issues:
+                fleet["exclusion_issues"] = issues
+                fleet["full_fleet_acceptance"] = False
+            if issues and fleet["outcome"] == FLEET_SMOKE_PASSED:
+                fleet["outcome"] = FLEET_SMOKE_UNTESTED
     except Exception as exc:
         checks["fleet_smoke"] = {"outcome": "failed", "detail": f"{type(exc).__name__}: {exc}"}
+    active_start = None
     try:
         active_start = _process_start(boot.pid, runner)
         guard = stamp.get("restart_guard") or {}
@@ -1884,11 +2000,19 @@ def run_post_release_checks(service, repo, sha, stamp, *, runner,
         checks["front_desk"] = report
     except Exception as exc:
         checks["front_desk"] = {"outcome": "failed", "detail": f"{type(exc).__name__}: {exc}"}
+    delivery = _check_client_delivery(service, repo, sha, boot.pid, active_start, runner)
+    delivery["cause_target"] = _client_delivery_cause(service, repo)
+    delivery["receipt"] = str(nightly_receipt or _stamp_path(repo, service))
+    checks["client_delivery"] = delivery
     stamp.update(checks)
     stamp["disposition"] = ("active and checks passed" if all(r.get("outcome") == "passed" for r in checks.values())
                             else "active with failed checks")
+    notifications = dict(checks)
+    if nightly_receipt is not None and delivery.get("classification") == "delivery_failure":
+        # The scheduler's report owns the deduplicated recurrence notification.
+        notifications.pop("client_delivery")
     try:
-        _notify_failed_checks(repo, service, sha, checks, runner)
+        _notify_failed_checks(repo, service, sha, notifications, runner)
     except Exception as exc:
         stamp["blocker_notify_error"] = f"{type(exc).__name__}: {exc}"
     return checks
@@ -1901,6 +2025,7 @@ def _apply_post_activation(
     verify_boot: Callable[..., BootReadback] = verify_fresh_daemon_log_line,
     verify_runtime: Callable[..., tuple[bool, dict[str, object]]] = _verify_runtime_sha,
     activated_plist_digest: str | None = None, restoration_runtime=None,
+    inherited_receipt_sha256: str | None = None,
 ) -> None:
     """Only boot and target-commit readbacks decide whether to restore."""
     stamp["serving"] = False
@@ -1919,6 +2044,8 @@ def _apply_post_activation(
             stamp["daemon_runtime_readback"] = {"target_sha": sha,
                 "outcome": RUNTIME_SHA_OBSERVED if confirmed else RUNTIME_SHA_NOT_CONFIRMED, **observed}
             stamp["serving"] = confirmed
+            if confirmed and _ORDINARY_RECOVERY.get() is not None:
+                _ORDINARY_RECOVERY.get().observed_process()
             if confirmed:
                 if activated_plist_digest is not None:
                     stamp["launchd_plist_digest"] = activated_plist_digest
@@ -1941,6 +2068,9 @@ def _apply_post_activation(
                     stamp["disposition"] = "active with failed checks"
                     run_post_release_checks(service, repo, sha, stamp, runner=runner,
                         prior_log_size=prior_log_size, prior_pid=prior_pid, prior_start=prior_start, boot=boot)
+                    if stamp.get("coordinated_receipt") and stamp.get("fleet_smoke", {}).get("outcome") == "passed":
+                        from deploy.restoration import complete_ordinary_qualification
+                        complete_ordinary_qualification(stamp, inherited_receipt_sha256)
     except Exception as exc:
         stamp["post_activation_error"] = f"{type(exc).__name__}: {exc}"
         if stamp["serving"]:
@@ -2181,8 +2311,21 @@ def deploy(service: ServiceConfig, *, release_checkout: Path, ref: str,
            coordinated_plan: Path | None = None, coordinated_receipt: Path | None = None,
            prepare_only: bool = False, smoke_accounts: Sequence[str] | None = None,
            recovery_authorization: Path | None = None, recovery_go_tell_id: str | None = None,
-           read_timing_receipt: Path | None = None, runner: Runner) -> dict[str, object]:
-    if (recovery_authorization is not None or recovery_go_tell_id is not None) and (
+           read_timing_receipt: Path | None = None,
+           ordinary_recovery_bundle: Path | None = None, recover_ordinary: Path | None = None,
+           ordinary_recovery_authorization: Path | None = None, ordinary_recovery_status: Path | None = None,
+           runner: Runner) -> dict[str, object]:
+    ordinary_read = ordinary_recovery_status is not None
+    ordinary_recover = recover_ordinary is not None
+    if sum(v is not None for v in (ordinary_recovery_bundle, recover_ordinary, ordinary_recovery_status)) > 1:
+        raise DeployError("ordinary recovery modes are mutually exclusive")
+    if any(v is not None for v in (ordinary_recovery_bundle, recover_ordinary, ordinary_recovery_status)):
+        if (service.name != 'chat-streamd-v2' or skip_kickstart or rollback or coordinated_plan is not None
+                or coordinated_receipt is not None or prepare_only or recovery_authorization is not None):
+            raise DeployError("ordinary recovery cannot combine with another deployment mode")
+    if (ordinary_recovery_authorization is not None) != ordinary_recover or (ordinary_recover and not recovery_go_tell_id):
+        raise DeployError("ordinary recovery requires its separate authorization and GO id")
+    if not ordinary_recover and (recovery_authorization is not None or recovery_go_tell_id is not None) and (
             not rollback or coordinated_receipt is None or coordinated_plan is not None or prepare_only
             or recovery_authorization is None or not recovery_go_tell_id):
         raise DeployError("recovery controller authorization requires --rollback --coordinated-receipt and --recovery-go-tell-id")
@@ -2197,6 +2340,17 @@ def deploy(service: ServiceConfig, *, release_checkout: Path, ref: str,
     repo = release_checkout.expanduser().resolve()
     try:
         with coordinated.transaction_lock(repo) as root:
+            from deploy.ordinary_recovery import Bundle, OrdinaryRuntime, fence
+            fence(repo, recovering=recover_ordinary or ordinary_recovery_status)
+            if ordinary_recover or ordinary_read:
+                adapter = OrdinaryRuntime(sys.modules[__name__], service, repo, runner,
+                    stream=deployer_stream_id or "", boot_wait_seconds=boot_wait_seconds)
+                bundle = Bundle(adapter, recover_ordinary or ordinary_recovery_status)
+                if ordinary_read:
+                    bundle.load()
+                    return {"ordinary_recovery_status": bundle.state(), "bundle_sha256": bundle.bundle['sha256'],
+                            "operation": bundle.bundle['operation'], "prepared_only": True}
+                return bundle.recover(ordinary_recovery_authorization, recovery_go_tell_id)
             if coordinated_mode:
                 from deploy.coordinated_runtime import Runtime
                 adapter = Runtime(sys.modules[__name__], service, repo, runner,
@@ -2214,7 +2368,7 @@ def deploy(service: ServiceConfig, *, release_checkout: Path, ref: str,
                 gate_evidence=gate_evidence, deployer_stream_id=deployer_stream_id,
                 skip_kickstart=skip_kickstart, log_guard_dir=log_guard_dir,
                 boot_wait_seconds=boot_wait_seconds, smoke_accounts=smoke_accounts,
-                read_timing_receipt=read_timing_receipt, runner=runner)
+                read_timing_receipt=read_timing_receipt, ordinary_recovery_bundle=ordinary_recovery_bundle, runner=runner)
     except (coordinated.Invalid, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
         raise DeployError(str(exc)) from exc
 
@@ -2244,7 +2398,11 @@ def _write_test_profile(repo, service, profile):
     from _shared.spawn_profiles import validate_test_profile
     path = _stamp_path(repo, service).with_name(service.name + ".test-profile.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    coordinated.atomic_json(path, validate_test_profile(profile))
+    durable = _ORDINARY_RECOVERY.get()
+    if durable is not None:
+        durable.publish(path, coordinated.canonical(validate_test_profile(profile)) + b"\n", 0o600)
+    else:
+        coordinated.atomic_json(path, validate_test_profile(profile))
     return path
 
 
@@ -2261,6 +2419,7 @@ def _deploy_ordinary(
     boot_wait_seconds: float = DEFAULT_BOOT_WAIT_SECONDS,
     smoke_accounts: Sequence[str] | None = None,
     read_timing_receipt: Path | None = None,
+    ordinary_recovery_bundle: Path | None = None,
     runner: Runner,
 ) -> dict[str, object]:
     repo = release_checkout.expanduser().resolve()
@@ -2290,6 +2449,12 @@ def _deploy_ordinary(
     if not helper_identity_equal:
         raise DeployError("code identity changes require an admitted coordinated plan before checkout mutation")
 
+    inherited_seal = None
+    if ancestry and not rollback:
+        from deploy.restoration import inherited_receipt_seal
+        inherited_seal = inherited_receipt_seal(ancestry)
+        if prior_stamp.get('sha') != prior_sha or prior_stamp.get('coordinated_receipt') != ancestry:
+            raise DeployError('inherited receipt/source conflicts with retained prior stamp')
     restoration_runtime = None
     if service.name == "chat-streamd-v2":
         from deploy.restoration import qualified_prior, qualification_stamp
@@ -2319,181 +2484,217 @@ def _deploy_ordinary(
     if service.name == "chat-streamd-v2" and not rollback:
         _load_read_timing_receipt(read_timing_receipt, sha)
     declarations = release_exclusions(service, repo) if service.name == "chat-streamd-v2" else []
-    with _PreActivationTransaction(repo, prior_sha, stamp_path, prior_stamp_bytes, runner) as transaction:
-        if not skip_kickstart:
-            transaction.remember_file(_launchd_plist_path(service.launchd_label))
-            policy_path = _launchd_environment(service.launchd_label).get("PENTACLE_PROVIDER_ACCOUNT_POLICY")
-            if policy_path:
-                transaction.remember_file(Path(policy_path).expanduser())
-        _checked(("git", "checkout", "--detach", sha), repo, runner)
-        requirements_hash = verify_venv(repo, service, prior_stamp, runner)
-        gates = {
-            "gate": evidence.get("gate"),
-            "tiers": list(evidence.get("tiers") or []),
-            "generated_at": evidence.get("generated_at"),
-            "evidence_source": evidence_source,
-        }
-        profile = None
-        if service.name == "chat-streamd-v2" and not rollback:
-            profile = _release_test_profile(repo, service, runner)
-        log_paths = _daemon_log_paths(service)
-        log_path = log_paths[0] if log_paths else None
-        if log_path is None and not skip_kickstart:
-            # Refuse now rather than from inside the readback: exit 2 promises "nothing was
-            # kickstarted", and raising this after the restart would make that promise false.
-            raise DeployError("daemon log path is not configured in launchd")
-        prior_log_size = _capture_log_offsets(log_paths) if log_paths else None
-        stamp = {
-            "service": service.name,
-            "ref": deploy_ref,
-            "sha": sha,
-            "prior_sha": prior_sha,
-            "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "deployer_stream_id": deployer_stream_id or os.environ.get("AGENT_ORCH_STREAM_ID") or "",
-            "requirements_hash": requirements_hash,
-            "asset_store": _asset_store_identity(service),
-            "gates": gates,
-            "release_exclusions": declarations,
-        }
-        if profile is not None:
-            stamp.update(test_profile=profile)
-        if rollback and service.name == "chat-streamd-v2":
-            stamp["verification_kind"] = "restoration"
-        if ancestry:
-            stamp["coordinated_receipt"] = ancestry
-        if service.name == 'chat-streamd-v2':
-            configured = _launchd_environment(service.launchd_label)
-            entries = (list(smoke_accounts) if smoke_accounts is not None else
-                prior_stamp.get('smoke_accounts', []) if rollback else
-                [v for v in configured.get('PENTACLE_SMOKE_ACCOUNTS', '').split(',') if v])
-            if entries:
-                from tools.spawn_fleet_smoke import account_map
-                try:
-                    if not all(isinstance(v, str) for v in entries):
-                        raise ValueError('accounts must be declarations')
-                    hosts, _, _ = _fleet_smoke_hosts(configured.get('PENTACLE_MACHINES_FILE', ''))
-                    hosts = [host for host in hosts if host not in {row['host'] for row in declarations}]
-                    account_map(entries, tuple((h, p, m) for h in hosts
-                        for p in ('claude', 'codex') for m in ('prompted', 'promptless')))
-                except (ValueError, OSError) as exc:
-                    raise DeployError('invalid deployment account mapping: ' + str(exc)) from exc
-                stamp['smoke_accounts'] = entries
-        if service.name == "chat-streamd-v2":
-            if rollback:
-                qualification = prior_stamp.get("prior_qualification")
-                if isinstance(qualification, dict) and qualification.get("sha") == sha:
-                    stamp["restored_qualification"] = qualification
-            else:
-                stamp["prior_qualification"] = {"sha": prior_sha, "stamp": qualification_stamp(prior_stamp)}
-        activation_runtime_manifest = runtime_manifest(repo, service, runner)
-        stamp["activation_runtime_manifest"] = activation_runtime_manifest
-        if not skip_kickstart:
-            stamp["restart_guard"] = verify_deploy_guard(
-                service, str(stamp["deployer_stream_id"]), runner, repo=repo, sha=sha,
-                rollback=rollback, rollback_from_sha=prior_sha,
-            )
-        activation_launchd_environment = service.launchd_environment
-        if not skip_kickstart:
-            activation_launchd_environment = _launchd_environment_for_release(repo, service)
-        launchd_environment_changed = False
-        usage_probe_launchd_changed = False
-        plist_digest_diverged = False
-        activated_plist_digest: str | None = None
-        if not skip_kickstart:
+    durable = None
+    token = None
+    if ordinary_recovery_bundle is not None:
+        from deploy.ordinary_recovery import Bundle, OrdinaryRuntime
+        configured = _launchd_environment(service.launchd_label)
+        entries = list(smoke_accounts) if smoke_accounts is not None else [v for v in configured.get('PENTACLE_SMOKE_ACCOUNTS', '').split(',') if v]
+        adapter = OrdinaryRuntime(sys.modules[__name__], service, repo, runner,
+            stream=deployer_stream_id or "", boot_wait_seconds=boot_wait_seconds)
+        durable = Bundle.prepare(adapter, ordinary_recovery_bundle, prior_sha, sha, ancestry, entries)
+        token = _ORDINARY_RECOVERY.set(durable)
+    try:
+        with _PreActivationTransaction(repo, prior_sha, stamp_path, prior_stamp_bytes, runner) as transaction:
+            if durable is not None:
+                transaction.commit()  # Durable recovery owns failures; no in-memory callbacks.
+            if not skip_kickstart:
+                transaction.remember_file(_launchd_plist_path(service.launchd_label))
+                policy_path = _launchd_environment(service.launchd_label).get("PENTACLE_PROVIDER_ACCOUNT_POLICY")
+                if policy_path:
+                    transaction.remember_file(Path(policy_path).expanduser())
+            if durable is not None:
+                durable.persist(allowed_source=list({prior_sha, sha}))
+            _checked(("git", "checkout", "--detach", sha), repo, runner)
+            requirements_hash = verify_venv(repo, service, prior_stamp, runner)
+            gates = {
+                "gate": evidence.get("gate"),
+                "tiers": list(evidence.get("tiers") or []),
+                "generated_at": evidence.get("generated_at"),
+                "evidence_source": evidence_source,
+            }
+            profile = None
+            if service.name == "chat-streamd-v2" and not rollback:
+                profile = _release_test_profile(repo, service, runner)
+            log_paths = _daemon_log_paths(service)
+            log_path = log_paths[0] if log_paths else None
+            if log_path is None and not skip_kickstart:
+                # Refuse now rather than from inside the readback: exit 2 promises "nothing was
+                # kickstarted", and raising this after the restart would make that promise false.
+                raise DeployError("daemon log path is not configured in launchd")
+            prior_log_size = _capture_log_offsets(log_paths) if log_paths else None
+            stamp = {
+                "service": service.name,
+                "ref": deploy_ref,
+                "sha": sha,
+                "prior_sha": prior_sha,
+                "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "deployer_stream_id": deployer_stream_id or os.environ.get("AGENT_ORCH_STREAM_ID") or "",
+                "requirements_hash": requirements_hash,
+                "asset_store": _asset_store_identity(service),
+                "gates": gates,
+                "release_exclusions": declarations,
+            }
+            if profile is not None:
+                stamp.update(test_profile=profile)
+            if rollback and service.name == "chat-streamd-v2":
+                stamp["verification_kind"] = "restoration"
+            if ancestry:
+                stamp["coordinated_receipt"] = ancestry
+            if service.name == 'chat-streamd-v2':
+                configured = _launchd_environment(service.launchd_label)
+                entries = (list(smoke_accounts) if smoke_accounts is not None else
+                    prior_stamp.get('smoke_accounts', []) if rollback else
+                    [v for v in configured.get('PENTACLE_SMOKE_ACCOUNTS', '').split(',') if v])
+                if entries:
+                    from tools.spawn_fleet_smoke import account_map
+                    try:
+                        if not all(isinstance(v, str) for v in entries):
+                            raise ValueError('accounts must be declarations')
+                        hosts, _, _ = _fleet_smoke_hosts(configured.get('PENTACLE_MACHINES_FILE', ''))
+                        hosts = [host for host in hosts if host not in {row['host'] for row in declarations}]
+                        account_map(entries, tuple((h, p, m) for h in hosts
+                            for p in ('claude', 'codex') for m in ('prompted', 'promptless')))
+                    except (ValueError, OSError) as exc:
+                        raise DeployError('invalid deployment account mapping: ' + str(exc)) from exc
+                    stamp['smoke_accounts'] = entries
             if service.name == "chat-streamd-v2":
-                daemon_arguments = _launchd_plist(service.launchd_label).get("ProgramArguments")
-                if not isinstance(daemon_arguments, list) or not all(
-                    isinstance(value, str) for value in daemon_arguments
-                ):
-                    raise DeployError("v2 daemon plist has invalid ProgramArguments")
-                _validate_v2_launchd_program(repo, daemon_arguments)
-            base_environment_changed = _ensure_launchd_environment(service, runner)
-            stamp_environment_changed = _ensure_launchd_environment(
+                if rollback:
+                    qualification = prior_stamp.get("prior_qualification")
+                    if isinstance(qualification, dict) and qualification.get("sha") == sha:
+                        stamp["restored_qualification"] = qualification
+                else:
+                    stamp["prior_qualification"] = {"sha": prior_sha, "stamp": qualification_stamp(prior_stamp)}
+            activation_runtime_manifest = runtime_manifest(repo, service, runner)
+            stamp["activation_runtime_manifest"] = activation_runtime_manifest
+            if not skip_kickstart:
+                stamp["restart_guard"] = verify_deploy_guard(
+                    service, str(stamp["deployer_stream_id"]), runner, repo=repo, sha=sha,
+                    rollback=rollback, rollback_from_sha=prior_sha,
+                )
+            activation_launchd_environment = service.launchd_environment
+            if not skip_kickstart:
+                activation_launchd_environment = _launchd_environment_for_release(repo, service)
+            launchd_environment_changed = False
+            usage_probe_launchd_changed = False
+            plist_digest_diverged = False
+            activated_plist_digest: str | None = None
+            if not skip_kickstart:
+                if service.name == "chat-streamd-v2":
+                    daemon_arguments = _launchd_plist(service.launchd_label).get("ProgramArguments")
+                    if not isinstance(daemon_arguments, list) or not all(
+                        isinstance(value, str) for value in daemon_arguments
+                    ):
+                        raise DeployError("v2 daemon plist has invalid ProgramArguments")
+                    _validate_v2_launchd_program(repo, daemon_arguments)
+                base_environment_changed = _ensure_launchd_environment(service, runner)
+                stamp_environment_changed = _ensure_launchd_environment(
+                    service,
+                    runner,
+                    launchd_environment=activation_launchd_environment,
+                )
+                launchd_environment_changed = base_environment_changed or stamp_environment_changed
+                if service.name == "chat-streamd-v2":
+                    if durable is None:
+                        transaction.add_rollback(_v2_usage_probe_rollback(repo, runner))
+                    usage_probe_launchd_changed = _ensure_v2_usage_probe_launchd(repo, runner)
+                    if durable is not None:
+                        durable.observed_process()
+                    # Repoint StandardErrorPath off the retained legacy launchd.err to a fresh
+                    # emergency file. Runs after the usage-probe plist rewrite so it is not clobbered,
+                    # and after the rollback above so the daemon-plist preimage covers this edit.
+                    _ensure_launchd_standard_error_path(service, runner)
+                # Compute divergence AFTER every deploy-side plist edit, so the digest reflects the
+                # definition that will actually be bootstrapped. Reload when the on-disk managed
+                # definition is not what the last successful deploy bootstrapped (additive: only ever
+                # adds a reload, never removes one the prior triggers would have performed).
+                plist_digest_diverged, activated_plist_digest = _launchd_definition_out_of_sync(
+                    prior_stamp, service.launchd_label
+                )
+            stamp["launchd_environment"] = dict(activation_launchd_environment)
+            stamp["launchd_environment_changed"] = launchd_environment_changed
+            stamp["usage_probe_launchd_changed"] = usage_probe_launchd_changed
+            # Carry the last successfully bootstrapped digest forward unchanged; `_apply_post_activation`
+            # advances it to `activated_plist_digest` only on BOOT_OBSERVED.
+            stamp["launchd_plist_digest"] = (
+                prior_stamp.get("launchd_plist_digest") if isinstance(prior_stamp, dict) else None
+            )
+            if not skip_kickstart:
+                _assert_deploy_stamp_path(stamp_path, activation_launchd_environment)
+                restart_guard = stamp.get("restart_guard")
+                if not isinstance(restart_guard, dict):
+                    raise DeployError("restart activation requires verified sole-deployer guard evidence")
+                deployer_stream_id = stamp.get("deployer_stream_id")
+                if not (isinstance(deployer_stream_id, str) and deployer_stream_id):
+                    raise DeployError("restart activation requires a non-empty deployer stream id")
+                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                    raise DeployError("restart activation requires a full lowercase target SHA")
+                pre_restart_state = _launchd_state(service.launchd_label, runner)
+                prior_pid = pre_restart_state.pid
+                down = rollback and restart_guard.get("daemon_state") == "down"
+                if not (down and prior_pid is None) and (type(prior_pid) is not int or prior_pid <= 0):
+                    raise DeployError("restart activation requires a positive launchd PID")
+                requested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                stamp["restart_activation"] = _new_restart_activation(
+                    requested_at=requested_at,
+                    pre_restart_pid=prior_pid,
+                    target_sha=sha,
+                    deployer_stream_id=deployer_stream_id,
+                )
+                if down:
+                    stamp["restart_activation"]["daemon_state"] = "down"
+                    stamp["restart_activation"]["pre_restart_launchd_answered"] = pre_restart_state.answered
+            if profile is not None:
+                if _release_test_profile(repo, service, runner) != profile:
+                    raise DeployError("test profile/settings drift before activation")
+                _write_test_profile(repo, service, profile)
+            _write_stamp(repo, service, stamp)
+            transaction.commit()
+        if not skip_kickstart:
+            # `_apply_post_activation` restarts the daemon, classifies the result onto the stamp, and
+            # persists it — all inside one never-raising boundary. Once the kickstart fires the bounce
+            # is applied, and EXIT_REFUSED (2) must keep meaning "nothing was kickstarted". NOTHING
+            # here re-raises, so a post-activation failure (restart, readback, smoke, schedule, or the
+            # stamp write itself) can never both mislabel a live daemon as refused AND lose the record
+            # — the 2026-09-05 laneM/laneN bounces did exactly that on a workstation fleet-smoke miss whose
+            # _checked() raised before the stamp write.
+            _apply_post_activation(
                 service,
-                runner,
-                launchd_environment=activation_launchd_environment,
+                repo,
+                sha,
+                stamp,
+                prior_log_size=prior_log_size,
+                prior_pid=prior_pid,
+                reload_launchd=launchd_environment_changed or usage_probe_launchd_changed or plist_digest_diverged,
+                boot_wait_seconds=boot_wait_seconds,
+                runner=runner,
+                activated_plist_digest=activated_plist_digest,
+                inherited_receipt_sha256=inherited_seal,
+                **({"restoration_runtime":restoration_runtime} if restoration_runtime is not None else {}),
             )
-            launchd_environment_changed = base_environment_changed or stamp_environment_changed
-            if service.name == "chat-streamd-v2":
-                transaction.add_rollback(_v2_usage_probe_rollback(repo, runner))
-                usage_probe_launchd_changed = _ensure_v2_usage_probe_launchd(repo, runner)
-                # Repoint StandardErrorPath off the retained legacy launchd.err to a fresh
-                # emergency file. Runs after the usage-probe plist rewrite so it is not clobbered,
-                # and after the rollback above so the daemon-plist preimage covers this edit.
-                _ensure_launchd_standard_error_path(service, runner)
-            # Compute divergence AFTER every deploy-side plist edit, so the digest reflects the
-            # definition that will actually be bootstrapped. Reload when the on-disk managed
-            # definition is not what the last successful deploy bootstrapped (additive: only ever
-            # adds a reload, never removes one the prior triggers would have performed).
-            plist_digest_diverged, activated_plist_digest = _launchd_definition_out_of_sync(
-                prior_stamp, service.launchd_label
-            )
-        stamp["launchd_environment"] = dict(activation_launchd_environment)
-        stamp["launchd_environment_changed"] = launchd_environment_changed
-        stamp["usage_probe_launchd_changed"] = usage_probe_launchd_changed
-        # Carry the last successfully bootstrapped digest forward unchanged; `_apply_post_activation`
-        # advances it to `activated_plist_digest` only on BOOT_OBSERVED.
-        stamp["launchd_plist_digest"] = (
-            prior_stamp.get("launchd_plist_digest") if isinstance(prior_stamp, dict) else None
-        )
-        if not skip_kickstart:
-            _assert_deploy_stamp_path(stamp_path, activation_launchd_environment)
-            restart_guard = stamp.get("restart_guard")
-            if not isinstance(restart_guard, dict):
-                raise DeployError("restart activation requires verified sole-deployer guard evidence")
-            deployer_stream_id = stamp.get("deployer_stream_id")
-            if not (isinstance(deployer_stream_id, str) and deployer_stream_id):
-                raise DeployError("restart activation requires a non-empty deployer stream id")
-            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-                raise DeployError("restart activation requires a full lowercase target SHA")
-            pre_restart_state = _launchd_state(service.launchd_label, runner)
-            prior_pid = pre_restart_state.pid
-            down = rollback and restart_guard.get("daemon_state") == "down"
-            if not (down and prior_pid is None) and (type(prior_pid) is not int or prior_pid <= 0):
-                raise DeployError("restart activation requires a positive launchd PID")
-            requested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            stamp["restart_activation"] = _new_restart_activation(
-                requested_at=requested_at,
-                pre_restart_pid=prior_pid,
-                target_sha=sha,
-                deployer_stream_id=deployer_stream_id,
-            )
-            if down:
-                stamp["restart_activation"]["daemon_state"] = "down"
-                stamp["restart_activation"]["pre_restart_launchd_answered"] = pre_restart_state.answered
-        if profile is not None:
-            if _release_test_profile(repo, service, runner) != profile:
-                raise DeployError("test profile/settings drift before activation")
-            _write_test_profile(repo, service, profile)
-        _write_stamp(repo, service, stamp)
-        transaction.commit()
-    if not skip_kickstart:
-        # `_apply_post_activation` restarts the daemon, classifies the result onto the stamp, and
-        # persists it — all inside one never-raising boundary. Once the kickstart fires the bounce
-        # is applied, and EXIT_REFUSED (2) must keep meaning "nothing was kickstarted". NOTHING
-        # here re-raises, so a post-activation failure (restart, readback, smoke, schedule, or the
-        # stamp write itself) can never both mislabel a live daemon as refused AND lose the record
-        # — the 2026-09-05 laneM/laneN bounces did exactly that on a workstation fleet-smoke miss whose
-        # _checked() raised before the stamp write.
-        _apply_post_activation(
-            service,
-            repo,
-            sha,
-            stamp,
-            prior_log_size=prior_log_size,
-            prior_pid=prior_pid,
-            reload_launchd=launchd_environment_changed or usage_probe_launchd_changed or plist_digest_diverged,
-            boot_wait_seconds=boot_wait_seconds,
-            runner=runner,
-            activated_plist_digest=activated_plist_digest,
-            **({"restoration_runtime":restoration_runtime} if restoration_runtime is not None else {}),
-        )
-        if not stamp.get("serving"):
-            _restore_prior(service, repo, stamp, transaction, restoration_runtime,
-                runner=runner, boot_wait_seconds=boot_wait_seconds)
-    else:
-        stamp["prepared_only"] = True
-    return stamp
+            if not stamp.get("serving") and durable is None:
+                _restore_prior(service, repo, stamp, transaction, restoration_runtime,
+                    runner=runner, boot_wait_seconds=boot_wait_seconds)
+        else:
+            stamp["prepared_only"] = True
+        if durable is not None:
+            durable.finish(stamp)
+            stamp['ordinary_recovery_bundle'] = str(durable.folder)
+            stamp['ordinary_recovery_digest'] = durable.bundle['sha256']
+        return stamp
+    except Exception as exc:
+        if durable is None:
+            raise
+        # Do not promise "refused before change" after a durable operation began.
+        try: durable.persist(phase='recovery_required', result={'outcome':'recovery_required', 'error':type(exc).__name__})
+        except OSError: pass
+        known_serving = bool(locals().get('stamp', {}).get('serving'))
+        return {'sha':sha, 'serving':known_serving,
+                'disposition':'active with failed checks' if known_serving else 'target not active, restore unproven',
+                'ordinary_recovery_bundle':str(durable.folder), 'full_fleet_acceptance':False,
+                'recovery_required':True, 'error':type(exc).__name__}
+    finally:
+        if token is not None: _ORDINARY_RECOVERY.reset(token)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2502,6 +2703,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--release-checkout", type=Path, default=DEFAULT_RELEASE_CHECKOUT)
     parser.add_argument("--ref", default=DEFAULT_REF)
     parser.add_argument("--rollback", action="store_true")
+    parser.add_argument("--ordinary-recovery-bundle", type=Path, help="New private durable bundle for this ordinary forward operation.")
+    parser.add_argument("--recover-ordinary", type=Path, help="Recover one durable ordinary operation under separate FD authority.")
+    parser.add_argument("--ordinary-recovery-authorization", type=Path)
+    parser.add_argument("--ordinary-recovery-status", type=Path, help="Read exact current ordinary recovery state without mutation.")
     parser.add_argument("--gate-evidence", type=Path)
     parser.add_argument("--read-timing-receipt", type=Path,
                         help="Passing tools/read_timing.py receipt for the exact forward daemon SHA.")
@@ -2559,12 +2764,18 @@ def main(argv: list[str] | None = None) -> int:
             recovery_authorization=args.recovery_controller_authorization,
             recovery_go_tell_id=args.recovery_go_tell_id,
             read_timing_receipt=args.read_timing_receipt,
+            ordinary_recovery_bundle=args.ordinary_recovery_bundle,
+            recover_ordinary=args.recover_ordinary,
+            ordinary_recovery_authorization=args.ordinary_recovery_authorization,
+            ordinary_recovery_status=args.ordinary_recovery_status,
             runner=_run,
         )
     except DeployError as exc:
         print(f"deploy refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     print(json.dumps(stamp, sort_keys=True))
+    if stamp.get('outcome') == 'restored_unqualified':
+        return EXIT_PRIOR_RESTORED
     if stamp.get("prepared_only") or stamp.get("phase") == "discarded":
         return EXIT_OK
     disposition = stamp.get("disposition")

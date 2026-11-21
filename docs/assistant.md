@@ -60,7 +60,7 @@ python3 services/chat-stream-v2/main.py \
 python3 tools/bootstrap_assistant.py \
   --url ws://127.0.0.1:7791 --credential-file "$OPERATOR_CREDENTIAL" \
   --physical-host local --name Zephyr --provider codex \
-  --model gpt-6-sol --effort medium \
+  --model gpt-6.2-sol --effort medium \
   --private-workspace "$PRIVATE_WORKSPACE" \
   --instructions-file "$INSTRUCTIONS_FILE" --dry-run
 ```
@@ -441,14 +441,48 @@ omits the stamp and the wider scope; it never fails hello or a list. Lane
 The current bound seat may publish a `prose` or `status` note with
 `assistant publish --proactive`, or `send-file --to <assistant-stream>
 --proactive`. With strict publication enabled, pass `--note-type` as `result`,
-`problem`, `reminder`, or `relay`, and `--ref <kind>:<id>` naming an existing
-`message`, `lane`, `report`, `wake`, or `tell`. A reminder refers to a wake or
-message; a relay refers to a tell or message. The publication and chat event
-retain both fields. A proactive note whose NFKC-normalized, lower-cased text
+`problem`, `reminder`, `relay`, `started`, `change`, or `other`, and
+`--ref <kind>:<id>` naming an existing `message`, `lane`, `report`, `wake`, or
+`tell`. A reminder refers to a wake or message; a relay refers to a tell or
+message; a started note refers to a tell, message or lane. An `other` note
+requires `--why` (stored as `note_reason`, 1–200 characters after trimming);
+any other type refuses it, both with `assistant_publish_reason_required`. The
+publication and chat event retain these fields; clients do not render them.
+After commit, the daemon broadcasts the note before refreshing activity. Retrying
+the same proactive publication replays its stored `chat.event` with the same
+`daemon_seq`, so an interrupted broadcast can recover without another stored
+row. Clients deduplicate this replay and overlapping history; summary-mode web
+and mobile clients fetch history when opening or reconnecting to the chat.
+Retries do not repeat reply pushes. Notes without a final response state do not
+produce a reply push.
+At most one `started` and one `change` note per ref is accepted from the
+composite in 24 hours; a repeat is refused with `assistant_publish_repeat` and
+the earlier event id. That check reads only the window, through
+`idx_v2_assistant_publications_window`. A proactive note whose NFKC-normalized, lower-cased text
 matches a publication in the previous 60 minutes after Markdown emphasis and
 whitespace normalization is refused with `assistant_publish_duplicate_text`
 and the earlier event id. An identical request-key replay returns its receipt.
 The daemon verifies the bound seat and its generation on every publish.
+
+The advisor lists recent `other` notes and their reasons with a read-only,
+index-bounded query; set `COMPOSITE_STREAM_ID` to the composite stream id (here the last seven days;
+it never reads `kv`):
+
+```sh
+python3 - ~/.local/share/pentacle-stream/sessions.db "$COMPOSITE_STREAM_ID" <<'PY'
+import sqlite3, sys, time
+SQL = """
+SELECT created_at,event_id,json_extract(canonical_payload_json,'$.ref'),json_extract(canonical_payload_json,'$.note_reason')
+FROM v2_assistant_composite_publications INDEXED BY idx_v2_assistant_publications_window
+WHERE stream_id=? AND created_at>? AND dispatch_id=''
+AND json_extract(canonical_payload_json,'$.note_type')='other' ORDER BY created_at DESC
+"""
+since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+for row in db.execute(SQL, (sys.argv[2], since)):
+    print(*row, sep="\t")
+PY
+```
 
 ## Working with your assistant (coordination practices)
 
@@ -495,5 +529,8 @@ refresh is retried on a later context reading. The tell wakes the front desk
 without waiting for the digest. Before each ruling request or peer tell to the
 bound advisor, the daemon sends its current guidelines in a stamped tell. A
 missing or unreadable file is logged and retried; it does not block an advisor
-request. `inspect` includes `assistant_guidelines`, with the seat, last delivered
+request. A submitted baseline whose proof is still pending does not block the
+next request either. A baseline that may still be unsubmitted refuses advisor
+tells with `guidelines_delivery_unconfirmed` for at most ten minutes after it
+was sent. `inspect` includes `assistant_guidelines`, with the seat, last delivered
 identity and time, and whether the identity matches the current files.

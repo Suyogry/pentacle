@@ -153,7 +153,7 @@ def test_transfer_preparation_carries_recorded_alias_before_custody(tmp_path, mo
             runtime = AccountRuntime(store, server.sessions, policy={'enabled': True})
             seen = []
             class Target:
-                async def spawn(self, message, _host):
+                async def spawn(self, message, _host, *, continuation=None):
                     await runtime.authorize_choice(message)
                     seen.append(message)
                     assert message['account'] == 'spare'
@@ -524,7 +524,7 @@ def test_emergency_retirement_drains_detached_spawn_effect(tmp_path):
         async with fixture(tmp_path, authority=True, tmux=panes) as (store, server, composite, gateway, _, __):
             row, _, auth, _ = await claim_bundle(store, server, gateway, composite)
             from test_window_schedule_contract import RouteProbeSpecs
-            ctl = SpawnCtl(store, server.sessions, tmux=panes, specs=RouteProbeSpecs())
+            ctl = SpawnCtl(store, server.sessions, tmux=panes, specs=RouteProbeSpecs.rooted(tmp_path, SPEC))
             server.spawnctl = ctl
             await link_specs(store, SPEC)  # item (1): the detached spawn is an admitted, lane-linked commission
             reached, release = asyncio.Event(), asyncio.Event()
@@ -695,7 +695,7 @@ async def governed_close(store,server,row,auth,*,report=False):
         from routing_integrity import RoutingIntegrity
         snapshot=await RoutingIntegrity(store,server.sessions).report_write_snapshot(ADVISOR)
         await store.put_report({'report_id':'governed-report','from_stream_id':ADVISOR,'msg_id':0,'status':'done','ingested_at':time.time(),
-            'summary':'Synthetic retained completion','findings':[],'next_action':'Parent disposition'},
+            'summary':'Synthetic retained completion','findings':[], 'no_findings': True,'next_action':'Parent disposition'},
             routing_snapshot=snapshot,announce=False)
     msg={'type':'close','host':'node-a','session_name':'advisor','request_id':'governed-close',
         'reason':'Synthetic manager closure','expected_generation':gen,'operator_confirm':True}

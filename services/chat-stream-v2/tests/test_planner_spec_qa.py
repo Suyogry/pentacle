@@ -76,7 +76,9 @@ def test_planner_explicit_account_keeps_spec_phase_admission(tmp_path, monkeypat
     from test_provider_cli_pin import artifact_executor
     from provider_cli_fixtures import seed_pin
     from work_lane_link import link_specs
+    from test_window_schedule_contract import spec_tree
     class Catalog:
+        memory_root = spec_tree(tmp_path, SPEC)
         def resolution_for(self, value):
             return 'resolved' if value == SPEC else 'zero_matches'
         def canonical_spec_identity(self, value):
@@ -108,7 +110,7 @@ def test_planner_explicit_account_keeps_spec_phase_admission(tmp_path, monkeypat
             await artifact_executor(runtime)
             owner = await store.fetch_session('localhost', 'lead')
             result = await ctl.spawn({
-                'provider': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'high', 'account': 'spare',
+                'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'account': 'spare',
                 'objective': 'Review the assigned spec', 'visibility': 'hidden',
                 'ready_marker': 'READY',
                 'session_name': 'account-spec-review', 'request_id': 'account-spec-spawn',

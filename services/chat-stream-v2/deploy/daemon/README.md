@@ -321,14 +321,37 @@ the already deployed stamp and never deploy or select a target. The detailed smo
 and log classifier reports remain available alongside the public disposition.
 
 Ordinary releases and nightly checks share the optional `release_exclusions`
-array in the installed machines JSON (`PENTACLE_MACHINES_FILE`). Each entry names
-an optional remote `host`, a nonempty `reason`, and an open `readiness_item`.
-For example: `{"host":"optional-host","reason":"CLI pin mismatch",
-"readiness_item":"provider-readiness-repair"}`. The front desk removes the entry
-when its readiness item closes. Declared hosts are not spawned and appear as
-`SKIPPED_DECLARED`; all included hosts must pass. Releases snapshot declarations
-on their stamp. Nightly reads the same home afresh and records its scope without
-rewriting the deployed stamp. Invocation environment overrides do not alter scope.
+array in the installed machines JSON (`PENTACLE_MACHINES_FILE`). Each entry
+names an optional remote `host`, a `reason`, a responsible `owner`, a linked
+`readiness_item`, and the timezone-qualified `starts_at` and `expires_at`
+instants. The front desk removes the entry early when readiness is verified.
+The window includes its start and ends at expiry. Only active exclusions
+produce `SKIPPED_DECLARED` cells. Those cells leave full-fleet acceptance
+false. Expired and pending exclusions select the host. Legacy and invalid
+declarations also select the host and leave a reported configuration miss
+through the existing release-check notification. Releases retain their
+scope decisions on their stamp. Nightly reads the installed catalog afresh
+and preserves the deployed stamp.
+
+Both paths report `client_delivery`. The probe checks the installed
+release SHA and serving instance, then opens a fresh loopback fixture from
+the installed source. It publishes a uniquely marked note to a disposable
+TEST composite through the stream-authenticated producer and receives it on
+an authenticated summary subscriber. After reconnect, it refetches the
+recent history window and applies the saved pre-publication cursor. A
+passing receipt records exactly one matching note on each wire path and one
+after the sequence-based merge, plus successful teardown. The receipt
+keeps the phase, assertion outcomes, counts, identities and timing. The
+fixture never opens an operator conversation.
+
+Set the optional top-level `client_delivery_incident` in the same installed
+catalog to the existing client-delivery work item ID. The receipt exposes
+it as `client_delivery.cause_target`. For a `delivery_failure`, the
+notification points to the failed receipt and incident. Link that record
+in the scorecard's cause register under the original release or scheduled
+occurrence ID. This failed installed check stays outside test quarantine.
+The nightly report owns its recurrence notification. Independent nightly
+failures keep the standard work-item route.
 
 A sealed receipt pins its controller SHA. To recover it from a repaired
 controller, the FD places an owner-only authorization file in the transaction
@@ -418,11 +441,14 @@ exception is a down-daemon rollback whose guard and activation launchd samples
 were both answered with no PID (`down_basis: launchd_answered_no_pid`): there is
 no outgoing writer, so attribution records `no_outgoing_writer` and the exit
 follows the slow-consumer scan and fleet-smoke verdicts instead of being forced
-to 8; `full-window.py` still rejects that outcome. The scanner reads only bytes
-after each matching marker. `old_generation.inputs` retains the exact
-pre-marker ranges: the outgoing tail plus incoming startup logs. Its classifier
-is separate evidence, not a verdict on the activated process. Existing 1011,
-4000, overflow and peer-liveness failure rules are unchanged.
+to 8; `full-window.py` still rejects that outcome. The scanner selects bytes
+after each matching marker up to the next valid generation marker in that
+stream. Valid markers from other retained generations are kept outside the
+selected range, before or after it, in `old_generation.inputs`; their classifier
+is separate evidence, not a verdict on the activated process. A legacy or
+malformed marker after the activated marker remains ambiguous because it cannot
+bound the next generation. Existing 1011, 4000, overflow and peer-liveness
+failure rules are unchanged.
 
 Missing, conflicting, duplicated, truncated, expired or unproven identity emits
 `attribution.outcome=attribution_ambiguous`, keeps the gate failed (exit 8), and
@@ -436,5 +462,84 @@ its final optional `GENERATION_PROOF` argument with the deploy stamp (or its
 attributed writer-lifetime receipt and the same exact marker boundaries. Offset
 rows may include `backups` with `device` to traverse retained managed generations.
 A missing or mismatched receipt fails as `attribution_ambiguous`. Retained
-pre-marker failures stay in the packet receipt and do not clear or condemn the
-new generation. Runtime rollback remains an explicit deployment-owner action.
+non-activated generation failures stay in the packet receipt and do not clear
+or condemn the new generation. Runtime rollback remains an explicit
+deployment-owner action.
+
+## Ordinary deployment qualification provenance (version 1)
+
+The ordinary writer can inherit coordinated ancestry without confusing a receipt
+whose target equals the new target with a direct coordinated activation. It writes
+`ordinary_provenance` only after fresh target boot/runtime and a complete passed
+prompted/promptless smoke population, in the same atomic replacement as that
+qualification. Before activation it validates and retains the existing receipt's
+full seal; it rereads and compares that seal before final publication. It does not
+turn the old stamp into a qualification or fabricate a seal.
+
+The exact record fields are `version` (integer `1`), `kind`
+(`ordinary_inherited`), `sha`, `prior_sha`, `receipt`, `receipt_sha256` and
+`qualification_sha256`. Source SHAs are full lowercase 40-hex values; receipt and
+qualification digests are full SHA-256 values. Resulting SHA must match the outer
+stamp and runtime readback. Prior SHA must match the outer `prior_sha`, retained
+`prior_qualification.sha` and retained witness source; the inherited receipt path
+must match that witness and the outer pointer. A top-level direct `receipt_sha256`
+is contradictory in this shape and is refused.
+
+The qualification digest is SHA-256 of UTF-8 Python JSON encoding with sorted keys,
+compact separators, ASCII escaping and nonfinite numbers forbidden, over exactly
+`sha`, `daemon_runtime_readback`, `daemon_boot_readback` and `fleet_smoke` from the
+resulting stamp. The complete values are included, including every smoke cell and
+binding field, in their original list order. The record/digest itself is excluded.
+Every cell must pass and each exact host/provider/alias/generation/executable
+SHA-256/version binding must have exactly one prompted and one promptless cell.
+The verifier additionally requires every selected binding's existing exact checks.
+The full payload is retained by `qualification_stamp`; bounded prior source/path
+linkage is retained without recursively nesting history.
+
+Under the existing trusted authorized writer/uid model, seals and metadata prove
+consistency and linkage, **not authentication against an arbitrary same-uid
+editor**, nor independent authorization. Identical records receive identical
+verdicts. There are no new keys, credentials or privileged trust services.
+
+Direct coordinated qualifications remain distinct: their top-level seal must
+match their receipt and exact target. A direct claim plus ordinary prior-witness
+metadata is contradictory. Valid version 1 and version 2 coordinated receipt
+linkage remains readable. Unsupported ordinary record versions, missing records,
+stripped direct seals, altered receipt bytes, stale source/path/seal/digest,
+malformed or incomplete cells and ambiguous unversioned ordinary history all
+refuse. In particular, legacy ordinary history is no longer accepted merely
+because the receipt target differs from the resulting SHA. The historical
+same-target failed-nested-smoke shape remains rejected.
+
+Stamp writes fsync the complete temporary file, atomically replace the destination,
+and fsync the directory. A process dying during the temporary write or before
+replacement leaves the earlier stamp, not a success marker. After replacement a
+new controller must revalidate the complete record; a leftover temporary file or
+missing/truncated record is never evidence of success. This is process-crash and
+consistency protection, not proof against storage hardware failure.
+
+### Bootstrap and restoration boundary
+
+Only separately authorized fleet work may bootstrap from ambiguous history. The
+supported ordinary entry is the pinned reviewed controller's
+`deploy.py chat-streamd-v2 --release-checkout <runtime> --ref <exact-candidate>
+--gate-evidence <exact-candidate-gate> --deployer-stream-id <owner>
+--ordinary-recovery-bundle <new-private-directory>` with applicable read-timing evidence. Before that entry, fleet must prove exact candidate versus
+active ancestry equality using the actual `code_identity_at` algorithm, validate
+receipt/state/bindings and preserve durable preimages. Any drift or missing proof
+stops for FD. This offline change supplies no runtime proof or bootstrap GO.
+
+Ordinary guard recovers the ancestry pointer without calling `qualified_prior` on
+ambiguous history; this writer additionally refuses a pointer/source conflict with
+the retained prior stamp. It performs fresh forward qualification. Explicit
+ordinary `--rollback` uses retained `restored_qualification` and the actual
+zero-input restoration route, revalidating the forward witness and bindings. It
+does not claim fresh full-fleet forward acceptance. Coordinated rollback validates
+the same receipt and original saved qualification before restoring its byte-exact
+stamp; an inherited receipt is not a new ordinary operation's recovery receipt.
+
+**Bootstrap remains held pending fleet gate, independent review/rehearsal and GO.**
+The enrolled ordinary path now has an explicit durable recovery entry; see the
+[recovery design, exact entry and offline rehearsal](../ORDINARY_RECOVERY.md).
+Unenrolled legacy invocations still have only in-memory preimages. Recovery refuses
+ambiguous process-loss windows rather than inferring ownership or qualification.

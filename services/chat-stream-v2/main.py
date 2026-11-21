@@ -591,6 +591,8 @@ async def run(args: argparse.Namespace) -> int:
 
     from assistant_guidelines import AssistantGuidelines
     guidelines = AssistantGuidelines(store, assistant_composite, server.lane_rulings, comms)
+    from assistant_brief import Brief
+    guidelines.brief = Brief(store, assistant_composite, server=server)
     assistant_composite.guidelines = guidelines
     comms.guidelines = guidelines
     server.guidelines = guidelines
@@ -635,7 +637,8 @@ async def run(args: argparse.Namespace) -> int:
     sessions.set_inventory_emitter(inventory_emitter)
     work_lanes = WorkLanesInventory(store, sessions, server.broadcast, specs=specs,
                                    episode_sink=WorkLaneAlertSink(alerts))
-    sessions.refresh_work_for_close = work_lanes.refresh_for_close
+    sessions.refresh_work_for_close = work_lanes.observe_for_close
+    sessions.refresh_work_for_report = work_lanes.refresh
     server.work_lanes = work_lanes
     _session_emit = inventory_emitter.emit_if_changed
 
@@ -830,6 +833,9 @@ async def run(args: argparse.Namespace) -> int:
     server.handlers.update(watch_wake.wire_handlers())
     from external_work import install as install_external_work
     install_external_work(server, store, sessions, outbound, assistant_composite)
+    for composite in server.assistant_composites.values():
+        composite.owed.server = server
+        composite.owed.attach(outbound)
     from screen_lease import ScreenLease
     screen_lease = ScreenLease(store, [args.local_host, *peers], env_binding=assistant_composite._env_binding)
     server.handlers.update(screen_lease.wire_handlers())

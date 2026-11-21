@@ -87,7 +87,7 @@ SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 import _shared
-from _shared.report_payload_v1 import SchemaError, validate as validate_report_payload
+from _shared.report_payload_v1 import EXAMPLE_SUMMARY, SchemaError, validate as validate_report_payload
 from _shared.asset_schema import (
     AssetBodyTooLarge,
     AssetValidationError,
@@ -98,6 +98,7 @@ from _shared.spawn_profiles import (
     HANDOFF_TUPLE_FIELDS,
     SpawnProfileError,
     resolve_handoff,
+    resolve_fresh_spawn,
     resolve_spawn,
 )
 
@@ -129,7 +130,7 @@ SCHEDULE_STATES = (
 def _report_payload_example(status: str) -> dict[str, object]:
     if status in {"done", "error", "aborted"}:
         payload: dict[str, object] = {
-            "summary": "Completed the assigned work.",
+            "summary": EXAMPLE_SUMMARY,
             "findings": [
                 {
                     "severity": "info",
@@ -156,9 +157,12 @@ def _report_payload_shape(status: str) -> str:
             " and reason (non-empty string)" if status in {"error", "aborted"} else ""
         )
         return (
-            f"ReportPayloadV1 for --status {status} requires summary (non-empty string), "
-            f"findings (array), and next_action (non-empty string){reason_requirement}; "
-            f"{finding_shape}. Optional fields: details (string/object/array), extras (object)."
+            f"ReportPayloadV1 for --status {status} requires summary (at least 20 characters "
+            f"describing the result), findings (array), and next_action (at least 4 characters, "
+            f'e.g. "none"){reason_requirement}; {finding_shape}. '
+            + ('A done report with no findings sets "no_findings": true beside an empty findings list. '
+               if status == "done" else "")
+            + "Optional fields: details (string/object/array), extras (object)."
         )
     return (
         "ReportPayloadV1 for --status progress has no required payload fields. "
@@ -186,12 +190,31 @@ def _format_report_payload_validation_failure(exc: BaseException, status: str, *
     lines.append(_report_payload_shape(status))
 
     example = json.dumps(_report_payload_example(status), separators=(",", ":"))
-    lines.append(f"Minimal valid --result for --status {status}:")
+    lines.append(
+        f"Template --result for --status {status} "
+        "(replace summary, findings and next_action with your real result):"
+    )
     lines.append(example)
-    lines.append("Copy-paste command:")
+    lines.append("Template command (edit the --result before running):")
     msg_id_arg = str(msg_id) if msg_id is not None else "N"
     lines.append(f"agent-orch report --msg-id {msg_id_arg} --status {status} --result '{example}'")
+    # Last, so `| tail -1` still shows what was wrong.
+    lines.append(_rejected_line(violations, header))
     return "\n".join(lines)
+
+
+def _rejected_line(violations: object, fallback: str) -> str:
+    """One final line naming the first violation, for output read through a tail."""
+    named = [
+        v for v in (violations if isinstance(violations, list) else [])
+        if isinstance(v, dict) and v.get("field")
+    ]
+    if not named:
+        return f"REJECTED: {fallback}"
+    first = named[0]
+    detail = str(first.get("detail") or first.get("code") or "invalid").strip()
+    more = f" (+{len(named) - 1} more)" if len(named) > 1 else ""
+    return f"REJECTED: {first['field']}: {detail}{more}"
 
 
 class AgentOrchArgumentParser(argparse.ArgumentParser):
@@ -845,7 +868,7 @@ def schedule_recurring_add(args: argparse.Namespace) -> int:
         print("agent-orch schedule recurring add: validation failed: weekly requires --days", file=sys.stderr)
         return 2
     try:
-        resolved_spawn = resolve_spawn(provider=args.provider, model=args.model, effort=args.effort, host=host)
+        resolved_spawn = resolve_fresh_spawn(provider=args.provider, model=args.model, effort=args.effort, host=host)
     except SpawnProfileError as exc:
         print(f"agent-orch schedule recurring add: validation failed: {exc.code}: {exc}", file=sys.stderr)
         return 2
@@ -1248,7 +1271,7 @@ def spawn(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
         else:
-            resolved_spawn = resolve_spawn(provider=provider, model=model, effort=effort, host=host)
+            resolved_spawn = resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
             if model is None:
                 print(
                     "agent-orch spawn: WARNING: no --model given; using the "
@@ -1803,9 +1826,12 @@ def _assistant_call(args: argparse.Namespace, payload: dict[str, object]) -> int
     return 0 if str(response.get("type") or "").endswith(".ok") else 1
 
 
+NOTE_TYPES = ("result", "problem", "reminder", "relay", "started", "change", "other")
+
+
 def _publication_ref(value: str) -> str:
-    if not re.fullmatch(r"(?:message|lane|report|wake|tell):\S+", value):
-        raise argparse.ArgumentTypeError("expected <message|lane|report|wake|tell>:<id>")
+    if not re.fullmatch(r"(?:message|lane|report|wake|tell|owed):\S+", value):
+        raise argparse.ArgumentTypeError("expected <message|lane|report|wake|tell|owed>:<id>")
     return value
 
 
@@ -1857,7 +1883,26 @@ def assistant_publish(args: argparse.Namespace) -> int:
     for field in ("note_type", "ref"):
         if getattr(args, field, None) is not None:
             payload[field] = getattr(args, field)
+    if getattr(args, "why", None) is not None:
+        payload["note_reason"] = args.why
+    payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if getattr(args,k,None) is not None})
     return _assistant_call(args, payload)
+
+
+def assistant_brief(args):
+    payload = {'type': 'assistant.brief'}
+    if args.composite_stream_id:
+        payload['composite_stream_id'] = args.composite_stream_id
+    return _assistant_call(args, payload)
+
+
+def assistant_owed(args):
+    payload = {"type": "assistant.owed." + args.owed_action}
+    if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
+    for key in ("owed_id", "label", "message_id", "publication_key", "due", "spec_id", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since"):
+        value = getattr(args,key,None)
+        if value is not None: payload[key] = value
+    return _assistant_call(args,payload)
 
 
 def assistant_operation(args: argparse.Namespace) -> int:
@@ -1987,12 +2032,25 @@ def assistant_authority(args: argparse.Namespace) -> int:
     value = "disabled" if args.disable else args.set
     payload: dict[str, object] = {
         "type": "assistant.authority", "request_id": args.request_id or f"assistant-authority-{uuid.uuid4()}",
-        "action": "restore" if args.restore else "retry" if args.retry else "set" if value is not None else "read",
+        "action": "restore" if args.restore else "retry" if args.retry else "set" if value is not None else "session_kinds" if args.session_kinds is not None else "read",
     }
     if value is not None:
         payload["value"] = value
     if args.brief_file:
         payload["brief_file"] = args.brief_file
+    if args.session_kinds is not None:
+        payload["session_kinds"] = args.session_kinds
+    model, expected_model = getattr(args, "model", None), getattr(args, "expected_model", None)
+    if model is not None or expected_model is not None:
+        if args.session_kinds is None or not all(isinstance(v, str) and v.strip() for v in (model, expected_model)):
+            raise ValueError("--model and --expected-model require each other and --session-kinds")
+        if args.account is not None:
+            raise ValueError("model update cannot change account")
+        payload.update(model=model, expected_model=expected_model)
+    if args.account is not None:
+        if args.session_kinds is None:
+            raise ValueError("--account requires --session-kinds")
+        payload["account"] = args.account
     return _assistant_call(args, payload)
 
 
@@ -2002,6 +2060,17 @@ def assistant_ruling(args: argparse.Namespace) -> int:
         "ruling_request_id": args.ruling_request_id, "ruling": args.ruling,
         "reason": args.reason or "", "conditions": args.conditions or "",
     }
+    return _assistant_call(args, payload)
+
+
+def assistant_advice(args: argparse.Namespace) -> int:
+    payload = {"type": "assistant." + args.advice_action,
+               "request_id": args.request_id or str(uuid.uuid4()),
+               "body": Path(args.body_file).read_text(encoding="utf-8")}
+    if args.advice_action == "advise":
+        payload["work_item"] = args.work_item
+    else:
+        payload["ruling_request_id"] = args.ruling_request_id
     return _assistant_call(args, payload)
 
 
@@ -2116,6 +2185,8 @@ def hold(args: argparse.Namespace) -> int:
             "resource": args.resource,
             "reason": args.reason,
         }
+        if getattr(args, "owner", None):
+            payload["owner"] = args.owner
         expires_at = _ttl_expires_at(getattr(args, "ttl", None))
         if expires_at:
             payload["expires_at"] = expires_at
@@ -4115,6 +4186,9 @@ def _report_payload_from_args(args: argparse.Namespace) -> tuple[dict[str, objec
         if not isinstance(payload, dict):
             raise ValueError("schema_error: result file must be a JSON object")
         qa_grade = _merge_report_structured_flags(payload, args)
+        if payload.get("completion_kind") == "seat_only":
+            validate_report_payload(payload, args.status, enforce_inline_caps=True, qa_grade=qa_grade)
+            return payload, None
         if any(getattr(args, field, None) is not None for field in (
             "completion_kind", "qa_attestation_stream_id",
         )):
@@ -4450,6 +4524,95 @@ def send_file(args: argparse.Namespace) -> int:
                assistant_once=assistant_once)
 
 
+# Daemon answers that only the composite's bound publisher can receive: the seat
+# is the front desk, so a failure must stay a failure, never an own-chat post.
+_SEND_IMAGE_BOUND_PUBLISHER_CODES = frozenset({
+    "assistant_publish_note_type_required", "assistant_publish_ref_required",
+    "assistant_publish_reason_required", "assistant_publish_ref_not_found",
+    "assistant_publish_ref_kind_not_allowed", "assistant_publish_duplicate_text",
+    "assistant_publish_repeat", "publish_replay_conflict",
+})
+
+
+def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str, timeout: float,
+                             caller: str = "") -> int | None:
+    """Publish the image to the assistant composite the operator reads.
+
+    The bound front desk's own conversation is not what the operator sees, so
+    its image must go out as a proactive publication, and a failure there stays
+    a failure. The daemon's binding says which seat that is and which composite
+    it serves; ``--to`` and PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID override the
+    composite. Returns the exit code, or None when this seat is not a bound
+    publisher (the caller then keeps the seat's own-conversation behaviour)."""
+    import contextlib
+    import io
+    from .file_delivery import run
+    explicit = (getattr(args, "to", None) or os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID", "")).strip()
+    bound = False
+    bound_composite = ""
+    try:
+        binding = asyncio.run(assistant_once(
+            load_config(), {"type": "assistant.binding", "request_id": f"assistant-binding-{uuid.uuid4()}"},
+            timeout=timeout))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception:  # noqa: BLE001 - never echo transport text
+        print("agent-orch send-image: cannot read the assistant binding; nothing was sent", file=sys.stderr)
+        return 1
+    if isinstance(binding, dict) and binding.get("type") == "assistant.binding.ok":
+        bound = bool(caller) and binding.get("stream_id") == caller
+        bound_composite = str(binding.get("composite_stream_id") or "").strip()
+    target = explicit or (bound_composite if bound else "")
+    if bound and not target:
+        print("agent-orch send-image: this seat is the bound front desk but no assistant composite "
+              "could be resolved; nothing was sent", file=sys.stderr)
+        return 1
+    if not target:
+        return None
+    publish_args = argparse.Namespace(
+        path=str(path), upload_id=None, from_receipt=None,
+        to=target, proactive=True,
+        note_type=getattr(args, "note_type", None), ref=getattr(args, "ref", None),
+        why=getattr(args, "why", None), caption=caption, timeout=timeout,
+        dispatch_id=None, reply_to_message_id=None, reply_to_question_id=None,
+        evidence_refs_json=None, publish_kind=None, request_id=None,
+        upload_request_id=None, response_state=None,
+    )
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        rc = run(publish_args, load_config=load_config, upload_blob_once=upload_blob_once,
+                 assistant_once=assistant_once)
+    lines = [line for line in captured.getvalue().splitlines() if line.strip()]
+    try:
+        result = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        result = {}
+    if rc == 0 and result.get("type") == "assistant.publish.ok":
+        print(json.dumps({**result, "ok": True, "source_path": str(path), "destination": publish_args.to}, indent=2))
+        return 0
+    code = result.get("error_code")
+    if not bound and code not in _SEND_IMAGE_BOUND_PUBLISHER_CODES:
+        # Not the bound publisher (or the composite is not reachable from this
+        # seat): keep the pre-existing own-conversation behaviour, but say so.
+        print(
+            f"agent-orch send-image: could not publish to {publish_args.to} "
+            f"({code or 'publish_failed'}); posting to this seat's own conversation only",
+            file=sys.stderr,
+        )
+        return None
+    print(json.dumps({"ok": False, **result}, indent=2), file=sys.stderr)
+    if code in {"assistant_publish_note_type_required", "assistant_publish_ref_required",
+                "assistant_publish_reason_required"}:
+        print(
+            "agent-orch send-image: the front desk publishes to the operator chat and needs "
+            "--note-type {result,problem,reminder,relay,started,change,other} and --ref "
+            "{message|lane|report|wake|tell|owed}:<id> (--why with other)",
+            file=sys.stderr,
+        )
+        return 2
+    return rc or 1
+
+
 def send_image(args: argparse.Namespace) -> int:
     """Attach a local PNG/JPEG to your OWN conversation so the operator sees the
     real image in Pentacle chat (mobile + desktop), openable in the viewer.
@@ -4493,6 +4656,9 @@ def send_image(args: argparse.Namespace) -> int:
     caption = (getattr(args, "caption", "") or "").strip()
     timeout = float(args.timeout)
     config = load_config()
+    published = _send_image_to_composite(args, path, caption, timeout, from_stream_id)
+    if published is not None:
+        return published
     try:
         upload = asyncio.run(upload_blob_once(config, data, timeout=timeout))
     except ServiceCredentialUnavailable:
@@ -4566,12 +4732,11 @@ def report(args: argparse.Namespace) -> int:
     if getattr(args, "terminate", False) and args.status == "progress":
         print("agent-orch report: validation failed: report: --terminate is incompatible with --status=progress", file=sys.stderr)
         return 2
-    # Only non-QA self-closing, tell-driven workers may omit --msg-id. For an open
-    # seat, silently choosing 0 can make a commissioned report durable but
-    # invisible to the leader awaiting its actual inbox msg_id.
+    # Seat-only and self-closing workers can report a proactive errand at 0.
+    # Other open seats must name the commission their parent is awaiting.
     msg_id_omitted = args.msg_id is None
     if msg_id_omitted:
-        if not getattr(args, "terminate", False):
+        if not getattr(args, "terminate", False) and getattr(args, "completion_kind", None) != "seat_only":
             print(
                 "agent-orch report: validation failed: --msg-id is required unless --terminate is used; "
                 "use --msg-id 0 explicitly for a proactive non-terminating report",
@@ -4843,6 +5008,15 @@ def report(args: argparse.Namespace) -> int:
     print(f"agent-orch report: report rejected: {error_code}", file=sys.stderr)
     if response.get("hint"):
         print(f"agent-orch report: hint: {response['hint']}", file=sys.stderr)
+    # The JSON line went to stdout; flush it so the reason stays last under `2>&1 | tail`.
+    sys.stdout.flush()
+    print(
+        _rejected_line(
+            response.get("schema_violations"),
+            f"{error_code}: {response.get('error_message') or ''}".rstrip(": "),
+        ),
+        file=sys.stderr,
+    )
     if error_code in {"report_id_replay_conflict"}:
         return 4
     if error_code in {"stream_unknown", "result_blob_unknown"}:
@@ -5732,8 +5906,9 @@ def build_parser() -> argparse.ArgumentParser:
     send_file_parser.add_argument("--to", help="Target assistant composite for authorized publication")
     send_file_parser.add_argument("--proactive", action="store_true",
         help="With --to: publish prose/status without dispatch/reply IDs from the current direct-primary binding; request ID defaults to send-file:<upload-id>")
-    send_file_parser.add_argument("--note-type", choices=("result", "problem", "reminder", "relay"))
+    send_file_parser.add_argument("--note-type", choices=NOTE_TYPES)
     send_file_parser.add_argument("--ref", type=_publication_ref)
+    send_file_parser.add_argument("--why", help="With --note-type other: the one-line reason (1-200 characters), logged and never shown")
     send_file_parser.add_argument("--dispatch-id")
     send_file_parser.add_argument("--reply-to-message-id")
     send_file_parser.add_argument("--reply-to-question-id")
@@ -5752,13 +5927,19 @@ def build_parser() -> argparse.ArgumentParser:
             "Attach a local PNG/JPEG to your OWN conversation so the operator sees "
             "the real image in Pentacle chat (mobile + desktop) and can open it in "
             "the image viewer. Authenticated by your seat's stream token; the image "
-            "posts as your (the agent's) own message. Prints the receipt "
-            "(event id, blob sha, source sha256)."
+            "posts as your (the agent's) own message. The bound front desk instead "
+            "publishes to the operator chat (the composite comes from the daemon binding; --to or "
+            "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID override) and needs --note-type "
+            "and --ref. Prints the receipt (event id, blob sha, source sha256)."
         ),
     )
     send_image_parser.add_argument("path", help="Path to a local PNG or JPEG image (<=25 MiB).")
     send_image_parser.add_argument("--caption", default="", help="Optional short caption shown with the image.")
     send_image_parser.add_argument("--from-stream-id", dest="from_stream_id", help="Override the caller stream id (defaults to your seat env).")
+    send_image_parser.add_argument("--to", help="Assistant composite the front desk publishes to (default: the daemon binding; override: PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID).")
+    send_image_parser.add_argument("--note-type", choices=NOTE_TYPES, help="Front desk: note type for the operator chat.")
+    send_image_parser.add_argument("--ref", type=_publication_ref, help="Front desk: message|lane|report|wake|tell|owed:<id> the note refers to.")
+    send_image_parser.add_argument("--why", help="With --note-type other: the one-line reason.")
     send_image_parser.add_argument("--timeout", type=float, default=30.0)
     send_image_parser.set_defaults(func=send_image)
 
@@ -5806,14 +5987,19 @@ def build_parser() -> argparse.ArgumentParser:
         "assistant", help="typed backend publish/authority operations for an assistant composite",
     )
     assistant_sub = assistant_parser.add_subparsers(dest="assistant_command", required=True)
+    brief_parser = assistant_sub.add_parser('brief', help='Read the daemon front-desk brief')
+    brief_parser.add_argument('--composite-stream-id')
+    brief_parser.add_argument('--timeout', type=float, default=30.0)
+    brief_parser.set_defaults(func=assistant_brief)
     assistant_publish_parser = assistant_sub.add_parser(
         "publish", help="publish backend prose to the daemon-owned composite stream",
     )
     assistant_publish_parser.add_argument("--request-id", required=True)
     assistant_publish_parser.add_argument("--composite-stream-id", required=True)
     assistant_publish_parser.add_argument("--proactive", action="store_true", help="publish prose/status, optionally with attachments, from the current direct-primary binding")
-    assistant_publish_parser.add_argument("--note-type", choices=("result", "problem", "reminder", "relay"))
+    assistant_publish_parser.add_argument("--note-type", choices=NOTE_TYPES)
     assistant_publish_parser.add_argument("--ref", type=_publication_ref)
+    assistant_publish_parser.add_argument("--why", help="With --note-type other: the one-line reason (1-200 characters), logged and never shown")
     assistant_publish_parser.add_argument("--dispatch-id")
     assistant_publish_parser.add_argument("--reply-to-message-id")
     assistant_publish_parser.add_argument(
@@ -5829,6 +6015,37 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--evidence-refs-json")
     assistant_publish_parser.add_argument("--timeout", type=float, default=30.0)
     assistant_publish_parser.add_argument("--message", required=True)
+    for owed_flags_parser in (assistant_publish_parser, send_file_parser):
+        owed_flags_parser.add_argument("--owes")
+        owed_flags_parser.add_argument("--owes-due")
+        target = owed_flags_parser.add_mutually_exclusive_group()
+        target.add_argument("--owes-spec")
+        target.add_argument("--owes-lane")
+        owed_flags_parser.add_argument("--closes", action="append")
+    owed_parser = assistant_sub.add_parser("owed", help="read and manage follow-up items")
+    owed_sub = owed_parser.add_subparsers(dest="owed_action", required=True)
+    for action in ("open", "close", "list", "show"):
+        owed_flags_parser = owed_sub.add_parser(action)
+        owed_flags_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+        owed_flags_parser.add_argument("--timeout", type=float, default=30)
+        owed_flags_parser.set_defaults(func=assistant_owed)
+        if action in {"show", "close"}: owed_flags_parser.add_argument("owed_id")
+        if action == "open":
+            owed_flags_parser.add_argument("--label", required=True)
+            source = owed_flags_parser.add_mutually_exclusive_group(required=True)
+            source.add_argument("--message-id"); source.add_argument("--publication-key")
+            owed_flags_parser.add_argument("--due")
+            target = owed_flags_parser.add_mutually_exclusive_group()
+            target.add_argument("--spec-id"); target.add_argument("--lane-id")
+        if action == "close":
+            evidence = owed_flags_parser.add_mutually_exclusive_group(required=True)
+            for option in ("delivered-by", "withdrawn-by", "superseded-by"): evidence.add_argument("--"+option)
+            evidence.add_argument("--void", action="store_true")
+            owed_flags_parser.add_argument("--reason")
+        if action == "list":
+            state = owed_flags_parser.add_mutually_exclusive_group()
+            state.add_argument("--closed", action="store_true"); state.add_argument("--void", action="store_true")
+            owed_flags_parser.add_argument("--since")
     assistant_publish_parser.set_defaults(func=assistant_publish)
     assistant_operation_parser = assistant_sub.add_parser(
         "operation", help="submit one fixed typed assistant authority operation",
@@ -5892,6 +6109,10 @@ def build_parser() -> argparse.ArgumentParser:
     authority_change.add_argument("--disable", action="store_true")
     authority_change.add_argument("--restore", action="store_true")
     authority_change.add_argument("--retry", action="store_true")
+    authority_change.add_argument("--session-kinds", metavar="KINDS_OR_NONE")
+    assistant_authority_parser.add_argument("--account")
+    assistant_authority_parser.add_argument("--model", help="future advisor template model; requires --expected-model and unchanged --session-kinds")
+    assistant_authority_parser.add_argument("--expected-model", help="exact prior template model for compare-and-swap")
     assistant_authority_parser.add_argument("--brief-file")
     assistant_authority_parser.add_argument("--request-id")
     assistant_authority_parser.add_argument("--timeout", type=float, default=30.0)
@@ -5906,6 +6127,17 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_ruling_parser.add_argument("--conditions")
     assistant_ruling_parser.add_argument("--timeout", type=float, default=30.0)
     assistant_ruling_parser.set_defaults(func=assistant_ruling)
+
+    for action in ("advise", "answer"):
+        advice_parser = assistant_sub.add_parser(action, help="request or answer one advisor review")
+        advice_parser.add_argument("--body-file", required=True)
+        advice_parser.add_argument("--request-id", required=action == "answer")
+        advice_parser.add_argument("--timeout", type=float, default=30.0)
+        if action == "advise":
+            advice_parser.add_argument("--work-item", required=True)
+        else:
+            advice_parser.add_argument("--ruling-request-id", required=True)
+        advice_parser.set_defaults(func=assistant_advice, advice_action=action)
 
     from . import account_cli
     account_cli.register(subparsers)
@@ -5941,6 +6173,7 @@ def build_parser() -> argparse.ArgumentParser:
     hold_acquire.add_argument("resource")
     hold_acquire.add_argument("--reason", required=True)
     hold_acquire.add_argument("--ttl", type=int)
+    hold_acquire.add_argument("--owner", help="hold owner stream (default: caller)")
     hold_acquire.add_argument("--from", dest="from_stream_id")
     hold_acquire.add_argument("--timeout", type=float, default=30.0)
     hold_acquire.set_defaults(func=hold)
@@ -6103,6 +6336,8 @@ def build_parser() -> argparse.ArgumentParser:
     work_lane_cli.add_parser(subparsers)
     work_lane_cli.add_work_parser(subparsers)
     screen_cli.add_parser(subparsers)
+    from . import reliability_score
+    reliability_score.add_parser(subparsers)
     external_work_cli.add_parser(subparsers)
     prompt_parser = subparsers.add_parser("prompt")
     prompt_sub = prompt_parser.add_subparsers(dest="prompt_command", required=True)
@@ -6491,7 +6726,7 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument("--status", choices=["done", "progress", "error", "aborted"], required=True)
     report_parser.add_argument("--reason")
     report_parser.add_argument("--report-id")
-    report_parser.add_argument("--completion-kind", choices=["implementation_ready", "tracked"])
+    report_parser.add_argument("--completion-kind", choices=["implementation_ready", "tracked", "seat_only"])
     report_parser.add_argument("--qa-verdict", choices=["accept", "reject"])
     report_parser.add_argument("--target-sha", help="Full 40-hex reviewed candidate SHA; with QA review flags, copied exactly to extras.qa_review.candidate_identity")
     report_parser.add_argument("--qa-reviewed-scope", help="Reviewer-supplied nonempty acceptance scope; requires --target-sha and --qa-gate-evidence-digest")

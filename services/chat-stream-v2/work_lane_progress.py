@@ -6,6 +6,8 @@ import math
 import os
 from typing import Any
 
+from _shared.work_goals import lane_work_status
+
 INLINE_MEMBERS = 8
 
 
@@ -62,6 +64,42 @@ def lane_estimate_missing(lane: dict[str, Any], *, index_available: bool | None 
                and m.get("estimate") is None for m in members)
 
 
+STATUS_BEHIND_GRACE_S = 1800
+
+
+def member_status_behind(member: dict[str, Any], now_iso: str, index_available: bool) -> bool:
+    event = member.get("_latest_event") or {}
+    at = event.get("at")
+    progress = member.get("_progress_at")
+    if member.get("_status_reflected_report") and member["_status_reflected_report"] == member.get("_latest_report_id"):
+        return False
+    if member.get("_progress_precedes_report") and member["_progress_precedes_report"] == member.get("_latest_report_id"):
+        progress = None
+    event_epoch = member.get("_latest_report_epoch")
+    if event_epoch is None:
+        event_epoch = _epoch(at) if at else 0
+    progress_epoch = member.get("_progress_epoch")
+    if progress_epoch is None:
+        progress_epoch = _epoch(progress) if progress else 0
+    return bool(index_available and member.get("status") not in ("completed", "deprecated")
+                and member.get("terminal") not in ("completed", "deprecated")
+                and member.get("observation", {}).get("quality") == "fresh"
+                and event.get("kind") in ("review_passed", "reported_done") and at
+                and (not progress or event_epoch > progress_epoch)
+                and _epoch(now_iso) - event_epoch >= STATUS_BEHIND_GRACE_S)
+
+
+def lane_status_behind(lane: dict[str, Any], now_iso: str) -> bool | None:
+    if lane.get("work_state") == "done" or (lane.get("work_state") == "paused" and lane.get("parked_at")):
+        return False
+    if not lane.get("_work_index_available"):
+        return None
+    members = lane.get("_members") or []
+    if any(member_status_behind(m, now_iso, True) for m in members):
+        return True
+    return None if any(m.get("observation", {}).get("quality") != "fresh" for m in members) else False
+
+
 def members_working(lane: dict[str, Any], sessions: list[dict[str, Any]] | None = None) -> bool:
     """Actual activity over all effective assignments, before presentation caps."""
     if sessions is None:
@@ -75,7 +113,9 @@ def working_spec_ids(lane: dict[str, Any], sessions: list[dict[str, Any]]) -> se
     # Residual execution on terminal/unresolved work stays observable. It grants
     # no ownership or admission, both of which have independent policy checks.
     members = {member["spec_id"] for member in lane.get("_members") or []}
-    return {effective_assignment(row) for row in sessions if seat_working(row, descendants=False)} & members
+    external = {row["spec_id"] for row in (lane.get("_external_packets") or {}).get("packets", [])
+                if row["state"] == "working"}
+    return ({effective_assignment(row) for row in sessions if seat_working(row, descendants=False)} | external) & members
 
 
 def seat_live(row: dict[str, Any] | None) -> bool:
@@ -146,7 +186,7 @@ def lane_lead_lost(lane: dict[str, Any]) -> bool:
     while their lead does not qualify; a qualifying lead clears it either way."""
     state = lane.get("work_state")
     legacy = state == "paused" and lane.get("work_state_reason") == "lead_lost"
-    return (state == "active" or legacy) and not lane.get("_qualifies")
+    return (state == "active" or legacy) and not lane.get("_qualifies") and not lane.get("_has_work_seat") and not lane.get("_has_external_work")
 
 
 def lane_progress(lane: dict[str, Any], *, all_members: bool = False,
@@ -156,12 +196,16 @@ def lane_progress(lane: dict[str, Any], *, all_members: bool = False,
     available = lane.get("_work_index_available", False) if index_available is None else index_available
     if lane.get("work_state") == "done":
         completion = False
-    elif not available or any(m.get("observation", {}).get("quality") in ("stale", "error") for m in members):
-        completion = None
     else:
-        completion = bool(members and not facts["items_unresolved"] and facts["items_completed"]
-                          and all(m.get("observation", {}).get("quality") == "fresh"
-                                  and m.get("terminal") in ("completed", "deprecated") for m in members))
+        # Completion follows the one certain lane-work rule for EVERY non-done
+        # lane, including a goal-less (legacy/synthetic) row with an empty goals
+        # map: lane_work_status holds (uncertain -> None) on a stale/missing
+        # member or an unavailable index, so uncertain data never reads as a
+        # definitive not-complete that would clear an existing completed episode.
+        # An empty or not-done goal (or an open unplaced item) keeps the lane
+        # open even when every member spec is terminal.
+        status = lane_work_status(lane.get("_goals") or {}, members, available)
+        completion = True if status == "finished" else (None if status == "uncertain" else False)
     threshold = stale_interval_h() * 3600
     active = lane_state(lane)[0] == "active" and bool(lane.get("_qualifies"))
     now = _epoch(now_iso) if now_iso else datetime.now(timezone.utc).timestamp()

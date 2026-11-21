@@ -120,6 +120,9 @@ class AuthorityRestore:
 
     async def status(self) -> dict:
         binding = await self.server.lane_rulings.binding()
+        if binding['state'] == 'sessions':
+            return {'state': 'sessions', 'episode_id': None, 'attempt_seq': 0,
+                    'budget_epoch': 0, 'next_attempt_at': None, 'last_error': None, 'updated_at': None}
         shape = await self.shape()
         stream = binding.get('stream_id', '')
         host, sep, name = stream.partition(':')
@@ -399,7 +402,8 @@ class AuthorityRestore:
                     return 'attempt_failed'
                 self.sent.add(key)
                 try:
-                    await self.server.spawnctl.spawn(payload, self.server.local_host)
+                    await self.server.spawnctl.spawn(payload, self.server.local_host,
+                        continuation=(payload["provider"], payload["model"], payload["effort"]))
                 except Exception as exc:
                     log.exception('authority restore spawn failed; reconcile durable state')
                     if getattr(exc, 'code', None):

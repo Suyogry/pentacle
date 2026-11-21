@@ -6,7 +6,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from sessions import VerbError
+from _shared.work_goals import derive_lane_id
 from test_lifecycle_authority import HOST, OPERATOR, Env, _refused, _until, scenario
+from test_work_lanes import seed_pending_goal
 
 FD = HOST + ":front-desk"
 REASON = "Operator fixture-directive: close absorbed kickoff; custody with FD"
@@ -35,8 +37,11 @@ def close(auth, **extra):
 async def lane(env, *, owner="operator", pointer="chat"):
     composite = env.server.assistant_composite
     await composite.ensure_projection()
+    # A lane cannot be created without an observed goal charter naming it.
+    await seed_pending_goal(env.store, "epic_fdclose", derive_lane_id(HOST + ":assistant", "stream:target"))
     payload = {"adoption_key": "stream:target", "title": "Disposable work", "summary": "Synthetic lane",
                "owner_kind": owner, "work_state": "paused", "no_spec_reason": "Isolated acceptance",
+               "goals": ["epic_fdclose"],
                "visible_chat": {"stream_id": HOST + ":target", "generation": await env.gen("target")}}
     if pointer == "lead":
         await env.store.update_session(HOST, "target", role="lead", provider="codex")
@@ -309,7 +314,7 @@ def test_fd_preserves_external_ruling_with_or_without_report(reported):
     asyncio.run(run())
 
 
-def test_fd_close_of_undisposed_lead_keeps_owed_debt_with_fd():
+def test_fd_preserves_last_owner_and_takes_custody_on_confirmed_death():
     from test_work_unattended import cached
     async def run(env):
         auth = await setup(env)
@@ -320,8 +325,17 @@ def test_fd_close_of_undisposed_lead_keeps_owed_debt_with_fd():
         await env.sessions.refresh()
         await env.store.update_session(HOST, "target", parent_stream_id=FD)
         env.tmux.working.add("target")
-        result = await env.server._on_close(close(auth, force=True))
-        assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
+        with pytest.raises(VerbError) as refused:
+            await env.server._on_close(close(auth, force=True))
+        assert refused.value.code == "work_last_owner" and env.tmux.killed == []
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+
+        env.tmux.live.discard("target")
+        async def session_state(name):
+            return "alive" if name in env.tmux.live else "gone"
+        env.tmux.session_state = session_state
+        result = await env.server._on_close(close(auth, force=True, request_id="retire-dead-target"))
+        assert result["type"] == "close.ok" and env.tmux.killed == []
         owed = await env.store.work_owed()
         assert [(i["spec_id"], i["closing_stream_id"]) for i in owed["items"]] == [
             ("spec_demo__item_00", HOST + ":target")]

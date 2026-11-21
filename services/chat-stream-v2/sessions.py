@@ -625,6 +625,13 @@ class Sessions:
                 result["agents"] = next(r["agents"] for r in self.list_open() if r["stream_id"] == stream_id)
             return result
 
+    def operator_activity(self, stream_id: str) -> dict[str, Any] | None:
+        """The current generation and operator-typing stamp, without projection."""
+        with self._inventory_context():
+            row = self._inv.get(stream_id)
+            return None if row is None else {key: row.get(key) for key in (
+                "session_generation", "operator_activity_at", "operator_activity_generation")}
+
     async def apply_report_state(self, report):
         with self._inventory_context():
             row = self._inv.get(report["from_stream_id"])
@@ -1075,9 +1082,10 @@ class Sessions:
         self, host: str, session_name: str, role: str, *,
         auth_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        available = await self.refresh_attendance() if role not in {"lead", "nexus"} else True
         async with self._graph_lock:
             return await _finish_despite_cancel(
-                self._set_role_locked(host, session_name, role, auth_context=auth_context))
+                self._set_role_locked(host, session_name, role, auth_context=auth_context, observation_available=available))
 
     async def _set_role_locked(
         self,
@@ -1085,6 +1093,7 @@ class Sessions:
         session_name: str,
         role: str,
         *,
+        observation_available=True,
         auth_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Set a role on one LIVE seat (`role set`).
@@ -1161,7 +1170,7 @@ class Sessions:
 
         try:
             updated = await self.store.update_session(
-                host, session_name, role=role,
+                host, session_name, role=role, attendance_gate="role_set", attendance_available=observation_available,
                 expected_spec_source=spec_binding_source(target),
             )
         except SpecInputsUnavailable:
@@ -1458,45 +1467,42 @@ class Sessions:
             restored = self._cache(row)
             return {"restored": True, "already_open": False, "liveness": "alive", "session": restored}
 
-    async def _guard_lead_disposition(self, host, name, generation, close_kind, *, operator_confirm=False):
-        if close_kind not in {"session_close", "manager_close", "idle_reap"} or not generation:
-            return True, True
-        # Confirmed offline retirement preserves recovery custody.
-        if self.hosts is not None and not self.hosts.is_local(host) and (operator_confirm or close_kind == "manager_close"):
-            if not await self.hosts.probe_once(host):
-                return True, True
-        stream = f"{host}:{name}"
-        try:
-            context = await asyncio.wait_for(
-                self.store.lead_close_context(stream, generation, pending_only=False),
-                timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
-        except Exception:
-            return False, False
-        if context is None:
-            return False, True
-        if close_kind == "manager_close":
+    async def _guard_lead_disposition(self, row, close_kind):
+        if close_kind not in {"session_close", "manager_close", "idle_reap"}:
+            return True
+        return await self.refresh_attendance()
+
+    async def _close_attendance_ids(self, sid, generation, close_kind):
+        if close_kind not in {"session_close", "manager_close", "idle_reap"}:
+            return frozenset()
+        def read(conn):
+            from store_watch_wake import _session
+            from store_lifecycle_authority import configured, front_desk_principal
+            from work_attendance import attendance_ids
+            from work_owed import _close_obligations
+            row = _session(conn, sid)
+            if not row or row.get("status") != "open" or row.get("session_generation") != generation:
+                return frozenset()
+            obligations = {context["spec_id"] for context in _close_obligations(
+                conn, sid, generation, pending_only=False)}
             try:
-                tmux = self.hosts.tmux_for(host) if self.hosts is not None and not self.hosts.is_local(host) else self.tmux
-                probe = getattr(tmux, "session_state", None)
-                if callable(probe):
-                    state = await asyncio.wait_for(probe(name), timeout=5)
-                elif tmux and await asyncio.wait_for(tmux.has_session(name), timeout=5):
-                    state = "alive"
-                else:
-                    state = "unknown"
-            except Exception:
-                state = "unknown"
-            if state == "gone":
-                return True, True  # Only confirmed absence makes this an involuntary close.
-        observation_available = True
+                desk = front_desk_principal(conn, configured(conn)) or {}
+                is_desk = desk.get("stream_id") == sid and desk.get("session_generation") == generation
+            except ValueError:
+                # An unresolved FD principal can make any assigned seat an owner.
+                return frozenset(obligations | attendance_ids(row) | ({row["assigned_spec_id"]} if row.get("assigned_spec_id") else set()))
+            return frozenset(obligations | attendance_ids(row, front_desk=is_desk))
+        return await self.store.submit(read)
+
+    async def refresh_attendance(self):
         refresh = getattr(self, "refresh_work_for_close", None)
-        if refresh is not None:
-            try:
-                await asyncio.wait_for(refresh(), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
-            except Exception:
-                # An unavailable refresh is reported as unknown.
-                observation_available = False
-        return False, observation_available
+        if refresh is None:
+            return True
+        try:
+            await asyncio.wait_for(refresh(), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
+        except Exception:
+            return False
+        return True
 
     async def _check_lead_disposition(self, stream, generation, *, observation_available=True):
         try:
@@ -1551,63 +1557,96 @@ class Sessions:
                 if hint is not None and str(hint.get("status") or "open") == "open"
                 else None
             )
-        async with self._lifecycle_lock(host, session_name):
-            row = await self.store.fetch_session(host, session_name)
-            self.assistant.guard_close(row, close_kind)
-            if expected_generation is None and row is not None:
-                expected_generation = self._row_generation(row)
-            recovery, observation_available = False, True
-            warnings = []
-            if row and row.get("status") == "open" and (
-                expected_generation is None or self._row_generation(row) == expected_generation
-            ):
-                # Do not hold the shared graph lock during the bounded index
-                # wait. Target generation is rechecked again below before kill.
-                if busy_override_recovery and close_kind == "manager_close":
-                    # The server admits only an explicit current-FD own-child
-                    # force request. Fresh busy proof distinguishes recovery
-                    # from ordinary disposition; unknown capture grants neither.
-                    await self._probe_capture_liveness(host, session_name, row)
-                    recovery = self._capture_liveness(sid, row) == "idle" and row.get("working") is True
-                    operator_override = recovery
-                if not recovery:
-                    recovery, observation_available = await self._guard_lead_disposition(
-                        host, session_name, self._row_generation(row), close_kind,
-                        operator_confirm=operator_confirm)
-            if row and row.get("status") == "open" and row.get("role") in {"lead", "nexus", "planner"}:
+        # Bind even generation-omitting requests before the first slow wait.
+        first = await self.store.fetch_session(host, session_name)
+        self.assistant.guard_close(first, close_kind)
+        if expected_generation is None and first is not None:
+            expected_generation = self._row_generation(first)
+        deadline = time.monotonic() + LEAD_CLOSE_REFRESH_TIMEOUT_S
+        observed = None
+        observation_available = True
+        while True:
+            identities = await self._close_attendance_ids(sid, expected_generation, close_kind)
+            if identities and identities != observed and time.monotonic() < deadline:
                 try:
-                    report = await asyncio.wait_for(self.store.find_report(
-                        sid, statuses=("done", "error", "aborted"),
-                        session_generation=self._row_generation(row)), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
-                    if report is None:
-                        warnings.append({"kind": "report", "status": "missing"})
-                except Exception:
-                    warnings.append({"kind": "report", "status": "unknown"})
-            # Admission and termination share the same graph fence as reparent
-            # and child intent recording. Stale/closed targets keep their existing
-            # outcomes; a child guard never authorizes killing a newer generation.
-            async with self._graph_lock:
+                    preflight_row = await self.store.fetch_session(host, session_name)
+                    observation_available = await asyncio.wait_for(
+                        self._guard_lead_disposition(preflight_row or {}, close_kind),
+                        timeout=max(0.001, deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    observation_available = False
+                observed = identities
+            elif identities and identities != observed:
+                observation_available = False
+                observed = identities
+            async with self._lifecycle_lock(host, session_name):
                 row = await self.store.fetch_session(host, session_name)
-                if admission_guard is not None:
-                    await admission_guard(row)
-                if row and row.get("status") == "open":
-                    if expected_generation is not None and self._row_generation(row) != expected_generation:
-                        return await self._stale_close_result(sid, row)
-                    warnings.extend(await self._check_lead_disposition(sid, self._row_generation(row),
-                        observation_available=observation_available))
-                if row is None or row.get("status") == "open":
-                    await self._guard_child_preservation(sid)
-                result = await self._close_locked(
-                    host, session_name, reason,
-                    expected_generation=expected_generation, close_kind=close_kind,
-                    requires_idle=requires_idle, requires_hidden=requires_hidden,
-                    operator_override=operator_override,
-                    operator_confirm=operator_confirm,
-                    defer_if_working=defer_if_working, attribution=attribution,
-                )
-                if warnings:
-                    result["warnings"] = warnings
-                return result
+                self.assistant.guard_close(row, close_kind)
+                if expected_generation is None and row is not None:
+                    expected_generation = self._row_generation(row)
+                warnings = []
+                if row and row.get("status") == "open" and (
+                    expected_generation is None or self._row_generation(row) == expected_generation
+                ):
+                    # Capture recovery is generation-checked again before kill.
+                    if busy_override_recovery and close_kind == "manager_close":
+                        # The server admits only an explicit current-FD own-child
+                        # force request. Fresh busy proof distinguishes recovery
+                        # from ordinary disposition; unknown capture grants neither.
+                        await self._probe_capture_liveness(host, session_name, row)
+                        operator_override = self._capture_liveness(sid, row) == "idle" and row.get("working") is True
+                if row and row.get("status") == "open" and row.get("role") in {"lead", "nexus", "planner"}:
+                    try:
+                        report = await asyncio.wait_for(self.store.find_report(
+                            sid, statuses=("done", "error", "aborted"),
+                            session_generation=self._row_generation(row)), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
+                        if report is None:
+                            warnings.append({"kind": "report", "status": "missing"})
+                    except Exception:
+                        warnings.append({"kind": "report", "status": "unknown"})
+                # Admission and termination share the same graph fence as reparent
+                # and child intent recording. Stale/closed targets keep their existing
+                # outcomes; a child guard never authorizes killing a newer generation.
+                async with self._graph_lock:
+                    row = await self.store.fetch_session(host, session_name)
+                    if admission_guard is not None:
+                        await admission_guard(row)
+                    if row and row.get("status") == "open":
+                        if expected_generation is not None and self._row_generation(row) != expected_generation:
+                            return await self._stale_close_result(sid, row)
+                        current_ids = await self._close_attendance_ids(sid, expected_generation, close_kind)
+                        if current_ids and current_ids != observed:
+                            if time.monotonic() >= deadline:
+                                raise VerbError("work_observation_changed", "Attendance changed during close preflight; retry the close")
+                            # Release both fences before obtaining evidence for changed attendance.
+                            continue
+                        warnings.extend(await self._check_lead_disposition(sid, self._row_generation(row),
+                            observation_available=observation_available))
+                    if row is None or row.get("status") == "open":
+                        await self._guard_child_preservation(sid)
+                    async def check_attendance(recovery=None):
+                        if not row or close_kind not in {"session_close", "manager_close"}:
+                            return
+                        from work_attendance import departure_conn
+                        deadline = time.monotonic() + LEAD_CLOSE_REFRESH_TIMEOUT_S
+                        def check(conn):
+                            with conn:
+                                return departure_conn(conn, sid, self._row_generation(row), None, close_kind,
+                                    observation_available=observation_available, recovery=recovery, deadline=deadline)
+                        warnings.extend(await self.store.submit(check))
+
+                    result = await self._close_locked(
+                        host, session_name, reason,
+                        expected_generation=expected_generation, close_kind=close_kind,
+                        requires_idle=requires_idle, requires_hidden=requires_hidden,
+                        operator_override=operator_override,
+                        operator_confirm=operator_confirm,
+                        attendance_guard=check_attendance,
+                        defer_if_working=defer_if_working, attribution=attribution,
+                    )
+                    if warnings:
+                        result["warnings"] = warnings
+                    return result
 
     async def reap_idle(
         self,
@@ -1640,6 +1679,7 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        attendance_guard=None,
         attribution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Bounded, idempotent close with separate durable process cleanup.
@@ -1670,6 +1710,7 @@ class Sessions:
                 requires_idle=requires_idle, requires_hidden=requires_hidden,
                 operator_override=operator_override,
                 operator_confirm=operator_confirm,
+                attendance_guard=attendance_guard,
                 defer_if_working=defer_if_working, attribution=attribution,
             )
         self.assert_local(host, "close")
@@ -1740,6 +1781,8 @@ class Sessions:
         # No pane at entry is not a process-tree readback. Keep the close
         # unknown so descendants cannot be silently lost behind `reaped, []`.
         reap: dict[str, Any] = {"reap_status": "unknown", "survivors": []}
+        if attendance_guard:
+            await attendance_guard(None if pane_live else "confirmed_death" if manager_gone else "pane_unverified")
         if pane_live:
             state, pane_pid, reap = await self._terminate_pane(session_name)
             if state == "failed":
@@ -2090,6 +2133,7 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        attendance_guard=None,
         attribution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Close a PEER row over SSH, degrading honestly.
@@ -2145,6 +2189,8 @@ class Sessions:
         manager_gone = False
         if manager_close:
             if not await self.hosts.probe_once(host):
+                if attendance_guard:
+                    await attendance_guard("offline_retirement")
                 return await self._close_offline_locked(row, reason, expected_generation, attribution)
             try:
                 state = await self.hosts.tmux_for(host).session_state(session_name)
@@ -2174,12 +2220,15 @@ class Sessions:
         # below is still the correctness guard for a host that drops mid-close.
         if not manager_close and not await self.hosts.probe_once(host):
             if operator_confirm and row is not None:
+                if attendance_guard:
+                    await attendance_guard("offline_retirement")
                 return await self._close_offline_locked(row, reason, expected_generation, attribution)
             return self._close_failed(row, "ssh_unreachable")
         tmux = self.hosts.tmux_for(host)
         identity_reader = getattr(tmux, "pane_identity", None)
         pane_lease: dict[str, Any] | None = None
         confirmed_gone = manager_gone
+        attempted_kill = False
         for attempt in range(0 if manager_gone else REMOTE_CLOSE_RETRY_ATTEMPTS):
             try:
                 state = await tmux.session_state(session_name)
@@ -2206,6 +2255,9 @@ class Sessions:
                             pane_lease = dict(current_identity)
                         elif current_identity != pane_lease:
                             return self._close_failed(row, "pane_identity_changed")
+                    if attendance_guard:
+                        await attendance_guard()
+                    attempted_kill = True
                     await tmux.kill_session(session_name)
                     deadline = time.monotonic() + CLOSE_GRACEFUL_CONFIRM_S
                     while True:
@@ -2232,6 +2284,8 @@ class Sessions:
                 if attempt + 1 >= REMOTE_CLOSE_RETRY_ATTEMPTS:
                     return self._close_failed(row, "ssh_unreachable")
                 await asyncio.sleep(REMOTE_CLOSE_RETRY_S)
+        if confirmed_gone and attendance_guard and not attempted_kill:
+            await attendance_guard("confirmed_death")
         if not confirmed_gone:
             return self._close_failed(row, "ssh_unreachable")
         if row is None:  # host reachable, pane confirmed gone, never had a row

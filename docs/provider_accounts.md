@@ -83,8 +83,7 @@ percentage reservation ledger or automatic quota/auth migration.
 ## Pool ceilings and exact-seat exceptions
 
 `account status` is the source for current pool controls and eligibility.
-`cap` is the revisioned runtime control or null; `legacy_cap` is historical
-private-policy metadata and is never enforced. Deployment does not import old caps.
+`cap` is the revisioned runtime control or null. Deployment does not import old caps.
 
 The current authenticated primary assistant or an operator credential can replace
 a pool control through the existing account RPC. Use the verified pool ID and
@@ -233,8 +232,7 @@ JSON file. With no file, the feature is off. A minimal disabled policy is:
   ],
   "bindings": [],
   "executors": {},
-  "watchers": {},
-  "account_caps": {}
+  "watchers": {}
 }
 ```
 
@@ -427,6 +425,8 @@ duplicate configuration and reassignment of a registered home are refused, inclu
 after a host executor restart. The same cell may adopt a new generation in place.
 The minimal turn must return exactly `OK` after surrounding whitespace is stripped.
 
+Each managed Claude home's own `settings.json` carries `"feedbackDrafts": "off"` (a feedback-draft card can capture an unattended seat's input). The bootstrap manifest allowlist refuses the key, so add it to the home's `settings.json` by hand after provisioning.
+
 ## Usage, availability and re-login
 
 Usage reads the bound home, joins native identity coherently and reports every
@@ -465,11 +465,27 @@ a throttled second enrollment readback can still refuse safely. Existing falsely
 marked health rows require a separately authorized disposition, not automatic
 healing from a successful usage probe.
 
-`account_caps[provider][verified_pool_id]` carries the existing operational cap
-value verbatim for that account across hosts. It does not introduce new units,
-percentages, margins or enforcement semantics. Do not infer an account allocation
-from an old host-named record or invent headroom; the front desk resolves the
-mapping through its existing policy source before relying on it.
+Pool ceilings live only in revisioned daemon pool controls. Account status exposes
+`cap` and effective `eligibility`; it does not expose an informational legacy cap.
+The daemon ignores the obsolete policy cap key. Operators may remove that key
+from their private policy files as a separately authorized configuration cleanup.
+
+`usage_reading_grace_seconds` is the daemon policy setting for last-healthy
+reading validity (default 7200 seconds). A failed collection does not refresh
+that timestamp. A passed capped-window reset or an identity conflict invalidates
+the reading immediately. Uncapped pools do not require a quota reading.
+
+`usage_cap_warning_margin` defaults to 2 percentage points. The bound front desk
+receives one warning at the cap minus this margin, rearmed by a reading below
+the line or a control revision change, not by source reset identifiers. Blocked
+and uncapped pools never warn. A capped pool with no actionable reading sends
+one problem tell with its reading age and collection error, then one recovery
+tell when the reading becomes actionable again.
+
+The automatic blocked-pool exemption admits only its service-authenticated,
+retained advisor restore spawn, not ordinary advisor-shaped requests. Explicit
+authority overrides retain their existing behavior. Blocking does not automatically
+clear at reset; existing authority supersession rules remain unchanged.
 
 Transcript-derived usage retains the original per-stream generation binding and
 native identity separately. Reopening a stream or changing a default cannot
@@ -481,6 +497,8 @@ host/provider/account generation unavailable and records a typed fact through
 the existing error-alert path. Alert delivery follows the existing configured
 alert policy. Other independently enrolled hosts and accounts remain usable.
 Quota, capacity and transport failures do not trigger login or an alternate spawn.
+A Claude status response with `loggedIn: false` and exit code 0 or 1 is a native
+authentication failure. Other status failures retain their typed outcome.
 A successful usage read alone cannot clear an unavailable login.
 
 The front desk can request targeted repair when ready:

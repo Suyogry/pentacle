@@ -284,17 +284,28 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
     import store_lifecycle_authority as lifecycle_authority
     from store_assistant_binding import front_desk_aliases_conn
     front_desk = lifecycle_authority.configured(conn)
-    if not front_desk:
-        return None
     row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone()
     if row is None:
         return None
     row = dict(row)
     metadata = json.loads(row.get("metadata") or "{}")
-    if not (row["kind"] in {"report", "assistant_lane_ruling_result"}
+    tracking = row["kind"] == "work_item_tracking"
+    if tracking:
+        from work_item_tracking import active
+        if not active(conn):
+            return "defer"
+        if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
+            return None  # Recover original-generation proof without another paste.
+        if not front_desk or not conn.execute(
+                "SELECT 1 FROM v2_item_tracking WHERE spec_id=? AND notice_id=? AND verified=1 AND cleared_at IS NULL",
+                (metadata["spec_id"], notice_id)).fetchone():
+            return "defer"
+    elif not front_desk:
+        return None
+    if not (tracking or row["kind"] in {"report", "assistant_lane_ruling_result"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
-    if (row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk)
+    if not tracking and (row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk)
             or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()):
         return None
     try:
@@ -1619,6 +1630,8 @@ class _RoutingStoreMixin:
         proactive_binding_name: str | None = None,
         proactive_env_binding: dict[str, str] | None = None,
         reply_to_message_ids: list[str] | None = None,
+        owed_flags: dict | None = None,
+        owed_authorize=None,
     ) -> dict[str, Any]:
         """Append one assistant event and its idempotency receipt together."""
         if not publication_key or (not dispatch_id and proactive_binding_name is None):
@@ -1637,9 +1650,10 @@ class _RoutingStoreMixin:
                 prior_payload = json.loads(prior[0]) if prior else None
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
-                    saved_payload = {k: v for k, v in canonical_payload.items() if k not in {"note_type", "ref"}}
-                    saved_event = {k: v for k, v in event.items() if k not in {"note_type", "ref"}}
-                    saved_event["raw"] = {k: v for k, v in event["raw"].items() if k not in {"note_type", "ref"}}
+                    from strict_publication import NOTE_FIELDS
+                    saved_payload = {k: v for k, v in canonical_payload.items() if k not in NOTE_FIELDS}
+                    saved_event = {k: v for k, v in event.items() if k not in NOTE_FIELDS}
+                    saved_event["raw"] = {k: v for k, v in event["raw"].items() if k not in NOTE_FIELDS}
                 stored = _record_publication_conn(
                     conn, stream_id=stream_id, publication_key=publication_key,
                     dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,
@@ -1656,6 +1670,11 @@ class _RoutingStoreMixin:
                     strict_publication=strict,
                     reply_to_message_ids=reply_to_message_ids,
                 )
+                from assistant_owed import publication_effects
+                if owed_authorize is not None and (owed_flags or {}).keys() & {"owes", "closes"}:
+                    owed_authorize(conn)
+                stored.update(publication_effects(conn,stream_id,publication_key,canonical_payload,
+                    owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False)))
                 conn.commit()
                 return stored
             except BaseException:
@@ -1890,6 +1909,9 @@ class _RoutingStoreMixin:
                         basis = payload.get("operator_basis_message_ids")
                         if not isinstance(basis, list) or not basis or not all(isinstance(v, str) and v for v in basis):
                             raise ValueError("assistant_lane_decision_basis_required")
+                        if transition == "cancel":
+                            from store_work_lanes import require_finished_routing_lane_conn
+                            require_finished_routing_lane_conn(conn, lane)
                         conn.execute(
                             "UPDATE v2_assistant_composite_lanes SET phase=?,version=version+1,updated_at=? WHERE lane_id=?",
                             (requested_to, _routing_iso_now(), audit_lane_id),
@@ -1905,6 +1927,8 @@ class _RoutingStoreMixin:
                             or str(payload.get("completion_disposition") or "") != "accepted"
                         ):
                             raise ValueError("assistant_lane_close_state_invalid")
+                        from store_work_lanes import require_finished_routing_lane_conn
+                        require_finished_routing_lane_conn(conn, lane)
                         conn.execute(
                             "UPDATE v2_assistant_composite_lanes SET phase='closed',version=version+1,updated_at=? WHERE lane_id=?",
                             (_routing_iso_now(), audit_lane_id),

@@ -12,6 +12,7 @@ from assistant_composite import AssistantComposite
 from notification_answer_fixture import fixture
 from server import Server
 from store import STREAM_TOKEN_HASH_VERSION
+from test_work_lanes import seed_lane_work
 from test_assistant_prose_mirror import ASSISTANT, _config_for
 
 
@@ -61,11 +62,15 @@ async def _journey(tmp_path, *, delivered, comment, refusal=None, transport="pro
             return proc.returncode, json.loads(stdout)
 
         async def adopt(key):
+            from test_work_lanes import seed_pending_goal, synthetic_epic
+            from _shared.work_goals import derive_lane_id
+            epic = synthetic_epic(key)
+            await seed_pending_goal(store, epic, derive_lane_id(ASSISTANT, key))
             result = await composite.operation({"type": "assistant.operation", "request_id": "adopt:" + key,
                 "composite_stream_id": ASSISTANT, "dispatch_id": "none", "operation": "work_lane.adopt",
                 "payload": {"adoption_key": key, "title": "Confirmation lane", "summary": "Synthetic work",
                             "owner_kind": "operator", "work_state": "paused", "visible_chat": {"stream_id": ASSISTANT},
-                            "no_spec_reason": "Disposable confirmation fixture."},
+                            "goals": [epic], "no_spec_reason": "Disposable confirmation fixture."},
                 "_auth_context": {"token_verified": True, "stream_id": producer,
                                   "session_generation": row["session_generation"]}}, actor_stream_id=producer)
             return result["lane"]
@@ -110,6 +115,7 @@ async def _journey(tmp_path, *, delivered, comment, refusal=None, transport="pro
             version = target["version"] + (1 if refusal == "wrong_version" else 0)
             args += ["--expected-version", str(version), "--request-id", "use-confirmation",
                      "--confirmation-question-id", qid, "--composite-stream-id", ASSISTANT]
+            await seed_lane_work(store, target["lane_id"])
             rc, result = await cli(*args)
             if refusal:
                 assert rc != 0, result
@@ -127,6 +133,7 @@ async def _journey(tmp_path, *, delivered, comment, refusal=None, transport="pro
                                       "--confirmation-question-id", qid, "--composite-stream-id", ASSISTANT)
                 # Wrong action is checked before single-use. Reopen, then repeat the same action.
                 assert rc != 0 and reused["error"] == "work_lane_operator_confirmation_mismatch", reused
+                await seed_lane_work(store, lane["lane_id"], "in_progress")
                 rc, reopened = await cli("set-state", lane["lane_id"], "--to", "paused", "--expected-version",
                                          str(result["lane"]["version"]), "--request-id", "reopen", "--reason", "Reopen for confirmation reuse check",
                                          "--next-action", "Repeat the same-action confirmation control",

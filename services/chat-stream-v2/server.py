@@ -857,6 +857,8 @@ class Server:
                                  for name, limits in _ADMISSION_LIMITS.items()}
         self._admission_diag_key = uuid.uuid4().bytes
         self._client_identities: dict[Any, str] = {}
+        self._contact_proof_clients: set[Any] = set()
+        self._contact_proof_consumed: set[Any] = set()
         self._consent_sent: dict[Any, dict[str, str]] = {}
         # Per-client hello.subscribe state drives projection of broadcasts and
         # snapshot/list/history reads. Defaults are top-level-only.
@@ -1036,18 +1038,25 @@ class Server:
             "send": self._on_send,
             "compact": self._on_compact,
             "transcribe_blob": self._on_transcribe_blob,
+            "assistant.brief": self._on_assistant_brief,
+            **{"coordination.hold." + action: self._on_coordination_hold for action in ("acquire", "release", "list")},
             "assistant.publish": self._on_assistant_publish,
+            **{"assistant.owed." + action: self._on_assistant_owed for action in ("open", "close", "list", "show")},
             "assistant.operation": self._on_assistant_operation,
             "work.unattended": self._on_work_unattended,
             "work.report.get": self._on_work_report_get,
+            "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
             "work_lanes.list": self._on_work_lanes_list,
             "work_lanes.show": self._on_work_lanes_show,
             "work_lanes.adopt_preview": self._on_work_lanes_adopt_preview,
+            "work_lanes.lane_id": self._on_work_lanes_lane_id,
             "assistant.binding": self._on_assistant_binding,
             "assistant.restore": self._on_assistant_restore,
             "assistant.rebind": self._on_assistant_rebind,
             "assistant.authority": self._on_assistant_authority,
+            "assistant.advise": self._on_assistant_advice,
+            "assistant.answer": self._on_assistant_advice,
             "assistant.ruling": self._on_assistant_ruling,
             "send_image": self._on_send_image,
             "send.receipt.get": self._on_send_receipt_get,
@@ -2052,6 +2061,8 @@ class Server:
         self._diag_snapshot(websocket)
         self._clients.discard(websocket)
         self._client_identities.pop(websocket, None)
+        self._contact_proof_clients.discard(websocket)
+        self._contact_proof_consumed.discard(websocket)
         self._consent_sent.pop(websocket, None)
         self._client_include_subagents.pop(websocket, None)
         self._client_opened_by_host_ids.pop(websocket, None)
@@ -2393,6 +2404,19 @@ class Server:
 
         verb = str(msg.get("type") or "")
         request_id = msg.get("request_id")
+        if websocket is not None:
+            first_proof_hello = (verb == "hello" and msg.get("client") == "fast-contact-proof-v1"
+                                 and websocket not in self._client_identities
+                                 and websocket not in self._contact_proof_clients)
+            if first_proof_hello:
+                self._contact_proof_clients.add(websocket)
+            if websocket in self._contact_proof_clients:
+                if not first_proof_hello and verb != "contact.dispatch.proof":
+                    return [self._auth_error_frame(verb, request_id, "contact_proof_only")]
+                if verb == "contact.dispatch.proof":
+                    if websocket in self._contact_proof_consumed:
+                        return [self._auth_error_frame(verb, request_id, "contact_proof_consumed")]
+                    self._contact_proof_consumed.add(websocket)
         caller = self._client_identities.get(websocket) if websocket is not None else None
         if verb == "hello" and websocket is not None:
             client = str(msg.get("client") or "").strip()
@@ -2517,6 +2541,8 @@ class Server:
                     return [self._auth_error_frame(
                         verb, request_id, "system_producer_payload_invalid"
                     )]
+            if verb == "contact.dispatch.proof" and websocket not in self._contact_proof_clients:
+                return [self._auth_error_frame(verb, request_id, "contact_proof_only")]
             if handler is None:
                 return [self._unsupported(verb, request_id, caller=caller)]
             auth = dispatch_msg["_auth_context"]
@@ -3477,7 +3503,7 @@ class Server:
     def _frame_for_client(
         self, websocket: Any, frame_type: str, payload: dict[str, Any],
     ) -> dict[str, Any] | None:
-        if websocket in self._operator_rejected:
+        if websocket in self._operator_rejected or websocket in self._contact_proof_clients:
             return None
         if not (self._operator_authenticated(websocket)
                 or self._scoped_authenticated(websocket)
@@ -3787,6 +3813,9 @@ class Server:
     async def _on_hello_inner(self, msg: dict[str, Any], *, refresh: bool = False) -> list[dict[str, Any]]:
         """Apply hello.subscribe before constructing the connection's frames."""
         subscribe = msg.get("subscribe") if isinstance(msg.get("subscribe"), dict) else {}
+        websocket = msg.get("_client_websocket")
+        if websocket in self._contact_proof_clients and (subscribe.get("snapshot") is not False or subscribe.get("mode") != "rpc"):
+            return [{"type": "hello.error", "error_code": "contact_proof_only"}]
         try:
             opened_by_host_ids = self._optional_string_list(
                 subscribe.get("opened_by_host_ids"), "opened_by_host_ids",
@@ -5069,6 +5098,40 @@ class Server:
         )
         return {"type": "transcribe_blob.ok", **result}
 
+    async def _on_assistant_brief(self, msg):
+        from assistant_brief import Brief
+        composite = self._composite_for_message(msg)
+        if composite is None:
+            raise VerbError('assistant_brief_unauthorized', 'assistant composite unavailable')
+        composite.owed.server = self
+        try:
+            await self.store.submit(lambda conn: composite.owed.authorize(conn, msg.get('_auth_context') or {}, False))
+        except ValueError as exc:
+            raise VerbError('assistant_brief_unauthorized', 'brief requires front desk, advisor, or operator') from exc
+        text = await Brief(self.store, composite, server=self).text('requested')
+        return {'type': 'assistant.brief.ok', 'text': text}
+
+    async def _on_coordination_hold(self, msg):
+        from coordination_holds import Holds
+        try:
+            result = await Holds(self.store, self._composite_for_message(msg)).request(
+                msg['type'].rsplit('.', 1)[1], msg, msg.get('_auth_context') or {})
+            return {'type': msg['type'] + '.ok', **result}
+        except ValueError as exc:
+            raise VerbError(str(exc).split(':', 1)[0], str(exc)) from exc
+
+    async def _on_assistant_owed(self, msg: dict[str, Any]) -> dict[str, Any]:
+        composite = self._composite_for_message(msg)
+        if composite is None or (msg.get("composite_stream_id") and not composite.is_stream(msg["composite_stream_id"])):
+            raise VerbError("assistant_owed_unauthorized", "assistant composite unavailable")
+        composite.owed.server = self
+        try:
+            action = msg["type"].rsplit(".", 1)[1]
+            result = await composite.owed.request(action, msg, msg.get("_auth_context") or {})
+            return {"type": msg["type"] + ".ok", **result}
+        except ValueError as exc:
+            raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+
     async def _on_assistant_publish(self, msg: dict[str, Any]) -> dict[str, Any]:
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
@@ -5152,7 +5215,7 @@ class Server:
         return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
-        from store_work_lanes import WorkLaneMemberConflict, WorkLaneMemberInUse
+        from store_work_lanes import WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):
@@ -5175,7 +5238,9 @@ class Server:
                         if identity not in existing and (specs is None or specs.resolution_for(identity) != "resolved"):
                             raise VerbError("work_lane_member_unresolved", f"{identity} is not a resolved spec")
             return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
-        except (WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
+        except WorkLaneCloseBlocked as exc:
+            raise VerbError(exc.code, str(exc), **exc.details) from exc
+        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
             raise VerbError(str(exc), str(exc)) from exc
@@ -5219,6 +5284,8 @@ class Server:
         response = {"type": "work.report.get.ok", **{key: report.get(key) for key in (
             "report_id", "status", "from_stream_id", "provenance_qualified_spec_ids", "created_at",
         )}}
+        if report.get("completion_kind") == "seat_only":
+            response.update(completion_kind="seat_only", provenance_qualified_spec_ids=[])
         # The dedicated reader may verify protected releases. Other metadata
         # readers retain their original response, and opaque payload stays private.
         extras = report.get("extras")
@@ -5318,6 +5385,20 @@ class Server:
             composite_stream_id=composite.config.stream_id, candidates=candidates)
         return {"type": "work_lanes.adopt_preview.ok", "candidates": candidates}
 
+    async def _on_work_lanes_lane_id(self, msg: dict[str, Any]) -> dict[str, Any]:
+        self._work_lanes_reader(msg)
+        composite = self._composite_for_message(msg)
+        if composite is None:
+            raise VerbError("assistant_composite_unavailable", "no assistant composite")
+        key = msg.get("adoption_key")
+        if not isinstance(key, str) or not key.strip():
+            raise VerbError("work_lane_adoption_key_invalid", "adoption_key must be a string")
+        try:
+            lane_id = await self.store.lane_id_for(key, composite.config.stream_id)
+        except ValueError as exc:
+            raise VerbError(str(exc), str(exc)) from None
+        return {"type": "work_lanes.lane_id.ok", "adoption_key": key, "lane_id": lane_id}
+
     async def _on_assistant_binding(self, msg: dict[str, Any]) -> dict[str, Any]:
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
@@ -5380,8 +5461,14 @@ class Server:
             raise VerbError("assistant_authority_unauthorized", "assistant.authority requires authentication")
         action = str(msg.get("action") or "read")
         try:
+            model, expected_model = msg.get("model"), msg.get("expected_model")
+            if "model" in msg or "expected_model" in msg:
+                if (action != "session_kinds" or not all(isinstance(v, str) and v.strip() for v in (model, expected_model))
+                        or msg.get("account") is not None):
+                    raise ValueError("assistant_session_model_invalid")
             if action == "read":
                 return {"type": "assistant.authority.ok", **await self.lane_rulings.binding(),
+                        **await self.lane_rulings.advisor_sessions.status(),
                         "shape": await self.authority_restore.shape() if self.authority_restore else None,
                         "restore": await self.authority_restore.status() if self.authority_restore else None}
             if action in {"restore", "retry"}:
@@ -5391,6 +5478,10 @@ class Server:
                     (composite.config.direct_primary_stream_id, composite.config.direct_primary_generation)):
                     raise ValueError("assistant_authority_unauthorized")
                 return {"type": "assistant.authority.ok", "restore": await self.authority_restore.manual(action, brief_file=msg.get("brief_file"))}
+            if action == "session_kinds" and auth.get("token_verified"):
+                return await self.lane_rulings.configure_sessions(msg.get("session_kinds"),
+                    actor_stream_id=auth["stream_id"], actor_generation=auth["session_generation"], account=msg.get("account"),
+                    model=model, expected_model=expected_model)
             if action != "set" or not auth.get("token_verified"):
                 raise ValueError("assistant_authority_unauthorized")
             return await self.lane_rulings.configure(
@@ -5410,6 +5501,17 @@ class Server:
                 msg, actor_stream_id=str(auth.get("stream_id") or ""),
                 actor_generation=str(auth.get("session_generation") or ""),
             )
+        except ValueError as exc:
+            raise VerbError(str(exc), str(exc)) from exc
+
+    async def _on_assistant_advice(self, msg: dict[str, Any]) -> dict[str, Any]:
+        auth = msg.get("_auth_context") or {}
+        if self.lane_rulings is None or not auth.get("token_verified"):
+            raise VerbError("assistant_ruling_unauthorized", "A verified stream token is required")
+        method = self.lane_rulings.answer if msg["type"] == "assistant.answer" else self.lane_rulings.advise
+        try:
+            return await method(msg, actor_stream_id=auth["stream_id"],
+                                actor_generation=auth["session_generation"])
         except ValueError as exc:
             raise VerbError(str(exc), str(exc)) from exc
 
@@ -5440,6 +5542,52 @@ class Server:
             broadcast=self.broadcast,
             recent_limit=RECENT_LIMIT,
         )
+
+    async def _on_contact_dispatch_proof(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Return only operator-dispatch proof to the current authenticated FD."""
+        auth = msg.get("_auth_context") or {}
+        composite = self._composites().get(ASSISTANT_ALIAS)
+        config = getattr(composite, "config", None)
+        if not (auth.get("token_verified") and config is not None and getattr(composite, "enabled", False)
+                and getattr(config, "direct_primary", False)
+                and auth.get("stream_id") == config.direct_primary_stream_id
+                and auth.get("session_generation") == config.direct_primary_generation):
+            raise VerbError("contact_proof_forbidden", "current front desk required")
+        if set(msg) - {"type", "request_id", "dispatch_id", "input_id", "_auth_context"}:
+            raise VerbError("bad_request", "unexpected proof fields")
+        dispatch, input_id = msg.get("dispatch_id"), msg.get("input_id")
+        if not (isinstance(dispatch, str) and re.fullmatch(r"assistant-direct-[0-9a-f]{32}", dispatch)
+                and isinstance(input_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", input_id)):
+            raise VerbError("bad_request", "invalid dispatch identity")
+        row = await self.store.find_assistant_composite_route_by_dispatch(dispatch)
+        if not (row and row.get("stream_id") == config.stream_id and row.get("input_identity") == input_id
+                and row.get("routing_state") == "resolved" and row.get("delivery_state") == "landed"
+                and row.get("route_target") == auth.get("stream_id")
+                and row.get("route_target_generation") == auth.get("session_generation")
+                and re.fullmatch(r"operator:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(row.get("actor_stream_id") or ""))
+                and isinstance(row.get("body"), str)):
+            raise VerbError("contact_proof_not_found", "operator dispatch not found")
+        try:
+            route = json.loads(row.get("route_json") or "{}")
+        except (TypeError, ValueError):
+            raise VerbError("contact_proof_not_found", "operator dispatch not found") from None
+        if not isinstance(route, dict) or route.get("desk_dispatch") or route.get("admission_mode") != "direct_primary":
+            raise VerbError("contact_proof_not_found", "operator dispatch not found")
+        try:
+            attachments = json.loads(row.get("attachments_json") or "[]")
+            if not isinstance(attachments, list):
+                raise ValueError("invalid attachments")
+            canonical = json.dumps({"body": row["body"], "attachments": attachments,
+                                    "reply_to_message_id": row.get("reply_to_message_id"),
+                                    "reply_to_question_id": row.get("reply_to_question_id")},
+                                   sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        except (ValueError, TypeError):
+            raise VerbError("contact_proof_not_found", "operator dispatch not found") from None
+        if not hmac.compare_digest(str(row.get("payload_digest") or ""), hashlib.sha256(canonical.encode()).hexdigest()):
+            raise VerbError("contact_proof_not_found", "operator dispatch not found")
+        return {"type": "contact.dispatch.proof.ok", "dispatch_id": dispatch, "input_id": input_id,
+                "operator": True, "text_sha256": hashlib.sha256(row["body"].encode("utf-8")).hexdigest(),
+                "created_at": row.get("created_at")}
 
     async def _on_send_receipt_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Read the one highest-rowid durable receipt visible to this client."""

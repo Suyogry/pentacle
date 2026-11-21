@@ -229,7 +229,7 @@ def claim(conn,msg,auth,*,name,composite,env_binding,advisor,helpers,trusted_hos
          'advisor':advisor,'helpers':helpers,'state':'preparing','sources':{},'cleanup':{}}
     _fresh(row,now)
     required={actor,*helpers.values()}
-    if advisor and advisor not in {'disabled',actor}: required.add(advisor)
+    if advisor and advisor not in {'disabled','sessions',actor}: required.add(advisor)
     if not required.issubset(set(members)):
         raise TransferError('transfer_roster_incomplete')
     for sid in sorted(members):
@@ -398,6 +398,8 @@ def commit(conn,cid,registry,*,now=None,attempt_id=None):
         fields['handoff_from_stream_id']=sid
         conn.execute('UPDATE sessions SET '+','.join(k+'=?' for k in fields)+' WHERE host=? AND session_name=?',
                      (*fields.values(),host,name))
+        from work_report_freshness import assignment_changed_conn
+        assignment_changed_conn(conn, target, time.time())
         conn.execute('INSERT INTO v2_assistant_direct_handoff_proofs VALUES(?,?,?,?,?)',
                      (target,tgen,sid,gen,stamp()))
         conn.execute("UPDATE sessions SET parent_stream_id=? WHERE parent_stream_id=? AND status='open'",

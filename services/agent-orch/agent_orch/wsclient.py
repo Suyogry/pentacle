@@ -60,7 +60,7 @@ RPC_RETRY_ELIGIBLE_TYPES = frozenset(
         "await_report",
         "await_spawn",
         # Read-only, and daemon-deduped on (watch_id, request_id).
-        "external_work.show", "external_work.record", "screen.lease.status",
+        "external_work.show", "external_work.record", "external_work.packet", "screen.lease.status",
         "fetch_blob",
         "inspect_stream",
         "thread.read",
@@ -1752,11 +1752,12 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
     # in that hello, never as extra fields in the publication/operation body.
     from_stream_id = _resolved_rpc_from_stream_id()
     verb = str(payload.get("type") or "")
-    if verb not in {"assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
-                    "assistant.authority", "assistant.ruling", "assistant.transfer",
+    if verb not in {"assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show", "assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
+                    "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",
                     # Work-lanes v1 read verbs (`agent-orch work-lane list|show|adopt --preview`);
                     # the mutators stay `assistant.operation` with `operation: work_lane.*`.
-                    "work.unattended", "work.owed", "work_lanes.list", "work_lanes.show", "work_lanes.adopt_preview"}:
+                    "work.unattended", "work.owed", "work_lanes.list", "work_lanes.show", "work_lanes.adopt_preview",
+                    "work_lanes.lane_id"}:
         raise ValueError("assistant_verb_invalid")
     payload = defer_stream_token(payload, enabled=verb == "assistant.transfer" and bool(from_stream_id),
                                  keep=False, from_stream_id=from_stream_id, identity_with_token=True)
@@ -1788,7 +1789,7 @@ async def screen_lease_once(config: Config, payload: dict[str, Any], *, timeout:
 
 async def external_work_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     """Call `external_work.show|record` as this seat; the daemon admits only the current front desk."""
-    if payload.get("type") not in {"external_work.show", "external_work.record"}:
+    if payload.get("type") not in {"external_work.show", "external_work.record", "external_work.packet"}:
         raise ValueError("external_work_verb_invalid")
     from_stream_id = _resolved_rpc_from_stream_id()
     payload = defer_stream_token(payload, enabled=bool(from_stream_id), keep=False,

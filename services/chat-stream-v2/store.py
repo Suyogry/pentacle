@@ -1438,6 +1438,7 @@ REPORT_REJECTIONS_INDEX_DDL = (
 )
 
 REPORT_COLUMNS = (
+    "status_freshness",
     "usage_snapshot", "report_id", "from_stream_id", "msg_id", "session_generation", "status", "summary", "findings",
     "next_action", "details", "extras", "reason", "completion_kind", "qa_verdict", "target_sha",
     "qa_attestation", "ac_claim", "claim_verified", "ac_claim_mismatch", "agent_orch_attestation",
@@ -1455,6 +1456,7 @@ REPORT_IDENTITY_COLUMNS = (
 )
 #: Report columns holding JSON, decoded on read so a caller never sees a blob.
 REPORT_JSON_COLUMNS = (
+    "status_freshness",
     "usage_snapshot",
     "findings", "details", "extras", "qa_attestation", "ac_claim", "ac_claim_mismatch",
     "agent_orch_attestation", "qa_attestation_validation",
@@ -1863,14 +1865,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute(f"ALTER TABLE v2_assistant_composite_tell_queue ADD COLUMN {column} TEXT")
             conn.execute(SCOPED_OWNERSHIP_DDL)
             conn.execute(RULING_REQUESTS_DDL)
+            from advisor_sessions import DDL as ADVISOR_SESSIONS_DDL
+            conn.execute(ADVISOR_SESSIONS_DDL)
             if "covered" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_lane_rulings)")}:
                 conn.execute("ALTER TABLE v2_assistant_lane_rulings ADD COLUMN covered INTEGER NOT NULL DEFAULT 0")
+            ruling_columns = {r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_lane_rulings)")}
+            for column, definition in (("work_item", "TEXT NOT NULL DEFAULT ''"), ("answer", "TEXT")):
+                if column not in ruling_columns:
+                    conn.execute(f"ALTER TABLE v2_assistant_lane_rulings ADD COLUMN {column} {definition}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_ruling_work_item ON v2_assistant_lane_rulings(work_item,created_at)")
             conn.execute(ASSISTANT_LANE_OWNERSHIP_DDL)
             conn.execute(RULING_AUDIT_DDL)
             conn.execute(ASSISTANT_COMPOSITE_ROUTES_DUE_INDEX_DDL)
             conn.execute(ASSISTANT_COMPOSITE_PUBLICATIONS_DDL)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_assistant_publications_event "
                          "ON v2_assistant_composite_publications(event_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_assistant_publications_window "
+                         "ON v2_assistant_composite_publications(stream_id,created_at)")
             conn.execute(ASSISTANT_COMPOSITE_LANES_DDL)
             conn.execute(ASSISTANT_COMPOSITE_OPERATIONS_DDL)
             conn.execute(ASSISTANT_COMPOSITE_TERMINAL_REPORTS_DDL)
@@ -2005,6 +2016,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             for table in ("sessions", "v2_schedules"):
                 if "objective" not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN objective TEXT")
+            import assistant_owed
+            assistant_owed.initialize(conn)
+            import coordination_holds
+            coordination_holds.initialize(conn)
             store_qa.initialize(conn)
             store_ingest_checkpoint.initialize(conn)
             lifecycle_authority.initialize(conn)
@@ -2019,6 +2034,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("UPDATE v2_schedules SET objective_source='explicit' WHERE objective IS NOT NULL")
             if "exchange_json" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
                 conn.execute("ALTER TABLE v2_reports ADD COLUMN exchange_json TEXT")
+            if "status_freshness" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
+                conn.execute("ALTER TABLE v2_reports ADD COLUMN status_freshness TEXT")
             if "observer_binding" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN observer_binding TEXT")
             if "account_binding" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
@@ -2545,7 +2562,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ack = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id + ':ack')} "
                    f"{args}--publish-kind status --response-state acknowledged --message 'I received your message.'")
             final = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id)} "
-                     f"{args}--publish-kind prose --response-state final --message '<final answer>'")
+                     f"{args}--publish-kind prose --response-state final --owes '<none or label>' --message '<final answer>'")
             body = (f"No reply was published for dispatch {dispatch_id}.\n"
                     f"Message: {str(route['body'] or '')[:80]}\nAcknowledgment: {ack}\nFinal: {final}")
             _insert_outbound_notice_conn(conn, notice_id=notice_id, kind="dispatch_no_reply",
@@ -3091,6 +3108,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     (stream_id,),
                 )
             try:
+                from work_report_freshness import assignment_changed_conn
+                assignment_changed_conn(conn, stream_id, time.time())
                 lifecycle_watch_conn(conn, time.time())
                 install_default_conn(conn, f"{host}:{session_name}", time.time())
             except BaseException:
@@ -3112,6 +3131,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         *,
         expected_generation: str | None = None,
         expected_spec_source: dict[str, Any] | None = None,
+        attendance_gate: str | None = None,
+        attendance_available: bool = True,
         transfer_child_watch_custody: bool = False,
         **fields: Any,
     ) -> dict[str, Any] | None:
@@ -3129,6 +3150,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ):
                 return None
             return row
+        if attendance_gate:
+            from sessions import LEAD_CLOSE_REFRESH_TIMEOUT_S
+            attendance_deadline = time.monotonic() + LEAD_CLOSE_REFRESH_TIMEOUT_S
         closing = str(cols.get("status") or "") == "closed"
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
@@ -3144,6 +3168,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if current is None or str(current[0] or "") != expected_generation:
                     conn.commit()
                     return None
+            if attendance_gate:
+                from work_attendance import departure_conn
+                current = _session_for_stream_conn(conn, f"{host}:{session_name}")
+                if current:
+                    departure_conn(conn, f"{host}:{session_name}", current["session_generation"],
+                                   cols, attendance_gate, observation_available=attendance_available, deadline=attendance_deadline)
             custody_child = _session_for_stream_conn(conn, f"{host}:{session_name}") if transfer_child_watch_custody else None
             assign = ", ".join(f"{k}=?" for k in cols)
             cur = conn.execute(
@@ -3153,6 +3183,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
+            if {"assigned_spec_id", "spec_ids", "spec_id"}.intersection(cols):
+                from work_report_freshness import assignment_changed_conn
+                assignment_changed_conn(conn, f"{host}:{session_name}", time.time())
             if "pane_pid" in cols or "provider" in cols:
                 store_usage.history_fill_conn(
                     conn, host, session_name, pane_pid=cols.get("pane_pid"), provider=cols.get("provider"),
@@ -3499,6 +3532,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> dict[str, Any] | None:
         """CAS the reconciler's death transition to one unreserved row generation."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            from work_attendance import assigned_owners_conn, attendance_ids, record_attendance_cause
+            from store_lifecycle_authority import configured, front_desk_principal
+            stream_id = f"{host}:{session_name}"
+            prior = _session_for_stream_conn(conn, stream_id)
+            try:
+                desk = front_desk_principal(conn, configured(conn)) or {}
+            except ValueError:
+                desk = {}
             cur = conn.execute(
                 "UPDATE sessions SET status='closed', closed_at=?, pane_status='pane_dead', "
                 "presumed_dead_at=?, presumed_dead_fired_at=?, dead_open_closed_at=? "
@@ -3517,6 +3558,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
+            lost = attendance_ids(prior, front_desk=desk.get("stream_id") == stream_id)
+            if lost:
+                remaining = assigned_owners_conn(conn)
+                for spec in lost:
+                    if not remaining.get(spec):
+                        record_attendance_cause(conn, spec, stream_id, expected_generation, prior.get("role"),
+                                                "reconciler_dead", "confirmed_death")
             store_usage.history_close_conn(conn, host, session_name)
             stream_id = f"{host}:{session_name}"
             release_holder_conn(conn, stream_id, time.time())
@@ -4065,7 +4113,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def record_spawn_intent(
         self, host: str, session_name: str, payload: dict[str, Any], *,
         request_id: str | None = None, nonce: str | None = None,
-        expected_spec_sources=(), prepared_qa=None, lane_admission=None,
+        expected_spec_sources=(), prepared_qa=None, lane_admission=None, small_item_spec_id=None,
     ) -> bool:
         """Persist what it would take to finish this spawn's row, BEFORE the
         pane exists. Written to the reservation the spawn already holds."""
@@ -4091,6 +4139,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # and record_spawn_intent runs before payload exists.
             if res.get("payload") is None and float(res.get("expires_at") or 0.0) < time.time():
                 return False
+            # Claim once with the first durable intent, never on recovery/replay.
+            if small_item_spec_id and res.get("payload") is None:
+                from work_item_admission import small_item_occupied_conn, small_item_message
+                if small_item_occupied_conn(conn, small_item_spec_id,
+                        own_reservation=(host, session_name, identity)):
+                    from sessions import VerbError
+                    raise VerbError("work_small_item_limit", small_item_message(small_item_spec_id))
             if lane_admission:
                 from store_work_lanes import fd_backend_conn, _session_conn
                 from work_lane_progress import seat_live
@@ -4380,7 +4435,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any]) -> int:
+    async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
         `tell.ok` surfaces as v1's `ledger_row_id` (QA #10). The id is stamped
@@ -4439,7 +4494,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.commit()
             return row_id
 
-        row_id = await self.submit(_op)
+        def prepare_tracking(conn):
+            from work_item_tracking import check_input
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                check_input(conn, tell_id, *tracking_target)
+                return _op(conn)
+
+        row_id = await self.submit(prepare_tracking if tracking_target is not None else _op)
         return row_id
 
     async def promote_tell_delivery(
@@ -5241,6 +5303,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         *,
         routing_snapshot: dict[str, Any] | None = None,
         qa_attestation_mode: str = "warn",
+        status_context: dict[str, Any] | None = None,
         announce: bool = True,
         _cancel_owner: asyncio.Task | None = None,
     ) -> dict[str, Any]:
@@ -5337,6 +5400,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)
             ).fetchone())
             stored_fields["usage_snapshot"] = usage_row["usage"]
+            accepted_at = time.time()
+            from work_report_freshness import apply_report_gate
+            apply_report_gate(conn, stored_fields, usage_row, status_context or {}, accepted_at)
             stored_fields.update({
                 "session_generation": str(routing_snapshot["session_generation"]),
                 "effective_model": routing_snapshot.get("effective_model"),
@@ -5368,7 +5434,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 f"INSERT INTO v2_reports ({','.join(REPORT_COLUMNS)}, created_at)"
                 f" VALUES ({','.join('?' * len(REPORT_COLUMNS))}, ?)"
                 " ON CONFLICT(report_id) DO NOTHING",
-                [*values, time.time()],
+                [*values, accepted_at],
             ).rowcount == 1
             stored = _report_row(conn.execute(
                 "SELECT * FROM v2_reports WHERE report_id=?", (stored_fields["report_id"],)
@@ -5376,6 +5442,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if stored is not None and not inserted and not _report_replay_matches(stored, fields):
                 raise ReportReplayConflict(str(fields["report_id"]))
             if inserted and stored is not None:
+                from store_work_lanes import record_latest_report_conn
+                stored["_latest_report_changed"] = record_latest_report_conn(conn, stored)
                 binding = store_exchange.direct_pair(conn, stream_id, stored.get("to_stream_id"))
                 text = "\n".join(str(part) for part in (stored.get("summary"), *(finding.get(key) for finding in stored.get("findings") or [] for key in ("where", "issue", "suggested_fix"))) if part)
                 observation = store_exchange.source(binding, "report", stored["report_id"], text, stored["ingested_at"])

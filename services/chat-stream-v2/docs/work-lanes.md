@@ -16,7 +16,7 @@ Clients send `capabilities.work_lanes_v1: true` in `hello`. Only such non-scoped
 - `lanes[]` is in server order: `blocked`, then `active`, then `paused`; within a group by `updated_at` desc, then `lane_id`. Clients must not reorder it.
 - `lanes[]` never contains `done` lanes. It holds at most 64 lanes and sets `truncated:true` when more exist.
 - The header count is `counts.open` (active + paused + blocked). Never derive it from sessions.
-- `state` is the presented state. Unexpected owner loss is a fault, not a pause. A stored `active` lane whose bound lead no longer qualifies presents `state:"active"` with `state_reason:"lead_lost"` and `lead.qualifies:false`. So does a legacy row the former reconciler stored as `paused`/`lead_lost` while its lead still does not qualify. Both count as active. See [Owner loss](#owner-loss-lead_lost-fault).
+- `state` is the presented state. Unexpected owner loss is a fault, not a pause. A stored `active` lane whose bound lead no longer qualifies and has neither a work seat nor external work presents `state:"active"` with `state_reason:"lead_lost"` and `lead.qualifies:false`. So does a legacy row the former reconciler stored as `paused`/`lead_lost` while its lead still does not qualify and no work is in hand. Both count as active. See [Owner loss](#owner-loss-lead_lost-fault).
 - `lead` is null or `{stream_id, generation, qualifies, status, visibility, presence{online,working,capture_liveness,last_activity}, status_card{goal,active_step,update,eta_at,eta_set_at,updated_at}, eta_stale}`. When `eta_stale` is true, render "ETA stale" instead of `late Xm`.
 - `visible_chat` is `{stream_id, generation|null, kind: composite|session, available: open|history|unavailable}`.
 - `last_update` is `{update_id, kind, event_id, ts}` or null.
@@ -52,13 +52,14 @@ Updates arrive both live (as a `chat.event` broadcast) and through history (`req
 - Lanes are rows of `v2_assistant_composite_lanes` with `work_state` set. All product columns are nullable, so routing-only lanes are unchanged. Product and routing operations share `version`.
 - `v2_work_lane_events` is the audit and update linkage. `event_id` is the request id and `UNIQUE(lane_id, source_id)` deduplicates updates. The partial UNIQUE index on `consumed_question_id` makes each operator confirmation single-use.
 - Each `assistant.operation` with `operation: work_lane.<adopt|set_state|set_lead|set_chat|set_text|set_owner|update>` and `dispatch_id: "none"` writes the lane row, the event row and the `lane_update` publication in one `BEGIN IMMEDIATE` transaction. Only the current direct-primary binding (stream + generation) may submit one; other actors get `work_lane_actor_unverified`.
-- An ACTIVE lane requires an exact generation-bound live dedicated `lead` or `nexus`. Hidden leads qualify for either management owner kind. Closed, offline/presumed-dead, stale-generation, protected, composite and current authenticated assistant backends do not qualify. `owner_kind: fd` grants management, never execution ownership. Visible-chat eligibility remains separate and unchanged.
-- Error codes keep their wire names. `work_lane_visible_lead_required` means `set_state active` (or an `active` adopt) found no qualifying lead. `work_lane_lead_ineligible` means that seat cannot lead this lane.
+- An active lane requires an exact generation-bound live dedicated `lead` or `nexus`, a work seat, or current external work. Adopting an active lane still requires a qualifying lead. Hidden leads qualify for either management owner kind. Closed, offline/presumed-dead, stale-generation, protected, composite and current authenticated assistant backends do not qualify. `owner_kind: fd` grants management, never execution ownership. Visible-chat eligibility remains separate and unchanged.
+- Error codes keep their wire names. `work_lane_visible_lead_required` means `set_state active` (or an `active` adopt) found no qualifying lead, work seat or external work; active adoption still requires a qualifying lead. `work_lane_lead_ineligible` means that seat cannot lead this lane.
 
-Lane state is explicit: member attendance/activity never resumes a paused lane or hides ownership loss. The existing display-only `lead.presence.working` ORs actual working/background activity across every effectively assigned member seat, before member/seat/page caps, plus the bound lead's existing busy descendants. Lead identity, generation, qualification, status, online and card still describe the bound lead. Historical bindings remain available for fault display. Terminal/unresolved residual execution remains observable and grants no new execution. Existing client paused/blocked/done/needs-you motion gates remain; when all question-bearing members are beyond the eight-row preview, its final row is replaced with one such member.
+A paused, unparked lane with a live assigned work seat or current external packet resumes on refresh with reason `work_started`; either also suppresses lead-lost and permits explicit activation. A parked lane stays parked. A manual pause lasts until the next refresh if work continues. The existing display-only `lead.presence.working` ORs actual working/background activity across every effectively assigned member seat, before member/seat/page caps, plus the bound lead's existing busy descendants. Lead identity, generation, qualification, status, online and card still describe the bound lead. Historical bindings remain available for fault display. Terminal/unresolved residual execution remains observable and grants no new execution. Existing client paused/blocked/done/needs-you motion gates remain; when all question-bearing members are beyond the eight-row preview, its final row is replaced with one such member.
 
-Lanes are display and grouping state, not execution admission. Spawn, send,
-close and assignment changes do not depend on lane state or lead presence.
+Lane state and lead presence do not gate spawn, send, close or assignment
+changes. New front desk work commissions require lane membership at admission,
+as described below; a done lane still satisfies that membership check.
 Accepted idempotent replays retain their existing outcome without new execution.
 Authentication, routing integrity, receipts, readiness and advisor judgments remain.
 
@@ -69,7 +70,7 @@ still requires a qualifying lead for the display binding. Departing a seat does
 not rewrite that historical binding. Member replacement retains its explicit
 in-use reason and source-epic checks, but does not stop work.
 
-- Lead loss: a coalesced refresh runs on every session-inventory recompute and every 60 s. Passes start at least `WORK_LANES_REFRESH_MIN_S` apart (default 2 seconds; `0` disables the spacing). The first refresh after a quiet interval runs at once; a request during the wait is served by the next pass, which reads current state. A pushed `work_lanes.inventory` frame therefore lags a change by at most the interval plus one pass while a pass is shorter than the interval (in general, the larger of the two plus one pass). Direct reads are not delayed. It never changes lane state or version, and lead loss never posts an update; it opens the `lead_lost` episode below. A handoff moves the lead (and a visible chat that pointed at the predecessor) to the successor before the predecessor closes, with one `lead_handoff` event and no state change.
+- Lead loss: a coalesced refresh runs on every session-inventory recompute and every 60 s. Passes start at least `WORK_LANES_REFRESH_MIN_S` apart (default 2 seconds; `0` disables the spacing). The first refresh after a quiet interval runs at once; a request during the wait is served by the next pass, which reads current state. A pushed `work_lanes.inventory` frame therefore lags a change by at most the interval plus one pass while a pass is shorter than the interval (in general, the larger of the two plus one pass). Direct reads are not delayed. A refresh resumes an unparked paused lane when work is in hand, incrementing its version; lead loss never posts an update; it opens the `lead_lost` episode below. A handoff moves the lead (and a visible chat that pointed at the predecessor) to the successor before the predecessor closes, with one `lead_handoff` event and no state change.
 - Recovery of a lost binding is explicit; see [Owner loss](#owner-loss-lead_lost-fault). No migration silently rewrites legacy ownership/state.
 - The verified, generation-bound FD may change an operator-owned lane’s state (including `done`) or re-own it to `fd` without a confirmation, using a non-empty `reason` (up to 280 characters). The existing mutation event carries `payload.override = {schema: WorkLaneOverrideV1, actor_stream_id, actor_generation, action, from, to, reason}`; no confirmation is consumed. This grants no authority to another actor and leaves adoption/lead eligibility unchanged.
 - Routing `lane.close` and routing `lane.decision` with `transition=cancel` on operator lanes still need a confirmation. A supplied confirmation on a product mutation also retains all checks. The confirmation is the id of a question that:
@@ -79,13 +80,95 @@ in-use reason and source-epic checks, but does not stop work.
   - is `answered` or `consumed` by answer-notice delivery;
   - has not been used for a lane mutation before (the lane event store consumes it separately, once).
 
+## Front desk spawn rule
+
+A new token-authenticated commission from the current direct-primary front desk
+(stream and generation) must explicitly name its own work item with `--spec-id`.
+At admission, effective membership in any active, paused, blocked or done lane qualifies. The direct spawn path returns `work_assignment_required` for a
+missing explicit assignment, or `work_lane_membership_required` for no lane.
+The held advisor path reports these as `spawn_preflight_failed` corrections on
+`spec_id`, without creating a ruling. Only an unavailable work index skips the
+membership check, with one log line naming the item; stale or errored available
+observations remain authoritative. Spec resolution/readability still applies.
+
+For a prompted execution commission on fresh ready or in-progress work, a sole
+roleless seat receives `work_owner_required` before the advisor ruling or spawn
+reservation. Resubmit the commission with `--role lead --spec-id ITEM`. Use
+the same role on the single execution seat for a small item. A helper can serve
+an item with a live implementation owner. Uncertain ownership admits with a
+recorded cause. The original admission decision carries through held release.
+
+Planners and requests with neither an initial prompt nor a command are exempt.
+Without an explicit item they keep inherited authority/usage tags but store an
+explicitly unassigned work assignment, so they appear under no lane member.
+An explicit item still binds an exempt seat. The daemon freezes an exempt
+request's decision in its held intent and restores it on retries; callers cannot
+supply that decision. Previously held requests retain their original behavior.
+
+A spec whose frontmatter `tags` list includes `small` gets one seat and no QA
+round. Every new token-authenticated commission checks this, including a lead's
+supporting children. QA is classified by role, phase or QA flags; either a small
+QA target or a small assignment refuses with `work_small_item_limit`. Open and
+closed assigned sessions, and retained intent-bearing spawn reservations even
+past expiry, consume the one seat. Remove the small tag and fill the full spec
+to add seats. Handoffs, resumes and admitted replays keep continuity.
+
+The tag is read once per commission, from the target spec file only, bound to
+the same identity snapshot the commission's binding resolved from; no second
+board scan runs and nothing is read under the graph lock. A change to the file
+after that read (a Syncthing delivery) applies from the next commission, so
+staleness is bounded by one commission's admission-to-intent interval; the seat
+claim itself stays atomic in the store. A registry with no memory root refuses
+with `spec_unavailable`; it never reads the process-wide memory root. A
+scheduled seat commission is checked at insert with the spec ids the request
+named, which count as explicit; an assignment inherited from the owner's seat
+does not.
+
+Explicit assignment and membership are checked when requested, not again when
+an approved held request releases. The small-item seat claim commits atomically
+with the first spawn intent, so racing callers or two approved held requests
+cannot launch two seats. Recovery keeps its existing claim until ordinary
+terminalization or confirmed cleanup releases the reservation.
+
+The advisor's work item includes `lane_titles` in the order of its non-done
+`lane_ids`, plus `small`. An exempt request without an explicit item has
+`work_item: null` and `exempt: planner | promptless`; its brief carries the
+objective, role and provider/model/effort tuple. Holding and ruling states do
+not change.
+
+Operator spawns without a seat token and existing seats are unchanged. Ordinary
+lead children still inherit their assignment. Covered `send` commissions still
+require an assigned target: assign an unassigned planner with `agent-orch spec
+assign` or start a new planner. Usage continues to charge the first inherited
+`spec_ids` entry, even when the work assignment is explicitly empty.
+
 ## CLI
 
 Before creating or adopting a lane, follow [Lane organization](../../../docs/web_work_lanes.md#lane-organization).
 
 `set-state` and `set-owner` accept `--reason`; the daemon requires a non-empty value when the bound FD overrides operator ownership without `--confirmation-question-id`. Explicit confirmation remains supported.
 
-`agent-orch work-lane list [--include-done] [--json]`, `show <lane_id> [--json]`, `adopt --preview | --apply <json-file>`, and the FD-only commands `set-state | set-lead | set-chat | set-text | set-owner | update <lane_id> --expected-version N --request-id <stable id>`, plus `request-confirmation`. Retry with the same `--request-id`: a replay returns `duplicate:true` and has no second effect. `adopt --apply` uses `request_id = "adopt:" + adoption_key`, and each entry must carry an explicit `owner_kind`. `owner_kind: fd` needs FD lineage evidence; when lineage is unclear, adopt the lane as `operator`. Preview keys are `stream:<stream_id>` for open seats and `request:<request_message_id>:<lane_id>` for routing lanes (one operator request may admit several lanes, so the lane id keeps each key unique). Preview titles are derived within the 120-char bound: the whole subject when it fits, else its first sentence, else a word-boundary cut with an ellipsis; the full subject stays in `summary`.
+`agent-orch work-lane list [--include-done] [--json]`, `show <lane_id> [--json]`, `adopt --preview | --apply <json-file>`, `lane-id --adoption-key <key>`, and the FD-only commands `set-state | set-lead | set-chat | set-text | set-owner | update <lane_id> --expected-version N --request-id <stable id>`, plus `request-confirmation`. Retry with the same `--request-id`: a replay returns `duplicate:true` and has no second effect. `adopt --apply` uses `request_id = "adopt:" + adoption_key`, and each entry must carry an explicit `owner_kind`. `owner_kind: fd` needs FD lineage evidence; when lineage is unclear, adopt the lane as `operator`. Preview keys are `stream:<stream_id>` for open seats and `request:<request_message_id>:<lane_id>` for routing lanes (one operator request may admit several lanes, so the lane id keeps each key unique). Preview titles are derived within the 120-char bound: the whole subject when it fits, else its first sentence, else a word-boundary cut with an ellipsis; the full subject stays in `summary`.
+
+## Nonempty lanes: goal-required creation, automatic completion and reopening
+
+**A lane is open only while it has unfinished work.** Unfinished work means an open item (a member, under a goal or unplaced, that is neither completed nor deprecated) or an empty goal (a goal with no counted item). The daemon acts on this rule only when it is certain: the work index is available, every goal record scoped to the lane is fresh and every member observation is fresh. Uncertain data changes nothing in either direction.
+
+**Creation.** `work_lane.adopt` requires a payload key `goals`: a list of 1–16 distinct epic ids. This applies to both adopt shapes (a new lane and a promoted routing row). The daemon accepts only when, for every named epic, the work index holds a valid, unique charter observation whose `lane_id` equals the id of the lane this adoption creates or promotes, and the index is available; it then marks those charters accepted in the same transaction, so `show` straight after a successful adopt returns `goals_total` equal to the number of named goals. Refusals write nothing: `work_lane_goal_required` when `goals` is missing or empty; `work_lane_payload_invalid` for a wrong shape; `work_lane_goal_unresolved` naming the first epic that is not observed, not valid, names another lane, or when the index is unavailable.
+
+The lane id the charter must name depends on the shape. For a promotion it is the existing routing row's `lane_id` (the promotion selector, unchanged). For a new lane it is derived from the adoption key by one shared function; `agent-orch work-lane lane-id --adoption-key <key>` prints it without writing, and each new-lane preview candidate shows it under the display-only key `new_lane_id`. `adopt --apply` passes `goals` through and drops `new_lane_id`; a new-lane entry still carries no `lane_id`. The front desk's procedure: read the lane id, publish the goal charter naming that `lane_id`, then adopt naming the charter in `goals`. Adopt refuses with `work_lane_goal_unresolved` until the daemon has observed the charter; retry the same request.
+
+**Automatic completion.** In every refresh, after the work index is reconciled and before the inventory frame is built, the daemon completes each open lane (in any open state, including parked) that certainly has no unfinished work. The transition has the same stored effects as `set-state --to done`, but the actor is `daemon:reconciler`, `work_state_reason` is `goals_done`, the event payload is `{"to":"done","auto":"goals_done","goals":[<epic ids>]}`, and no `lane_update` is published. The same refresh opens one `completed` episode, so the front desk still gets the `lane_completed` alert once per completion (now meaning "completed", not "ready to close"). No confirmation is asked, on operator-owned lanes too. Reopening by hand from `done` refuses with `work_lane_goal_required` unless the lane certainly has unfinished work, and `work_lane_goal_unresolved` when that is uncertain.
+
+**Manual closure.** After authority, confirmation and version checks, a manual `set-state --to done` requires the same certain, finished goals and members as automatic completion. This includes members beyond the preview and empty goals. The close transaction writes the settled marker, the manual event with the actor and outcome, and the ordinary publication. A confirmed close keeps its consumed question ID. A front desk override keeps its reason and actor in the event. Routed `lane.close` and `lane.decision` cancel apply the content check on an adopted lane before changing its routing phase. Routing-only lanes continue through their existing checks.
+
+The CLI returns `work_lane_close_unfinished` for fresh unfinished work and `work_lane_close_uncertain` for an unavailable index or unresolved observations. The response includes the lane version, affected member and goal counts, IDs, membership sources and observation quality. Read `agent-orch work-lane show <lane> --members --json` for the full membership. Its `lane.explicit_members` lists effective explicit entries in stored order, including across cursor pages. Each daemon page exposes the zero-based stored positions of its explicit entries in `explicit_member_positions`. Move continuing work to its visible destination and verify it has left the old lane’s effective membership. For a goal-derived member, publish the corrected spec/summary epic pair. To move a whole goal, publish its corrected charter. If the work belongs here, use `agent-orch work-lane set-state <lane> --to paused --parked --reason "<why>" --expected-version <version> --request-id <id>`.
+
+For an explicit ID typo, compare the exact declared source ID, including hyphens and underscores. For example, if `spec_demo-mobile__duplicate_banners` is missing and the source declares `spec_demo_mobile__duplicate_banners`, replace that one entry in the full ordered list. Run `agent-orch work-lane set-members <lane> --expected-version <version> --request-id <stable-id>` with one `--member` per corrected explicit entry in stored order, followed by any remaining goal-derived members. Supply `--reason` if a live assignment is affected. During a read outage, retain the membership and retry after a fresh sweep. Verify the missing observation clears in full detail before retrying the close.
+
+**Automatic reopening (option A).** A completed lane is **settled** when its `work_state_reason` is `goals_done`; automatic completion and a clean manual close both store it in the transition. A legacy lane closed by hand without that marker is settled at the first later refresh at which it certainly has no unfinished work (reason `goals_done`, one `{"to":"done","auto":"settled"}` event, no alert). A settled lane that certainly gains unfinished work moves from `done` to `paused` with reason `reopened` (event `{"to":"paused","auto":"work_added"}`, nothing published); a new empty goal, a new open item under a done goal, and an open unplaced item all count. The lane is never reopened as active or parked. A lane that is not settled (closed on purpose with work outstanding) is never reopened by the daemon. If the reopen membership check finds one of the lane's members in another open lane, the lane stays done and the daemon logs it. A lane with a Spec F `archived_at` mark is skipped by settling and reopening.
+
+The release is additive: a `pending` key inside the existing work-index state and one new `work_state_reason` value (`goals_done`). A daemon rolled back to the prior release ignores both; lanes it completed stay done, lanes it reopened stay paused.
 
 ## File-derived work (increment 1)
 
@@ -216,11 +299,16 @@ unchanged. JSON list/show passes through the keys. The fixture retains its eight
 existing `progress_v2` cells and appends `stale_observation_completed`,
 `completion_pending` and `stale_lane`; older consumers can ignore the additions.
 
-- `completion_pending` is true only for a non-done lane with at least one member,
-  no unresolved members, every member freshly observed and terminal, and at
-  least one completed member. It is null when the index is unavailable or a
-  member is stale/error, otherwise false. A done lane always reports false.
-  Deprecated-only, empty and settled missing/ambiguous sets do not imply completion.
+- `completion_pending` follows the one certain lane-work rule for every non-done
+  lane (goal-bearing or goal-less). It is true only when the daemon is certain the
+  lane has no unfinished work: the index is available, every goal record and every
+  member observation is freshly observed, every goal is done (non-empty with all its
+  placed members completed), and no open unplaced item remains. It is null when the
+  daemon cannot be certain — the index is unavailable, or any goal record or member
+  observation is stale/missing/ambiguous/error — so uncertain data holds rather than
+  clearing a recorded completion. It is false when the lane is certainly still open:
+  an empty or not-done goal, or an open unplaced item, keeps it open even when every
+  member spec is terminal. A done lane always reports false.
 - `lead_reported_done` is independent of member completion. A resolved dispatch
   related to this lane by its route or admission receipt establishes routing
   correlation. Without correlation the value is null; with correlation but no
@@ -554,16 +642,16 @@ DB. Review the concrete rollback artifact before activation.
 
 ## Owner loss (`lead_lost` fault)
 
-- The existing episode drain opens one `lead_lost` episode (`<lane_id>:lead_lost:<n>`) for a non-done lane in either of two states: stored `active` without a qualifying lead, or stored `paused` with reason `lead_lost` (legacy rows) while its lead does not qualify. Member attendance or activity never suppresses the fault.
+- The existing episode drain opens one `lead_lost` episode (`<lane_id>:lead_lost:<n>`) for a non-done lane in either of two states: stored `active` without a qualifying lead, or stored `paused` with reason `lead_lost` (legacy rows) while its lead does not qualify. An eligible live work seat or current external packet suppresses the fault.
 - It is delivered through the same `work_lane.v1` sink with code `lane_lead_lost` as a direct FD alert, not in the Work update digest, because a lost lead needs repair before the lane looks idle. It also wakes the front desk past its routine-ingress hold: the notice queue marks it with an in-process wake token that no wire input can carry. The other work-lane kinds stay on the digest. The existing storm guard can still hold a repeat or a burst for the digest. Detection takes ≤ the 60 s pass plus one pass. The alert names the lost lead and generation and the repair commands.
 - The same episode and notification survive a restart and an FD rebind. Delivery or acknowledgement never clears it.
 - It clears only when one of these holds:
-  - a qualifying dedicated non-FD lead is bound again (`set-lead` or handoff);
+  - a qualifying dedicated non-FD lead is bound again (`set-lead` or handoff), or a work seat or current packet is present;
   - the lane is deliberately set `paused` after drain with non-empty `--reason` and `--next-action`;
   - the lane is set `blocked` after drain with reason, next action and blocker;
   - the lane is set `done` after drain with its outcome and existing closure checks.
 - A faulted legacy stored `paused`/`lead_lost` lane may be restated `paused` with a reason; its stored reason becomes `fd`. Every other same-state request is still `work_lane_state_unchanged`.
-- Lane code restarts nothing and never rewrites stored FD/operator `paused`/`blocked` lanes or holds. Restart goes through existing spawn idempotency after the FD verifies the prior execution is gone.
+- Lane code restarts nothing; it resumes an unparked paused lane with work on refresh and leaves blocked and parked lanes unchanged. Restart goes through existing spawn idempotency after the FD verifies the prior execution is gone.
 - `work-lane list/show` human text shows `LEAD LOST — repair: …`.
 - Startup widens the episode kind CHECK in place, keyed on `'lead_lost'`, preserving every row. A rollback keeps the widened CHECK, episode rows and the `lane_lead_lost` adapter vocabulary. The supported rollback artifact removes only `lead_lost` from the reconciliation tuple: no new episode opens, pending ones still deliver, and nothing stores a pause. Do not run an older binary, which would retry pending `lead_lost` deliveries it cannot map.
 
@@ -602,7 +690,7 @@ Each projected member (inventory, list and `show --members`) adds:
 ## Spec attribution and completion
 
 Spec attribution and lane membership support tracking and display. A new
-managed commission requires its assignment to be in an open lane (above);
+managed commission requires its assignment to have membership in any lane state (above);
 handoffs, resumes and independent operator chats do not. Existing spawn
 authorization, idempotency and optional lead WIP policy still apply.
 
@@ -716,6 +804,25 @@ Spec `goal_text` is detail-only, normalized paragraph prose capped at 2000 code 
 Inventory budgets are unchanged: at most 800 added bytes per member over the existing pre-fields baseline, 2624 bytes per lane goal envelope, 327680 bytes at 16x8 and 1310720 at 64x8. No new checkpoint/prose metadata appears in inventory. A detail member adds at most 49152 encoded JSON bytes and selected-goal additions at most 65536; actual paginated responses remain at most 4194304 bytes with at most 32 members. New detail fields appear once in top-level `members`; `projection.members` retains its legacy fields for the same page. Normalizers preserve optional/retired policy fields; no duplicate checkpoint object or lane/goal narrative is created.
 
 A NEW open assigned execution lead's `implementation_ready` assertion requires a valid current coherently read checkpoint in addition to existing verified-QA requirements. Invalid/unverifiable source returns `work_checkpoint_invalid`/`work_checkpoint_unverifiable` and field repairs before the readiness row is stored. Ordinary progress/error/recovery/QA reports remain usable. Accepted report replay retains its original policy/source snapshot and payload identity even after source deletion or policy change; new assertions use current policy. These checks certify the recorded snapshot, never shipment or arbitrary prose truth.
+
+### Completion reports and Status
+
+An assigned seat making an item-level done claim needs a valid Status with a
+change since assignment or its preceding accepted item report. The daemon
+stores the report, generation, source revision and freshness decision together.
+An unchanged, missing or invalid line gets a repair command. Missing historical
+proof or an unreadable source admits an ordinary report with its diagnostic.
+Authenticated QA verdicts keep the owner's usual reflection obligation. A
+verified Status publication less than 30 minutes old covers only its own
+report. Later events each receive their own grace period.
+
+A non-owner can submit `agent-orch report --status done --completion-kind seat_only
+--result-file report.json` when another live seat attends or is assigned that
+item. The parent receipt retains the witness generation. Only item reports can
+advance the milestone or authorize source closure. Use
+`sqlite3 -readonly "$store" < services/chat-stream-v2/tools/work_tracking_counts.sql`
+to count distinct accepted helper reports per item and delivered tracking
+notices by cause and delivery type.
 
 ### Lead provisioning and rollout
 
@@ -843,3 +950,84 @@ sets an explicit icon; `--clear-icon` sends null and restores title fallback.
 These flags are mutually exclusive and may accompany `--title` or `--summary`.
 At least one text/icon flag is required. The daemon validates unknown keys as
 `work_lane_icon_invalid`; expected-version and request-id semantics are unchanged.
+
+
+A detail member's `latest_event` is its latest attributed done report (`review_passed`,
+`review_failed`, or `reported_done`), or null. `status_behind` is true when a fresh,
+unfinished item has a passing review or done report at least 30 minutes old and newer
+than its last observed progress. An unavailable index cannot establish this flag. The
+`lane_status_behind` episode reports up to three items captured at its opening.
+
+Before rolling back to a release without this episode kind, run against the daemon
+SQLite database before starting the older release:
+
+```sql
+UPDATE v2_work_lane_episodes SET cleared_at=COALESCE(cleared_at, datetime('now')),
+  emitted_ref=COALESCE(emitted_ref, 'rollback') WHERE kind='status_behind';
+```
+
+## External packet work
+
+Inventory, list and show add optional lane `external`:
+
+```json
+{"label":"Dot","working":1,"queued":0,"review":1,"verified_at":"2026-11-15T17:08:01Z"}
+```
+
+Counts cover current packets on effective lane members, not distinct items.
+`verified_at` is their latest evidence timestamp, UTC to the second. No current
+packets means no key. A done lane receives the key when the call projects that
+lane; inventory still excludes done lanes.
+
+Show with members adds optional member `external`, a list of at most four
+`{label, ref, state, verified_at}` records, ordered working, review, queued.
+`ref` is the packet tag. Inventory member previews omit it.
+
+Current means enabled-watch open packets excluding indexed completed/deprecated
+items, with no age expiry. Working packets contribute to the same distinct-item
+working set as seats, including goal classes, lead working presence and
+lane/selected-goal working counts. A seat and packet on one item count once.
+Queued/review packets do not make an item working. Any current packet can resume an unparked paused lane and suppress lead-lost. Older clients may ignore these optional facts.
+
+Open, unparked lanes carry `activity`: `working`, `waiting_on_dot`, `waiting_on_you`, `blocked`, or `idle`, in that precedence order. It is null when session or question inputs are unavailable; done and parked lanes omit it.
+
+### Daily tracking notices
+
+A release-qualified deployment opts in with `PENTACLE_ITEM_TRACKING_RELEASE=1`.
+Before 2026-11-23 19:00 UTC the release owner also supplies
+`PENTACLE_ITEM_TRACKING_CLEARANCE_SHA256`, the SHA-256 of the cleanup lead's
+verified clearance receipt for status behind, unattended work and owed
+dispositions. The digest is the deployment's attestation of that external
+verification. At or after the deadline the qualified deployment may activate
+without the receipt. The first eligible inventory sweep records its UTC time,
+basis and receipt digest in the singleton `v2_item_tracking_activation` row.
+The sweep evaluates the current board, including surviving legacy items.
+
+A fresh unfinished lane member behind a qualifying report by at least 30
+minutes, an unattended in-progress item, or a still-owed disposition opens an
+item occurrence. Attendance and disposition cover the whole board. A known debt
+with unavailable source evidence names the verification needed. Unknown index
+reads hold the occurrence open. Repair the source Status, restore a live owner
+or record the disposition named in the notice. A verified clear closes the
+occurrence and cancels unattempted delivery. A later recurrence opens a new one.
+
+The ordinary outbox delivers each item to the current front desk. A new cause
+can prompt an update. Continuing causes repeat once per elapsed 86,400 seconds
+from successful dispatch. Missed intervals coalesce. Retries use the original
+tell ID and possible input stays bound to its original generation for proof.
+For diagnosis, read `tools/work_tracking_counts.sql` on a read-only connection
+to the daemon store. Each alert row counts distinct delivered notice IDs in
+one condition, event, role, gate outcome and delivery-type group. Use
+`initial` for new occurrences, `changed` for updates and `repeat` for reminders.
+An item with several causes contributes to several groups. The query also
+returns the independent seat-only report metric. Missing event-time proof
+appears as `legacy/unknown`.
+
+For rollback on the candidate, turn off the release setting and restart through
+the release owner. This holds pending tracking notices at claim. Before restoring
+an older generic queue consumer, stop its predecessor, save the store preimage
+and dispose of pending tracking rows in the stopped store. Terminalize only
+proven-unsent rows. Settle any possible input through its original tell proof
+before switching consumers. Retain the activation cursor, incident rows,
+report history and outbound receipts for recovery. A fixture may inject a shorter Store interval
+for its own sweep. Production uses the daily constant.

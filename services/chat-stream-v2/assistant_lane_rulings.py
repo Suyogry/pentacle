@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS v2_assistant_lane_rulings (
     ruling_digest TEXT,
     outcome_json TEXT,
     mirror_sent INTEGER NOT NULL DEFAULT 0,
-    covered INTEGER NOT NULL DEFAULT 0
+    covered INTEGER NOT NULL DEFAULT 0,
+    work_item TEXT NOT NULL DEFAULT '',
+    answer TEXT
 )
 """
 ASSISTANT_LANE_OWNERSHIP_DDL = """
@@ -80,8 +82,8 @@ CREATE TABLE IF NOT EXISTS v2_assistant_lane_ruling_audit (
 """
 
 _STREAM_RE = re.compile(r"^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$")
-_ACTION_KINDS = {"spawn", "send", "session_close", "composite_admit", "composite_close", "question"}
-_TERMINAL = {"done", "denied", "revised", "approved_but_not_closed", "release_blocked", "withdrawn"}
+_ACTION_KINDS = {"spawn", "send", "session_close", "composite_admit", "composite_close", "question", "advice"}
+_TERMINAL = {"done", "denied", "revised", "approved_but_not_closed", "release_blocked", "withdrawn", "answered"}
 #: Reasons the daemon itself records when a request leaves `pending` without a ruling.
 _UNRULED_REASONS = ("deadline", "authority_unavailable", "authority_disabled")
 #: kv record of the authority loss already told to the front desk.
@@ -96,6 +98,8 @@ def _compact_outcome(outcome: Any) -> dict[str, Any] | None:
     fields = ("type", "ok", "state", "stream_id", "error", "error_code", "reason",
               "already_closed", "admitted_count", "admitted_scope", "admitted_set_authoritative")
     compact = {key: outcome[key] for key in fields if key in outcome}
+    if outcome.get("error_code") == "work_last_owner":
+        compact.update({key: outcome[key] for key in ("expected_generation", "items", "retry_request_id") if key in outcome})
     if outcome.get("type") == "send.result":
         compact.update({key: outcome[key] for key in ("delivery", "receipt_id", "request_id", "reconcile")
                         if key in outcome})
@@ -135,11 +139,13 @@ def _question_digest(intent: dict[str, Any]) -> str:
 
 
 def _work_item(spec_id: str) -> tuple[dict[str, Any], str | None]:
-    item = {"spec_id": spec_id, "title": "", "status": "", "lane_ids": [],
+    item = {"spec_id": spec_id, "title": "", "status": "", "lane_ids": [], "lane_titles": [], "small": False,
             "agent_authored_goal": "", "origin": None, "origin_missing": True}
     try:
         from _shared.spec_reader import SpecReader
         status, _, _, text = SpecReader(None).read(spec_id)
+        from work_item_admission import small_tag
+        item["small"] = small_tag(text)
         item["status"] = status
         item["spec_content_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         match = re.search(r"(?m)^title:\s*['\"]?(.+?)['\"]?\s*$", text)
@@ -219,6 +225,8 @@ class AssistantLaneRulings:
         self._worker: asyncio.Task[None] | None = None
         self._release_locks: dict[str, asyncio.Lock] = {}
         self._authority_lock = asyncio.Lock()
+        from advisor_sessions import AdvisorSessions
+        self.advisor_sessions = AdvisorSessions(self)
         try:
             configured = float(os.environ.get("PENTACLE_RULING_SLA_S", "600"))
         except ValueError:
@@ -246,6 +254,18 @@ class AssistantLaneRulings:
     async def binding(self) -> dict[str, Any]:
         return await self.store.submit(self.binding_conn)
 
+    async def request_binding(self, action: str) -> dict[str, Any]:
+        from advisor_sessions import KINDS_KEY, json_record
+        def read(conn):
+            kinds = json_record(conn, KINDS_KEY, [])
+            if action in kinds:
+                raw = conn.execute("SELECT v FROM kv WHERE k='assistant.authority.stream_id'").fetchone()
+                selected = raw[0] if raw else self._composite().env_config.authority_stream_id
+                if selected != "disabled":
+                    return {"state": "sessions", "stream_id": "", "generation": "", "source": "kv"}
+            return self.binding_conn(conn)
+        return await self.store.submit(read)
+
     def binding_conn(self,conn) -> dict[str, Any]:
         """Same existing binding, readable within an account/input transaction."""
         from store_assistant_binding import _seat_conn, front_desk_aliases_conn
@@ -259,8 +279,8 @@ class AssistantLaneRulings:
         selected = str(value if value is not None else composite.env_config.authority_stream_id).strip()
         if not selected:
             return {"state": "unconfigured", "source": source, "stream_id": "", "generation": ""}
-        if selected == "disabled":
-            return {"state": "disabled", "source": "kv", "stream_id": "", "generation": ""}
+        if selected in {"disabled", "sessions"}:
+            return {"state": selected, "source": "kv", "stream_id": "", "generation": ""}
         if not _STREAM_RE.fullmatch(selected):
             raise ValueError("assistant_authority_stream_id_invalid")
         if selected == composite.config.direct_primary_stream_id or (
@@ -323,9 +343,9 @@ class AssistantLaneRulings:
             composite.config.direct_primary_stream_id, composite.config.direct_primary_generation,
         )):
             raise ValueError("assistant_authority_config_unauthorized")
-        if value != "disabled" and value and not _STREAM_RE.fullmatch(value):
+        if value not in {"disabled", "sessions"} and value and not _STREAM_RE.fullmatch(value):
             raise ValueError("assistant_authority_stream_id_invalid")
-        if value != "disabled" and not brief_file:
+        if value not in {"disabled", "sessions"} and not brief_file:
             raise ValueError("assistant_authority_brief_required: agent-orch assistant authority --set <stream_id> --brief-file <path>")
         brief_sha = ""
         if is_service and frozen_brief_sha:
@@ -335,7 +355,7 @@ class AssistantLaneRulings:
                 brief_sha = hashlib.sha256(Path(brief_file).read_bytes()).hexdigest()
             except OSError as exc:
                 raise ValueError("assistant_authority_brief_unreadable") from exc
-        if value and value != "disabled":
+        if value and value not in {"disabled", "sessions"}:
             host, _, name = value.partition(":")
             seat = await self.store.fetch_session(host, name)
             if (seat is None or seat.get("status") != "open"
@@ -370,9 +390,12 @@ class AssistantLaneRulings:
                             raise ValueError("assistant_authority_config_unauthorized")
                     if not is_service and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_authority_restore_episode'").fetchone():
                         conn.execute("UPDATE v2_authority_restore_episode SET state='superseded',last_error='binding_moved',updated_at=? WHERE state IN ('pending','spawning','unresolved','exhausted')", (time.time(),))
+                    from advisor_sessions import owns_conn, KINDS_KEY, json_record
+                    if value == "sessions" and set(json_record(conn, KINDS_KEY, [])) != _ACTION_KINDS:
+                        raise ValueError("assistant_authority_all_session_kinds_required")
                     conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)",
                                  ("assistant.authority.stream_id", value))
-                    if value and value != "disabled" and value != composite.config.direct_primary_stream_id:
+                    if value and value not in {"disabled", "sessions"} and value != composite.config.direct_primary_stream_id:
                         authority = _seat_conn(conn, value)
                         if (authority is None or authority.get("status") != "open"
                                 or authority.get("pane_status") != "pane_alive" or not authority.get("session_generation")):
@@ -420,6 +443,8 @@ class AssistantLaneRulings:
                         rows = list(conn.execute("SELECT * FROM v2_assistant_lane_rulings WHERE covered=1 AND state='pending'"))
                         for raw in rows:
                             row = dict(raw)
+                            if owns_conn(conn, row):
+                                continue
                             conn.execute("UPDATE v2_assistant_lane_rulings SET authority_stream_id=?,authority_generation=? WHERE ruling_request_id=?",
                                          (value, generation, row["ruling_request_id"]))
                             notice_id = f"assistant-lane-ruling:{row['ruling_request_id']}:{generation}"
@@ -429,7 +454,10 @@ class AssistantLaneRulings:
                                 metadata={"authority_generation": generation, "ruling_request_id": row["ruling_request_id"]})
                             coalesce_notice_conn(conn, notice, None)
                     elif value != "disabled":
-                        conn.execute("UPDATE v2_assistant_lane_rulings SET authority_stream_id='',authority_generation='' WHERE covered=1 AND state='pending'")
+                        for row in conn.execute("SELECT * FROM v2_assistant_lane_rulings WHERE state='pending'").fetchall():
+                            if not owns_conn(conn, row) and (value == "sessions" or row["covered"]):
+                                conn.execute("UPDATE v2_assistant_lane_rulings SET authority_stream_id='',authority_generation='' WHERE ruling_request_id=?",
+                                             (row["ruling_request_id"],))
             await self.store.submit(configure_conn)
             result = await self.binding()
             if result["state"] in {"disabled", "unconfigured", "same_primary"}:
@@ -443,11 +471,97 @@ class AssistantLaneRulings:
         self._ensure_worker()
         return {"type": "assistant.authority.ok", **result}
 
+    async def configure_sessions(self, kinds, *, actor_stream_id, actor_generation, account=None,
+                                 model=None, expected_model=None):
+        from advisor_sessions import KINDS_KEY, SHAPE_KEY, json_record, owns_conn
+        from _shared.spawn_profiles import SpawnProfileError, resolve_spawn, require_spawnable
+        modifying_model = model is not None or expected_model is not None
+        if modifying_model and (not all(isinstance(v, str) and v.strip() for v in (model, expected_model)) or account is not None):
+            raise ValueError("assistant_session_model_invalid")
+        if not isinstance(kinds, str):
+            raise ValueError("assistant_session_kinds_invalid")
+        selected = set() if kinds == "none" else set(kinds.split(","))
+        if not selected <= _ACTION_KINDS or "" in selected:
+            raise ValueError("assistant_session_kinds_invalid")
+        if account is not None and (not isinstance(account, str) or not account.strip()):
+            raise ValueError("assistant_session_account_invalid")
+        async with self.advisor_sessions.lock, self._authority_lock:
+            def plan(conn):
+                import store_lifecycle_authority as lifecycle
+                composite = self._composite()
+                if composite is None:
+                    raise ValueError("assistant_authority_config_unauthorized")
+                principal = lifecycle.front_desk_principal(conn, lifecycle.front_desk_spec(composite))
+                if not principal or (principal["stream_id"], principal["session_generation"]) != (actor_stream_id, actor_generation):
+                    raise ValueError("assistant_authority_config_unauthorized")
+                old = set(json_record(conn, KINDS_KEY, []))
+                if modifying_model and selected != old:
+                    raise ValueError("assistant_session_model_kinds_conflict")
+                removed = old - selected
+                binding = self.binding_conn(conn)
+                if removed and binding["state"] != "ready":
+                    raise ValueError("assistant_authority_seat_required")
+                shape = json_record(conn, SHAPE_KEY, None)
+                if modifying_model:
+                    if not isinstance(shape, dict):
+                        raise ValueError("assistant_session_shape_required")
+                    if shape.get("model") != expected_model:
+                        raise ValueError("assistant_session_model_conflict")
+                    try:
+                        resolved = resolve_spawn(provider=shape.get("provider"), model=model, effort=shape.get("effort"))
+                        require_spawnable(resolved["provider"], resolved["model"])
+                    except SpawnProfileError as exc:
+                        raise ValueError(exc.code) from exc
+                    shape["model"] = resolved["model"]
+                if shape is None and selected:
+                    original = json_record(conn, "assistant.authority.shape", {})
+                    shape = {k: original.get(k) for k in ("provider", "model", "effort")}
+                    shape["account"] = (original.get("account_observed") or {}).get("alias")
+                    if not all(shape.get(k) for k in ("provider", "model", "effort", "account")):
+                        raise ValueError("assistant_session_shape_required")
+                if account is not None:
+                    if shape is None:
+                        raise ValueError("assistant_session_shape_required")
+                    shape["account"] = account
+                return removed, binding, shape
+            removed, binding, _ = await self.store.submit(plan)
+            rows = await self.store.submit(lambda c: [dict(r) for r in c.execute(
+                "SELECT * FROM v2_assistant_lane_rulings WHERE state='pending'")
+                if r["action"] in removed and (not r["authority_stream_id"] or owns_conn(c, r))])
+            for row in rows:
+                if not await self.advisor_sessions.close_request(row["ruling_request_id"], "reissued"):
+                    raise ValueError("assistant_session_cleanup_pending")
+            def apply(conn):
+                with conn:
+                    # Validate actor and ready generation again after async cleanup.
+                    _, current, shape_now = plan(conn)
+                    if removed and (current["stream_id"], current["generation"]) != (binding["stream_id"], binding["generation"]):
+                        raise ValueError("assistant_authority_target_generation_changed")
+                    conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (KINDS_KEY, _canonical(sorted(selected))))
+                    if shape_now is not None:
+                        conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (SHAPE_KEY, _canonical(shape_now)))
+                    for row in rows:
+                        current = conn.execute("SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?",
+                                               (row["ruling_request_id"],)).fetchone()
+                        if current is None or current["state"] != "pending":
+                            continue
+                        conn.execute("UPDATE v2_assistant_lane_rulings SET authority_stream_id=?,authority_generation=? WHERE ruling_request_id=?",
+                                     (binding["stream_id"], binding["generation"], row["ruling_request_id"]))
+                        notice_id = f"assistant-lane-ruling:{row['ruling_request_id']}:{binding['generation']}"
+                        coalesce_notice_conn(conn, dict(notice_id=notice_id, kind="assistant_lane_ruling_request",
+                            dedupe_key=notice_id, recipient_stream_id=binding["stream_id"], tell_id=notice_id,
+                            source_stream_id=row["requester_stream_id"], episode_id=None, created_at=None,
+                            body=self.packet(row), metadata={"authority_generation": binding["generation"],
+                                "ruling_request_id": row["ruling_request_id"]}), None)
+            await self.store.submit(apply)
+        self._ensure_worker()
+        return {"type": "assistant.authority.ok", **await self.binding(), **await self.advisor_sessions.status()}
+
     @staticmethod
     def _safe_intent(msg: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in msg.items()
                 if key not in {"stream_token", "_auth_context", "_ruling_release",
-                               "_ruling_report", "_ruling_report_waiver"}}
+                               "_ruling_report", "_ruling_report_waiver", "assignment_exempt"}}
 
     async def _known_covered(self, key: str, auth: dict[str, Any]) -> bool:
         if not auth.get("token_verified"):
@@ -462,6 +576,76 @@ class AssistantLaneRulings:
         key = f"question:{producer}:{generation}:{question_id}"
         return await self.store.submit(lambda conn: _row(conn.execute(
             "SELECT * FROM v2_assistant_lane_rulings WHERE request_key=?", (key,)).fetchone()))
+
+    async def advise(self, msg: dict[str, Any], *, actor_stream_id: str,
+                     actor_generation: str) -> dict[str, Any]:
+        spec = str(msg.get("work_item") or "")
+        key = f"advice:{actor_stream_id}:{msg.get('request_id') or uuid.uuid4().hex}"
+        prior = await self.store.submit(lambda c: c.execute(
+            "SELECT work_item FROM v2_assistant_lane_rulings WHERE request_key=?", (key,)).fetchone())
+        item, error = (({"spec_id": prior[0]}, None) if prior else
+                       (None, None) if spec == "none" else _work_item(spec))
+        if not spec or error:
+            raise ValueError(error or "assistant_advice_work_item_required")
+        body = msg.get("body")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("assistant_advice_body_required")
+        request = await self._create(action="advice",
+            key=key,
+            intent={"body": body, "work_item": "" if spec == "none" else spec},
+            requester=actor_stream_id, requester_generation=actor_generation,
+            binding=await self.request_binding("advice"), target="", target_generation="",
+            covered=True, work_item=item)
+        if request["state"] == "pending":
+            await self._enqueue_notice(request)
+            self._ensure_worker()
+        return {"type": "assistant.advise.ok", "ruling_request_id": request["ruling_request_id"],
+                "state": request["state"]}
+
+    async def answer(self, msg: dict[str, Any], *, actor_stream_id: str,
+                     actor_generation: str) -> dict[str, Any]:
+        rid, key, body = msg.get("ruling_request_id"), msg.get("request_id"), msg.get("body")
+        if not rid or not key or not isinstance(body, str) or not body.strip():
+            raise ValueError("assistant_answer_payload_invalid")
+        if len(body.encode("utf-8")) > 6000:
+            raise ValueError("assistant_answer_text_too_long")
+        digest = _digest({"answer": body})
+        def op(conn):
+            with conn:
+                row = effective_ruling(conn, conn.execute(
+                    "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?", (rid,)).fetchone())
+                if row is None or row["action"] != "advice":
+                    raise ValueError("assistant_answer_advice_required")
+                from store_host_transfer import require_active
+                require_active(conn, actor_stream_id, actor_generation)
+                seat = _seat_conn(conn, actor_stream_id)
+                if ((row["authority_stream_id"], row["authority_generation"]) != (actor_stream_id, actor_generation)
+                        or not seat or seat.get("status") != "open"
+                        or seat.get("session_generation") != actor_generation):
+                    raise ValueError("assistant_ruling_authority_unverified")
+                if row["ruling_key"]:
+                    if row["ruling_key"] == key and row["ruling_digest"] == digest:
+                        return True
+                    raise ValueError("assistant_ruling_conflict")
+                if row["state"] != "pending":
+                    raise ValueError("assistant_ruling_stale")
+                if _commission_digest(json.loads(row["intent_json"])) != row["intent_digest"]:
+                    raise ValueError("assistant_ruling_intent_corrupt")
+                conn.execute("UPDATE v2_assistant_lane_rulings SET state='answered',answer=?,ruling_key=?,ruling_digest=? "
+                             "WHERE ruling_request_id=?", (body, key, digest, rid))
+                notice_id = "advisor-answer:" + rid
+                coalesce_notice_conn(conn, dict(notice_id=notice_id, kind="assistant_lane_ruling_result",
+                    dedupe_key=notice_id, recipient_stream_id=row["requester_stream_id"], tell_id=notice_id,
+                    source_stream_id=actor_stream_id, episode_id=None, created_at=None,
+                    body="[Advisor answer] " + _canonical({"ruling_request_id": rid,
+                        "work_item": row["work_item"], "body": body}),
+                    metadata={"authority_generation": row["requester_generation"]}), None)
+                self._audit_conn(conn, rid, "answered", actor_stream_id, actor_generation)
+                return False
+        async with self._authority_lock:
+            duplicate = await self.store.submit(op)
+        return {"type": "assistant.answer.ok", "ruling_request_id": rid,
+                "state": "answered", "duplicate": duplicate}
 
     async def question_row_by_id(self, question_id: str) -> dict[str, Any] | None:
         return await self.store.submit(lambda conn: _row(conn.execute(
@@ -515,7 +699,7 @@ class AssistantLaneRulings:
         recent = {"open": sum(q.get("state") == "open" for q in questions),
                   "last_24h": sum(datetime.fromisoformat(q["created_at"].replace("Z", "+00:00")) >= threshold for q in questions)}
         request = await self._create(action="question", key=f"question:{producer}:{generation}:{qid}",
-            intent=frozen, requester=producer, requester_generation=generation, binding=await self.binding(),
+            intent=frozen, requester=producer, requester_generation=generation, binding=await self.request_binding("question"),
             target=producer, target_generation="", covered=True, work_item=item, work_item_error=error,
             recent_cards=recent)
         if request["state"] == "bypassed":
@@ -545,22 +729,18 @@ class AssistantLaneRulings:
         return result
 
     async def request_spawn(self, msg: dict[str, Any]) -> dict[str, Any] | None:
-        from spawnctl import new_work_commission
+        from spawnctl import front_desk_commission, front_desk_exemption
+        from store import effective_assignment, normalize_spec_ids
         from sessions import VerbError
-        from _shared.spawn_profiles import SpawnProfileError, resolve_spawn, validate_v2
+        from _shared.spawn_profiles import SpawnProfileError, require_spawnable, resolve_spawn, validate_v2
         composite = self._composite()
         auth = msg.get("_auth_context") or {}
         key = str(msg.get("idempotency_key") or msg.get("request_id") or "")
         known = await self._known_covered("spawn:" + key, auth) if key else False
-        if not known and (composite is None or not composite.enabled or not composite.config.direct_primary
-                or not new_work_commission(msg, resume=msg.get("resume_session_id") is not None)
-                or str(msg.get("role") or "").lower() == "qa"
-                or (auth.get("stream_id"), auth.get("session_generation")) != (
-                    composite.config.direct_primary_stream_id,
-                    composite.config.direct_primary_generation,
-                )):
+        if not known and (not front_desk_commission(msg, composite)
+                          or str(msg.get("role") or "").lower() == "qa"):
             return None
-        binding = await self.binding()
+        binding = await self.request_binding("spawn")
         message = self._safe_intent(msg)
         errors: list[dict[str, str]] = []
 
@@ -575,14 +755,16 @@ class AssistantLaneRulings:
                 objective, _, _ = resolve_objective(message["objective"], objective_supported=True,
                                                      parent_stream_id=message.get("parent_stream_id"))
                 message["objective"] = objective
-        if known and not str(message.get("objective") or "").strip():
-            # A legacy producer's derived objective belongs to the frozen
-            # intent too; replay must not depend on a mutable blob/spec read.
+        if known:
+            # Frozen daemon decisions survive mutable parent bindings and forged
+            # caller keys. Legacy requests without the key remain byte-identical.
             prior = await self.store.submit(lambda conn: conn.execute(
                 "SELECT intent_json FROM v2_assistant_lane_rulings WHERE request_key=?", ("spawn:" + key,)
             ).fetchone())
             frozen = json.loads(prior[0])
-            if frozen.get("objective_source") == "derived":
+            if "assignment_exempt" in frozen:
+                message["assignment_exempt"] = frozen["assignment_exempt"]
+            if not str(message.get("objective") or "").strip() and frozen.get("objective_source") == "derived":
                 message["objective"] = frozen.get("objective")
                 message["objective_source"] = frozen["objective_source"]
         if not known:
@@ -617,6 +799,9 @@ class AssistantLaneRulings:
         spec_id = str(message.get("spec_id") or "")
         item = None
         if not known:
+            exempt = front_desk_exemption(msg, composite)
+            if exempt and not normalize_spec_ids(message.get("spec_ids"), message.get("spec_id")):
+                message["assignment_exempt"] = exempt
             # These are the same pure tuple predicates used by _resolve_launch;
             # account choice was authorized by Server before entering admission.
             # A command-only launch has no provider tuple to validate here.
@@ -632,8 +817,10 @@ class AssistantLaneRulings:
                     else:
                         resolve_spawn(provider=provider, model=message.get("model"), effort=message.get("effort"),
                                       host=target.split(":", 1)[0], legacy=True)
+                    if not message.get("handoff") and provider and message.get("model"):
+                        require_spawnable(provider, message["model"])
                 except SpawnProfileError as exc:
-                    field = {"spawn_model_unsupported": "model", "spawn_provider_unavailable": "provider",
+                    field = {"spawn_model_unsupported": "model", "spawn_model_retired": "model", "spawn_provider_unavailable": "provider",
                              "spawn_effort_unsupported": "effort", "spawn_pair_unsupported": "effort",
                              "spawn_schema_unsupported": "schema", "spawn_profile_unknown": "spawn_profile",
                              "spawn_catalog_version_conflict": "catalog_version"}.get(exc.code, "provider_tuple")
@@ -643,14 +830,12 @@ class AssistantLaneRulings:
                     host, name = target.split(":", 1)
                     authenticated = {**message, "_auth_context": {**auth, "covered_admission": True}}
                     spec_binding = await spawnctl._resolve_spec_binding(authenticated, host, name)
-                    spec_id = str(spec_binding.get("assigned_spec_id") or "")
-                    if not spec_id:
-                        raise VerbError("work_assignment_required", "Supply this commission's assigned spec with --spec-id.")
+                    spec_id = str(effective_assignment(spec_binding) or "")
                     refusal = await spawnctl._work_link_refusal(authenticated, spec_binding)
                     if refusal is not None:
                         # The resolved spec is still independently readable.
-                        correction(refusal.code, "spec_id", str(refusal))
-                elif not spec_id:
+                        correction(refusal.code, "role" if refusal.code == "work_owner_required" else "spec_id", str(refusal))
+                elif not spec_id and not message.get("assignment_exempt"):
                     raise VerbError("work_assignment_required", f"{auth['stream_id']} requires an assigned spec")
             except VerbError as exc:
                 code = ("spec_unavailable" if exc.code == "spec_unresolved" and "spec_resolution" in exc.extra
@@ -658,13 +843,17 @@ class AssistantLaneRulings:
                 correction(code, "spec_id", "Restore fresh spec resolution before resubmitting." if code == "spec_unavailable"
                            else "Supply a resolvable assigned --spec-id for this commission.")
                 spec_id = ""  # Origin and link depend on this prerequisite.
+            if message.get("assignment_exempt"):
+                spec_id = ""
             if spec_id:
                 item, item_error = _work_item(spec_id)
                 if item_error:
                     correction(item_error, "spec_id", "Restore readable canonical spec content before resubmitting."
                                if item_error == "spec_unavailable" else "Supply a uniquely resolvable canonical --spec-id.")
                 if hasattr(self.store, "open_lanes_for_spec"):
-                    item["lane_ids"] = [lane["lane_id"] for lane in await self.store.open_lanes_for_spec(spec_id)]
+                    lanes = await self.store.open_lanes_for_spec(spec_id)
+                    item["lane_ids"] = [lane["lane_id"] for lane in lanes]
+                    item["lane_titles"] = [lane["title"] for lane in lanes]
             if errors:
                 raise VerbError("spawn_preflight_failed", "Repair the admission packet and submit a new intent.", errors=errors)
         request = await self._create(
@@ -675,7 +864,7 @@ class AssistantLaneRulings:
         )
         if (known and request["state"] == "release_blocked"
                 and request.get("ruling") == "approve"):
-            await self._release(request, retry_spawn=True)
+            await self._release(request, retry_approved=True)
             request = await self._fetch(request["ruling_request_id"])
         if request["state"] == "bypassed":
             return None
@@ -712,7 +901,7 @@ class AssistantLaneRulings:
                 or (auth.get("stream_id"), auth.get("session_generation")) != (
                     composite.config.direct_primary_stream_id, composite.config.direct_primary_generation)):
             return None
-        binding = await self.binding()
+        binding = await self.request_binding("send")
         if binding["state"] == "disabled" and not known:
             return None
         spec_id = effective_assignment(seat) if not known else None
@@ -780,7 +969,7 @@ class AssistantLaneRulings:
                               "operator_override", str(auth.get("operator_principal") or "operator"),
                               "", f"target={target_stream_id};generation={target_generation}")
             return None
-        binding = await self.binding()
+        binding = await self.request_binding("session_close")
         if binding["state"] in {"disabled", "unconfigured", "same_primary"}:
             return None
         requester = str(auth.get("stream_id") or "")
@@ -835,6 +1024,12 @@ class AssistantLaneRulings:
                 requester=requester, requester_generation=generation, binding=binding,
                 target=target_stream_id, target_generation=target_generation,
             )
+        if prior and self._attendance_blocked(request):
+            await self._release(request, retry_approved=True)
+            request = await self._fetch(request["ruling_request_id"])
+            if self._attendance_blocked(request):
+                return {"type": "close.error", **json.loads(request["outcome_json"]),
+                        "ruling_request_id": request["ruling_request_id"], "request_id": key}
         if request["state"] == "bypassed":
             return None
         if request["state"] == "done" and request.get("outcome_json"):
@@ -865,10 +1060,10 @@ class AssistantLaneRulings:
             composite.config.direct_primary_stream_id, composite.config.direct_primary_generation,
         ):
             return None
-        binding = await self.binding()
+        action = "composite_admit" if operation == "lane.admit" else "composite_close"
+        binding = await self.request_binding(action)
         if binding["state"] in {"disabled", "unconfigured", "same_primary"}:
             return None
-        action = "composite_admit" if operation == "lane.admit" else "composite_close"
         if action == "composite_close":
             previous = await self.store.submit(lambda conn: conn.execute(
                 "SELECT 1 FROM v2_assistant_lane_rulings WHERE action='composite_admit' "
@@ -950,9 +1145,14 @@ class AssistantLaneRulings:
                     packet = {"ruling_request_id": request_id, "action": action, "target": target,
                               "deadline": now + self.sla_s, "intent_digest": intent_digest,
                               "requester": requester, "covered": True, "work_item": work_item}
+                    if action == "spawn" and intent.get("assignment_exempt"):
+                        packet["exempt"] = intent["assignment_exempt"]
                     if work_item_error:
                         packet["work_item_error"] = work_item_error
-                    if action == "send":
+                    if action == "advice":
+                        packet.update(body=intent["body"], answer_command=
+                            f"agent-orch assistant answer --ruling-request-id {request_id} --request-id <key> --body-file <path>")
+                    elif action == "send":
                         packet.update(target_generation=target_generation, msg_id=intent.get("msg_id"),
                                       prompt_excerpt=str(intent.get("body") or "")[:1600],
                                       attachment_count=len(intent.get("attachments") or []))
@@ -970,6 +1170,8 @@ class AssistantLaneRulings:
                         packet["brief"]["acceptance"] = _acceptance_brief(
                             {**intent, "initial_prompt": brief_text} if action == "spawn" and brief_text is not None else intent)
                         if action == "spawn":
+                            for brief_key in ("objective", "role", "provider", "model", "effort"):
+                                packet["brief"].setdefault(brief_key, "")
                             excerpt, rule = _brief_excerpt(brief_text or "", intent)
                             packet["brief"].update(brief_excerpt=excerpt, excerpt_rule=rule)
                             packet = {"objective": intent.get("objective"),
@@ -984,14 +1186,18 @@ class AssistantLaneRulings:
                             packet["objective"] = packet["brief"].get("objective")
                             packet["acceptance"] = packet["brief"]["acceptance"]
                     stored_intent["_ruling_packet"] = "[Assistant lane ruling request]\n" + json.dumps(packet, ensure_ascii=True)
+                spec = str((work_item or {}).get("spec_id") or "")
+                if action == "session_close":
+                    from store import effective_assignment
+                    spec = str(effective_assignment(_seat_conn(conn, target) or {}) or "")
                 conn.execute(
                     "INSERT INTO v2_assistant_lane_rulings (ruling_request_id,request_key,action,intent_digest,intent_json,"
                     "requester_stream_id,requester_generation,authority_stream_id,authority_generation,target_stream_id,"
-                    "target_generation,linked_from,created_at,deadline,state,covered) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "target_generation,linked_from,created_at,deadline,state,covered,work_item) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (request_id, key, action, intent_digest, _canonical(stored_intent), requester,
                      requester_generation, binding["stream_id"], binding["generation"], target,
                      target_generation, prior_link or None, now, now + self.sla_s,
-                     "bypassed" if action == "question" and binding["state"] in {"disabled", "unconfigured"} else "pending", int(covered)),
+                     "bypassed" if action == "question" and binding["state"] in {"disabled", "unconfigured"} else "pending", int(covered), spec),
                 )
                 if action == "question" and binding["state"] in {"disabled", "unconfigured"}:
                     conn.execute("UPDATE v2_assistant_lane_rulings SET reason='bypassed' WHERE ruling_request_id=?", (request_id,))
@@ -1001,7 +1207,9 @@ class AssistantLaneRulings:
                     "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?", (request_id,)
                 ).fetchone())
         async with self._authority_lock:
-            binding = await self.binding()
+            binding = await self.request_binding(action)
+            if action == "advice" and binding["state"] == "disabled":
+                raise ValueError("assistant_authority_disabled")
             if binding["state"] == "disabled" or (not covered and binding["state"] in {"unconfigured", "same_primary"}):
                 existing = await self.store.submit(lambda conn: conn.execute(
                     "SELECT 1 FROM v2_assistant_lane_rulings WHERE request_key=?", (key,)).fetchone())
@@ -1070,6 +1278,8 @@ class AssistantLaneRulings:
 
     async def _enqueue_notice(self, request: dict[str, Any]) -> None:
         rid = request["ruling_request_id"]
+        if not request.get("authority_stream_id") or await self.advisor_sessions.owns(request):
+            return
         if request.get("covered"):
             if not request.get("authority_stream_id") or not request.get("authority_generation"):
                 return
@@ -1086,21 +1296,11 @@ class AssistantLaneRulings:
         # recipient custody. Rebuilding from an effective ruling would rewrite
         # that provenance or replay a delivered request.
         if await self.store.submit(lambda c: c.execute(
-                "SELECT 1 FROM v2_outbound_notices WHERE notice_id=?",
-                ("assistant-lane-ruling:" + rid,)).fetchone() is not None):
+                "SELECT 1 FROM v2_outbound_notices WHERE notice_id IN (?,?)",
+                ("assistant-lane-ruling:" + rid,
+                 f"assistant-lane-ruling:{rid}:{request['authority_generation']}")).fetchone() is not None):
             return
-        intent = json.loads(request["intent_json"])
-        fields = {key: intent.get(key) for key in ("objective", "provider", "model", "effort", "spec_id", "role", "budget", "eta", "_ruling_report")
-                  if intent.get(key) is not None}
-        if request["action"] == "spawn":
-            fields["acceptance"] = _acceptance_brief(intent)
-        if intent.get("initial_prompt"):
-            fields["brief_excerpt"] = str(intent["initial_prompt"])[:1600]
-        body = "[Assistant lane ruling request]\n" + _canonical({
-            "ruling_request_id": rid, "action": request["action"],
-            "target": request["target_stream_id"], "brief": fields,
-            "deadline": request["deadline"], "intent_digest": request["intent_digest"],
-        })
+        body = self.packet(request)
         await self.store.enqueue_outbound_notice(
             notice_id="assistant-lane-ruling:" + rid, kind="assistant_lane_ruling_request",
             dedupe_key="assistant-lane-ruling:" + rid, recipient_stream_id=request["authority_stream_id"],
@@ -1108,6 +1308,23 @@ class AssistantLaneRulings:
             body=body, metadata={"authority_generation": request["authority_generation"],
                                  "ruling_request_id": rid},
         )
+
+    @staticmethod
+    def packet(request: dict[str, Any]) -> str:
+        intent = json.loads(request["intent_json"])
+        if request.get("covered"):
+            return intent["_ruling_packet"]
+        fields = {key: intent.get(key) for key in ("objective", "provider", "model", "effort", "spec_id", "role", "budget", "eta", "_ruling_report")
+                  if intent.get(key) is not None}
+        if request["action"] == "spawn":
+            fields["acceptance"] = _acceptance_brief(intent)
+        if intent.get("initial_prompt"):
+            fields["brief_excerpt"] = str(intent["initial_prompt"])[:1600]
+        return "[Assistant lane ruling request]\n" + _canonical({
+            "ruling_request_id": request["ruling_request_id"], "action": request["action"],
+            "target": request["target_stream_id"], "brief": fields,
+            "deadline": request["deadline"], "intent_digest": request["intent_digest"],
+        })
 
     async def ruling(self, msg: dict[str, Any], *, actor_stream_id: str, actor_generation: str) -> dict[str, Any]:
         rid = str(msg.get("ruling_request_id") or "")
@@ -1130,6 +1347,8 @@ class AssistantLaneRulings:
                 ).fetchone())
                 if request is None:
                     raise ValueError("assistant_ruling_unknown_request")
+                if request["action"] == "advice":
+                    raise ValueError("assistant_ruling_advice_requires_answer")
                 from store_host_transfer import require_active
                 require_active(conn, actor_stream_id, actor_generation)
                 if (actor_stream_id, actor_generation) != (
@@ -1166,7 +1385,7 @@ class AssistantLaneRulings:
         try:
             async with self._authority_lock:
                 row = await self._fetch(rid)
-                if row is not None and row.get("covered"):
+                if row is not None and row.get("covered") and not await self.advisor_sessions.owns(row):
                     binding = await self.binding()
                     if (actor_stream_id, actor_generation) != (binding["stream_id"], binding["generation"]):
                         raise ValueError("assistant_ruling_authority_unverified")
@@ -1200,7 +1419,7 @@ class AssistantLaneRulings:
                 "detail_ref": {"table": "v2_assistant_lane_rulings", "ruling_request_id": rid},
             })
         notice_id = "assistant-lane-ruling-result:" + rid
-        if request["action"] == "spawn" and request.get("ruling") == "approve":
+        if request["action"] in {"spawn", "session_close"} and request.get("ruling") == "approve":
             previous = await self.store.submit(lambda conn: conn.execute(
                 "SELECT body FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone())
             if previous is not None and previous[0] != body:
@@ -1342,6 +1561,8 @@ class AssistantLaneRulings:
             binding = await self.binding()
         except ValueError:
             return
+        if binding["state"] == "sessions":
+            return
         raw = await self.store.get(_AUTHORITY_LOSS_KEY)
         try:
             told = json.loads(raw) if raw else {}
@@ -1448,8 +1669,16 @@ class AssistantLaneRulings:
                 conn.execute("UPDATE v2_assistant_lane_rulings SET mirror_sent=1 WHERE ruling_request_id=?", (rid,))
         await self.store.submit(mark)
 
+    @staticmethod
+    def _attendance_blocked(request):
+        return (request["action"] == "session_close" and request["state"] == "approved_but_not_closed"
+                and request.get("ruling") == "approve"
+                and json.loads(request.get("outcome_json") or "{}").get("error_code") == "work_last_owner")
+
     async def _release(self, request: dict[str, Any], *, lifecycle_locked: bool = False,
-                       retry_spawn: bool = False) -> None:
+                       retry_approved: bool = False) -> None:
+        if request["action"] == "advice":
+            return
         # A question must be published while its producer is still the current
         # open generation. Handoff/close hold this same lock across question
         # transfer and retirement. Take it before the release lock: an immediate
@@ -1467,25 +1696,24 @@ class AssistantLaneRulings:
         fd_fence = self.server.sessions.assistant.front_desk_mode and not lifecycle_locked
         gate = self.store.front_desk_fence() if fd_fence else nullcontext()
         async with gate, lifecycle:
-            await self._release_serial(request, fd_fence=fd_fence, retry_spawn=retry_spawn)
+            await self._release_serial(request, fd_fence=fd_fence, retry_approved=retry_approved)
 
     async def _release_serial(self, request: dict[str, Any], *, fd_fence: bool = False,
-                              retry_spawn: bool = False) -> None:
+                              retry_approved: bool = False) -> None:
         rid = request["ruling_request_id"]
         lock = self._release_locks.setdefault(rid, asyncio.Lock())
         async with lock:
             current = await self._fetch(rid)
-            if (retry_spawn and current and current["action"] == "spawn"
-                    and current["state"] == "release_blocked" and current.get("ruling") == "approve"):
-                # Only an authenticated same-intent request may re-arm a blocked
-                # approved spawn. Keep the original ruling/conditions and intent.
-                # Serializing re-arm with release avoids a stale retry overwriting
-                # done and retains SpawnCtl's durable successful-spawn protection.
+            blocked_spawn = (current and current["action"] == "spawn" and current["state"] == "release_blocked")
+            if (retry_approved and current and current.get("ruling") == "approve"
+                    and (blocked_spawn or self._attendance_blocked(current))):
+                # Caller matched the original identity, target generation and intent.
+                # Serialize re-arm with release so a replay cannot overwrite success.
                 def rearm(conn):
                     with conn:
                         conn.execute("UPDATE v2_assistant_lane_rulings SET state='approved' "
-                                     "WHERE ruling_request_id=? AND action='spawn' "
-                                     "AND state='release_blocked' AND ruling='approve'", (rid,))
+                                     "WHERE ruling_request_id=? AND action=? AND state=? AND ruling='approve' "
+                                     "AND outcome_json IS ?", (rid, current["action"], current["state"], current["outcome_json"]))
                 await self.store.submit(rearm)
                 current = await self._fetch(rid)
             if current is None or current["state"] not in {"approved", "unruled", "unruled_disabled", "bypassed"}:
@@ -1612,7 +1840,8 @@ class AssistantLaneRulings:
                                 and current["state"] == "approved" else "release_blocked")
                 await self._mark(rid, failed_state, {"error": str(exc)[:300],
                     "error_code": getattr(exc, "code", "release_failed"),
-                    **getattr(exc, "extra", {})})
+                    **getattr(exc, "extra", {}),
+                    **({"retry_request_id": intent["request_id"]} if getattr(exc, "code", "") == "work_last_owner" else {})})
                 return
             await self._mark(rid, "done", result)
 
@@ -1666,7 +1895,9 @@ class AssistantLaneRulings:
     async def _disable_pending(self, *, include_covered: bool = True) -> list[dict[str, Any]]:
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             with conn:
-                eligible = "state='pending'" if include_covered else "state='pending' AND covered=0"
+                eligible = "state='pending' AND action!='advice'" if include_covered else (
+                    "state='pending' AND covered=0 AND NOT EXISTS (SELECT 1 FROM v2_advisor_sessions s "
+                    "WHERE s.ruling_request_id=v2_assistant_lane_rulings.ruling_request_id AND s.ended_at IS NULL)")
                 pending = list(conn.execute("SELECT ruling_request_id,authority_stream_id,authority_generation "
                                             "FROM v2_assistant_lane_rulings WHERE " + eligible))
                 conn.execute("UPDATE v2_assistant_lane_rulings SET state='unruled_disabled',reason='authority_disabled' "
@@ -1733,6 +1964,10 @@ class AssistantLaneRulings:
 
     async def tick(self) -> None:
         try:
+            await self.advisor_sessions.tick()
+        except Exception:
+            log.exception("assistant advisor-session check failed; will retry")
+        try:
             await self._mark_unanswered()
         except Exception:
             log.exception("assistant unanswered-marker check failed; will retry")
@@ -1752,6 +1987,7 @@ class AssistantLaneRulings:
         )])
         for row in rows:
             if row["state"] == "pending":
+                session_owned = await self.advisor_sessions.owns(row)
                 if row.get("covered"):
                     await self._enqueue_notice(row)
                     if row["deadline"] <= now:
@@ -1762,7 +1998,7 @@ class AssistantLaneRulings:
                              f"assistant-lane-ruling:{rid}:overdue:{row['authority_generation']}"),
                             (row["requester_stream_id"], row["requester_generation"],
                              f"assistant-lane-ruling-overdue:{rid}:{row['requester_generation']}" if row["action"] == "question" else f"assistant-lane-ruling-overdue:{rid}")):
-                            if recipient and generation:
+                            if recipient and generation and not (session_owned and recipient == row["authority_stream_id"]):
                                 await self.store.enqueue_outbound_notice(notice_id=notice_id,
                                     kind="assistant_lane_ruling_result", dedupe_key=notice_id,
                                     recipient_stream_id=recipient, tell_id=notice_id,
@@ -1793,6 +2029,7 @@ class AssistantLaneRulings:
                 await self._worker
             except asyncio.CancelledError:
                 pass
+        await self.advisor_sessions.stop()
 
     async def _run(self) -> None:
         while True:

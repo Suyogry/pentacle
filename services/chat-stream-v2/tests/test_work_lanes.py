@@ -1,6 +1,7 @@
 """First-class work lanes: store operations, CAS, idempotency, lifecycle, owner kind (V1-V9, V12, V13)."""
 import asyncio
 import json
+import re
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -9,9 +10,72 @@ import pytest
 
 from assistant_composite import AssistantComposite
 from store import Store
+from _shared.work_goals import derive_lane_id
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config
 
 FD = ROOT
+
+
+async def seed_pending_goal(store, epic_id, lane_id, *, title="Synthetic goal", rank=1000):
+    """Record a valid, unique charter naming a not-yet-known lane, so adopt can accept it.
+
+    This is the observable state the work-index scan leaves for a charter that
+    names a lane before that lane exists; adopt reads its ``pending`` facts."""
+    def write(conn):
+        from store_work_index import _state_conn, ensure_work_index_schema
+        ensure_work_index_schema(conn)
+        state = _state_conn(conn)
+        # A seeded charter means the scan ran and the index is available; without
+        # this the lane reads as uncertain and is never completed or reopened.
+        state.setdefault("available", True)
+        state.setdefault("root_configured", True)
+        state.setdefault("snapshot_at", "2026-01-01T00:00:00.000Z")
+        state["available"] = True
+        observations = dict(state.get("goal_observations", {}))
+        observations[epic_id] = {
+            "quality": "error", "error": "work_goal_lane_unknown",
+            "pending": {"facts": {"epic_id": epic_id, "title": title, "lane_id": lane_id, "rank": rank,
+                                  "_detail": {"summary_text": "Synthetic goal.", "summary_text_truncated": False,
+                                              "summary_line": None, "goal_text": "Synthetic.",
+                                              "goal_text_truncated": False}},
+                        "source_hash": "synthetic:" + epic_id, "path": f"epics/{epic_id}.md"}}
+        state["goal_observations"] = observations
+        conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
+                     "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
+                     (json.dumps(state, separators=(",", ":")),))
+        conn.commit()
+    await store.submit(write)
+
+
+async def seed_lane_work(store, lane_id, status="completed"):
+    """Give synthetic goals and explicit members fresh indexed work at a chosen stage."""
+    from test_work_lane_episodes import member
+    shown = await store.get_work_lane(lane_id)
+    goals = shown["_projection_row"]["_goals"]
+    records = {spec: {"member": {**member(status), "spec_id": spec}} for spec in shown["lane"]["members"]}
+    for epic in goals:
+        spec = "spec_fixture__" + epic
+        records[spec] = {"member": {**member(status), "spec_id": spec}, "last_good": {"_epic": epic, "status": status}}
+
+    def write(conn):
+        conn.executemany("INSERT OR REPLACE INTO v2_work_item_observations VALUES (?,?)",
+                         [(spec, json.dumps(record)) for spec, record in records.items()])
+        conn.commit()
+    await store.submit(write)
+
+
+async def seed_legacy_done(env, lane):
+    """Restore a lane state produced by a manual close before the content check."""
+    def write(conn):
+        conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='done',work_state_reason='fd',"
+                     "done_at=updated_at,version=version+1 WHERE lane_id=?", (lane["lane_id"],))
+        conn.commit()
+    await env.store.submit(write)
+    return (await env.store.get_work_lane(lane["lane_id"]))["lane"]
+
+
+def synthetic_epic(key):
+    return "epic_fixture_" + re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
 
 
 class Env:
@@ -37,7 +101,19 @@ class Env:
             "answer": answer, "actor_class": actor_class}
         return {"question_id": question_id}
 
-    async def op(self, operation, payload, *, lane=None, version=None, request_id=None, actor=FD, gen=None):
+    async def op(self, operation, payload, *, lane=None, version=None, request_id=None, actor=FD, gen=None,
+                 inject_goals=True):
+        # Every lane now needs an observed goal that names it. Seed one synthetic
+        # empty goal for any adopt that does not set `goals`, so fixtures that
+        # exercise other adoption rules still create their lane. A test of the
+        # goal requirement itself passes inject_goals=False.
+        if (operation == "adopt" and inject_goals and isinstance(payload, dict)
+                and "goals" not in payload and payload.get("adoption_key")):
+            key = payload["adoption_key"]
+            target = payload.get("lane_id") or derive_lane_id(ASSISTANT, key)
+            epic = synthetic_epic(key)
+            await seed_pending_goal(self.store, epic, target)
+            payload = {**payload, "goals": [epic]}
         self.seq += 1
         msg = {"type": "assistant.operation", "request_id": request_id or f"req-{self.seq}",
                "composite_stream_id": ASSISTANT, "dispatch_id": "none", "operation": "work_lane." + operation,
@@ -53,11 +129,19 @@ class Env:
         row = await self.store.open_session("host-a", name, **fields)
         return f"host-a:{name}", row["session_generation"]
 
-    async def adopt(self, key="stream:x", state="active", owner="fd", lead=None, chat=None, **extra):
+    async def adopt(self, key="stream:x", state="active", owner="fd", lead=None, chat=None, goals=None, **extra):
         if lead is None and state == "active":
             lead = await self.seat("lead-" + key.replace(":", "-"), role="lead", parent_stream_id=FD)
+        if goals is None:
+            # A lane cannot be created without an observed goal that names it.
+            # Seed one synthetic empty goal so existing fixtures still adopt; an
+            # empty goal keeps the lane open (it is never auto-completed).
+            target = extra.get("lane_id") or derive_lane_id(ASSISTANT, key)
+            epic = synthetic_epic(key)
+            await seed_pending_goal(self.store, epic, target)
+            goals = [epic]
         payload = {"adoption_key": key, "title": "Lane " + key, "summary": "Goal line", "owner_kind": owner,
-                   "work_state": state, "visible_chat": chat or {"stream_id": ASSISTANT},
+                   "work_state": state, "visible_chat": chat or {"stream_id": ASSISTANT}, "goals": goals,
                    "no_spec_reason": None if extra.get("members") else "Synthetic test lane.", **extra}
         if lead:
             payload["lead"] = {"stream_id": lead[0], "generation": lead[1]}
@@ -153,10 +237,12 @@ def test_lifecycle_invariants_v3_v6_v7():
         with pytest.raises(ValueError) as e:
             await env.op("set_state", {"to": "done"}, lane=lid, version=4)
         assert code(e) == "work_lane_outcome_required"
+        await seed_lane_work(env.store, lid)
         r = await env.op("set_state", {"to": "done", "outcome": "Shipped"}, lane=lid, version=4)
         assert r["lane"]["done_at"]
         assert [l["lane_id"] for l in await env.store.work_lane_rows()] == []
         assert [l["lane_id"] for l in await env.store.work_lane_rows(include_done=True)] == [lid]
+        await seed_lane_work(env.store, lid, "in_progress")
         r = await env.op("set_state", {"to": "paused", "reason": "Fixture checkpoint hold", "next_action": "Resume after the fixture dependency clears"}, lane=lid, version=5)
         assert r["lane"]["work_state_reason"] == "reopened" and r["update"] is None
         kinds = [u["raw"]["lane_update"]["kind"] for u in await lane_updates(env.store)]
@@ -271,8 +357,12 @@ def test_blocked_survives_lead_loss_v4():
 def test_each_update_kind_atomic_retry_restart_v12(kind):
     async def setup_lane(env):
         if kind == "lane_started":
+            await seed_pending_goal(env.store, "epic_fixture_started",
+                                    derive_lane_id(ASSISTANT, "stream:started"))
             return None
         lid = (await env.adopt(key="stream:k"))["lane"]["lane_id"]
+        if kind == "lane_completed":
+            await seed_lane_work(env.store, lid)
         if kind == "lane_unblocked":
             await env.op("set_state", {"to": "blocked", "blocker": "dep", "reason": "Fixture checkpoint hold", "next_action": "Resume after the fixture dependency clears"}, lane=lid, version=1)
             return lid, 2
@@ -283,6 +373,7 @@ def test_each_update_kind_atomic_retry_restart_v12(kind):
             lead_payload = None
             return ("adopt", {"adoption_key": "stream:started", "title": "Started", "summary": "Goal",
                               "owner_kind": "operator", "work_state": "paused", "emit_started": True,
+                              "goals": ["epic_fixture_started"],
                               "no_spec_reason": "Synthetic publication fixture.",
                               "visible_chat": {"stream_id": ASSISTANT}}, None, None, "adopt:stream:started")
         lid, version = ctx
@@ -367,10 +458,12 @@ def test_emit_started_once_and_owner_kind_v13():
                              lane=lid, version=1)
             assert code(e) == "work_lane_operator_confirmation_mismatch", c
         # mismatched-target refusals for unguarded targets: test_supplied_confirmation_must_match_operation_qa_f2
+        await seed_lane_work(env.store, lid)
         good = env.confirm("q-good", lid, "set_state:done")
         r = await env.op("set_state", {"to": "done", "outcome": "x", "operator_confirmation": good},
                          lane=lid, version=1)
         assert r["lane"]["work_state"] == "done" and r["event"]["consumed_question_id"] == "q-good"
+        await seed_lane_work(env.store, lid, "in_progress")
         r = await env.op("set_state", {"to": "paused", "reason": "Reopen managed work", "next_action": "Resume after the fixture dependency clears"}, lane=lid, version=2)
         with pytest.raises(ValueError) as e:
             await env.op("set_state", {"to": "done", "outcome": "y", "operator_confirmation": good},
@@ -389,6 +482,7 @@ def test_emit_started_once_and_owner_kind_v13():
         assert r["lane"]["owner_kind"] == "fd"
         kinds = [u["raw"]["lane_update"]["kind"] for u in await lane_updates(env.store)]
         assert kinds == ["lane_completed", "major_decision"]
+        await seed_lane_work(env.store, lid)
         # fd lane: done needs no confirmation
         r = await env.op("set_state", {"to": "done", "outcome": "z"}, lane=lid, version=4)
         assert r["lane"]["work_state"] == "done"
@@ -513,16 +607,21 @@ def test_routing_close_and_cancel_guarded_on_operator_lane_v13():
                 await routing(operation, payload, env.confirmations[wrong["question_id"]])
             assert code(e) == "work_lane_operator_confirmation_mismatch"
             ok = env.confirm("q-ok-" + action, lid, action)
-            try:  # guard passes; the routing rule then decides
-                result = await routing(operation, payload, env.confirmations[ok["question_id"]],
-                                       op_id="rt-ok-" + action)
-            except ValueError as exc:
-                assert not str(exc).startswith("work_lane_operator")
-            else:
-                assert operation == "lane.decision" and result["lane"]["phase"] == "cancelled"
-                consumed = [e for e in (await env.store.get_work_lane(lid))["events"]
-                            if e.get("consumed_question_id") == ok["question_id"]]
-                assert len(consumed) == 1
+            confirmation = env.confirmations[ok["question_id"]]
+            if operation == "lane.close":
+                with pytest.raises(ValueError, match="assistant_lane_close_state_invalid"):
+                    await routing(operation, payload, confirmation)
+                continue
+            from store_work_lanes import WorkLaneCloseBlocked
+            with pytest.raises(WorkLaneCloseBlocked) as blocked:
+                await routing(operation, payload, confirmation)
+            assert blocked.value.code == "work_lane_close_unfinished"
+            assert not any(e["consumed_question_id"] for e in (await env.store.get_work_lane(lid))["events"])
+            await seed_lane_work(env.store, lid)
+            result = await routing(operation, payload, confirmation)
+            assert result["lane"]["phase"] == "cancelled"
+            events = (await env.store.get_work_lane(lid))["events"]
+            assert sum(e.get("consumed_question_id") == ok["question_id"] for e in events) == 1
         # fd lane: routing guard never fires
         fd_lead = await env.seat("rt-fd", role="lead", parent_stream_id=FD)
         fd_lane = (await env.adopt(key="stream:rt-fd", lead=fd_lead))["lane"]["lane_id"]
@@ -600,7 +699,9 @@ def test_supplied_confirmation_must_match_operation_qa_f2():
 def test_reopen_emits_no_update_even_to_blocked_qa_f4():
     async def body(env):
         lid = (await env.adopt(key="stream:f4"))["lane"]["lane_id"]
+        await seed_lane_work(env.store, lid)
         await env.op("set_state", {"to": "done", "outcome": "ok"}, lane=lid, version=1)
+        await seed_lane_work(env.store, lid, "in_progress")
         r = await env.op("set_state", {"to": "blocked", "blocker": "again", "reason": "Fixture checkpoint hold", "next_action": "Resume after the fixture dependency clears"}, lane=lid, version=2)
         assert r["update"] is None and r["lane"]["work_state_reason"] == "reopened"
         assert r["lane"]["blocker"] == "again"
@@ -668,9 +769,13 @@ def test_parking_transitions_replay_and_version(state):
     async def body(env):
         lane = (await env.adopt())["lane"]
         lid = lane["lane_id"]
+        if state == "done":
+            await seed_lane_work(env.store, lid)
         if state != "active":
             lane = (await env.op("set_state", {"to": state, "reason": "Wait", "next_action": "Resume",
                           "blocker": "Dependency", "outcome": "Complete"}, lane=lid, version=lane["version"]))["lane"]
+        if state == "done":
+            await seed_lane_work(env.store, lid, "in_progress")
         payload = {"to": "paused", "parked": True, "reason": "\t Later season \t"}
         result = await env.op("set_state", payload, lane=lid, version=lane["version"], request_id="park")
         assert result["lane"]["parked_reason"] == "Later season"
@@ -725,6 +830,8 @@ def test_unparking_obeys_transition_rules(target, kind):
         lane = (await env.adopt())["lane"]
         lid = lane["lane_id"]
         await env.op("set_state", {"to": "paused", "parked": True, "reason": "Later"}, lane=lid, version=1)
+        if target == "done":
+            await seed_lane_work(env.store, lid)
         if target == "paused":
             for payload, error in [({"to": target}, "work_lane_reason_required"),
                                    ({"to": target, "reason": "Resume"}, "work_lane_next_action_required")]:
@@ -784,6 +891,7 @@ def test_park_record_survives_other_mutations_and_preserves_membership_and_hue()
 def test_parking_done_lane_preserves_reopen_member_conflict_guard():
     async def body(env):
         lane = (await env.adopt(members=["spec_demo__parked"]))["lane"]
+        await seed_lane_work(env.store, lane["lane_id"])
         await env.op("set_state", {"to": "done", "outcome": "Complete"}, lane=lane["lane_id"], version=1)
         await env.adopt(key="stream:other", members=["spec_demo__parked"])
         with pytest.raises(ValueError, match="work_lane_member_conflict"):
@@ -801,4 +909,106 @@ def test_set_text_new_icon_and_clear_restores_fallback():
             assert result["lane"]["icon"] == icon
             shown = await env.store.get_work_lane(lane["lane_id"])
             assert project_lane(shown["_projection_row"], None, "2026-01-01T00:00:00Z")["icon"] == expected
+    run(body)
+
+
+def test_manual_activation_accepts_work_seat_and_refuses_without_it():
+    from test_work_owed import observe
+    async def body(env):
+        spec = 'spec_demo__activate'
+        await observe(env.store, 'in_progress', 'activate', 100, identity=spec)
+        lane = (await env.adopt(key='stream:manual-seat', state='paused', owner='operator', members=[spec]))['lane']
+        with pytest.raises(ValueError, match='work_lane_visible_lead_required'):
+            await env.op('set_state', {'to': 'active', 'reason': 'Work started'}, lane=lane['lane_id'], version=lane['version'])
+        await env.seat('manual-worker', role='worker', assigned_spec_id=spec)
+        result = await env.op('set_state', {'to': 'active', 'reason': 'Work started'}, lane=lane['lane_id'], version=lane['version'])
+        assert result['lane']['work_state'] == 'active'
+    run(body)
+
+
+def test_done_activation_work_seat_still_checks_member_conflict():
+    from test_work_owed import observe
+    async def body(env):
+        spec = 'spec_demo__conflicting'
+        await observe(env.store, 'in_progress', 'conflicting', 100, identity=spec)
+        lane = (await env.adopt(key='stream:closed-seat', state='paused', owner='operator', members=[spec]))['lane']
+        await seed_lane_work(env.store, lane["lane_id"])
+        done = (await env.op('set_state', {'to': 'done', 'outcome': 'Finished', 'operator_confirmation': env.confirm('close-seat', lane['lane_id'], 'set_state:done')}, lane=lane['lane_id'], version=lane['version']))['lane']
+        await seed_lane_work(env.store, lane["lane_id"], "in_progress")
+        await env.adopt(key='stream:competing-seat', state='paused', owner='operator', members=[spec])
+        await env.seat('conflict-worker', role='worker', assigned_spec_id=spec)
+        before = await env.store.get_work_lane(lane['lane_id'])
+        with pytest.raises(ValueError, match='work_lane_member_conflict'):
+            await env.op('set_state', {'to': 'active', 'reason': 'Work started'}, lane=lane['lane_id'], version=done['version'])
+        after = await env.store.get_work_lane(lane['lane_id'])
+        assert after['lane']['work_state'] == 'done' and after['lane']['version'] == done['version']
+        assert after['events'] == before['events']
+    run(body)
+
+
+def test_done_lane_activates_without_lead_when_work_seat_exists():
+    from test_work_owed import observe
+    async def body(env):
+        spec = 'spec_demo__done_resume'
+        await observe(env.store, 'in_progress', 'done-resume', 100, identity=spec)
+        lane = (await env.adopt(key='stream:done-resume', state='paused', owner='operator', members=[spec]))['lane']
+        confirmation = env.confirm('close-done-resume', lane['lane_id'], 'set_state:done')
+        await seed_lane_work(env.store, lane["lane_id"])
+        done = (await env.op('set_state', {'to': 'done', 'outcome': 'Completed prior work', 'operator_confirmation': confirmation},
+                             lane=lane['lane_id'], version=lane['version']))['lane']
+        await seed_lane_work(env.store, lane["lane_id"], "in_progress")
+        await env.seat('done-worker', role='worker', assigned_spec_id=spec)
+        active = (await env.op('set_state', {'to': 'active', 'reason': 'New work'}, lane=lane['lane_id'], version=done['version']))['lane']
+        assert active['work_state'] == 'active'
+    run(body)
+
+@pytest.mark.parametrize('packet_state', ['working', 'queued', 'review'])
+def test_external_packet_resumes_and_allows_activation_without_lead(packet_state):
+    from external_work import ExternalWorkConfig
+    from test_work_owed import observe
+    async def body(env):
+        spec = 'spec_demo__external_resume'
+        await observe(env.store, 'in_progress', 'external-resume', 100, identity=spec)
+        lane = (await env.adopt(key='stream:external-resume', state='paused', owner='operator', members=[spec]))['lane']
+        env.store.external_work_config = ExternalWorkConfig(status='enabled', watch_id='dot', label='Dot')
+        def insert(conn):
+            conn.execute('INSERT INTO v2_external_work_packets VALUES (?,?,?,?,?,?,?,?)',
+                         ('dot', 'packet', spec, packet_state, 1, 1, 1, None))
+            conn.commit()
+        await env.store.submit(insert)
+        result = await env.op('set_state', {'to': 'active', 'reason': 'Work started'}, lane=lane['lane_id'], version=lane['version'])
+        assert result['lane']['work_state'] == 'active'
+        rows = await env.store.work_lane_rows()
+        assert next(x for x in rows if x['lane_id'] == lane['lane_id'])['_has_external_work']
+        paused = (await env.op('set_state', {'to': 'paused', 'reason': 'Paused', 'next_action': 'Resume work'}, lane=lane['lane_id'], version=result['lane']['version']))['lane']
+        reconciled = await env.store.reconcile_lane_lifecycle()
+        assert lane['lane_id'] in reconciled['resumed']
+        after = (await env.store.get_work_lane(lane['lane_id']))['lane']
+        assert after['work_state'] == 'active' and after['work_state_reason'] == 'work_started'
+        assert after['version'] == paused['version'] + 1
+    run(body)
+
+
+def test_packet_allows_done_lane_activation_but_preserves_member_conflict():
+    from external_work import ExternalWorkConfig
+    from test_work_owed import observe
+    async def body(env):
+        spec = 'spec_demo__packet_conflict'
+        await observe(env.store, 'in_progress', 'packet-conflict', 100, identity=spec)
+        lane = (await env.adopt(key='stream:packet-done', state='paused', owner='operator', members=[spec]))['lane']
+        confirm = env.confirm('packet-done-confirm', lane['lane_id'], 'set_state:done')
+        await seed_lane_work(env.store, lane["lane_id"])
+        done = (await env.op('set_state', {'to':'done', 'outcome':'Prior work', 'operator_confirmation':confirm},
+                             lane=lane['lane_id'], version=lane['version']))['lane']
+        await seed_lane_work(env.store, lane["lane_id"], "in_progress")
+        await env.adopt(key='stream:packet-conflict', state='paused', owner='operator', members=[spec])
+        env.store.external_work_config = ExternalWorkConfig(status='enabled', watch_id='dot', label='Dot')
+        def insert(conn):
+            conn.execute('INSERT INTO v2_external_work_packets VALUES (?,?,?,?,?,?,?,?)',
+                         ('dot', 'packet', spec, 'queued', 1, 1, 1, None))
+            conn.commit()
+        await env.store.submit(insert)
+        with pytest.raises(ValueError, match='work_lane_member_conflict'):
+            await env.op('set_state', {'to':'active', 'reason':'Start'}, lane=lane['lane_id'], version=done['version'])
+        assert (await env.store.get_work_lane(lane['lane_id']))['lane']['work_state'] == 'done'
     run(body)

@@ -1,5 +1,12 @@
 [
   {
+    "command": "reliability score",
+    "argv": ["reliability", "score", "--json"],
+    "handler": "agent_orch.reliability_score.command",
+    "network_entry": null,
+    "not_applicable": "receipt reader without daemon RPC"
+  },
+  {
     "command": "start",
     "argv": [
       "start"
@@ -19,7 +26,9 @@
   },
   {
     "command": "compact",
-    "argv": ["compact"],
+    "argv": [
+      "compact"
+    ],
     "handler": "agent_orch.cli.compact",
     "network_entry": "coordination_once",
     "not_applicable": null
@@ -384,6 +393,16 @@
     "not_applicable": null
   },
   {
+    "command": "assistant brief",
+    "argv": [
+      "assistant",
+      "brief"
+    ],
+    "handler": "agent_orch.cli.assistant_brief",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant operation",
     "argv": [
       "assistant",
@@ -462,6 +481,91 @@
       "approve"
     ],
     "handler": "agent_orch.cli.assistant_ruling",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant advise",
+    "argv": [
+      "assistant",
+      "advise",
+      "--body-file",
+      "__FILE__",
+      "--request-id",
+      "fixture",
+      "--work-item",
+      "none"
+    ],
+    "handler": "agent_orch.cli.assistant_advice",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant answer",
+    "argv": [
+      "assistant",
+      "answer",
+      "--body-file",
+      "__FILE__",
+      "--request-id",
+      "fixture",
+      "--ruling-request-id",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_advice",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed open",
+    "argv": [
+      "assistant",
+      "owed",
+      "open",
+      "--label",
+      "fixture",
+      "--message-id",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed close",
+    "argv": [
+      "assistant",
+      "owed",
+      "close",
+      "fixture",
+      "--void",
+      "--reason",
+      "fixture opened in error"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed list",
+    "argv": [
+      "assistant",
+      "owed",
+      "list"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed show",
+    "argv": [
+      "assistant",
+      "owed",
+      "show",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
     "network_entry": "assistant_once",
     "not_applicable": null
   },
@@ -845,6 +949,20 @@
     "not_applicable": null
   },
   {
+    "command": "work-lane lane-id",
+    "argv": [
+      "work-lane",
+      "lane-id",
+      "--adoption-key",
+      "stream:fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_lane_id",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work-lane set-state",
     "argv": [
       "work-lane",
@@ -1099,6 +1217,80 @@
       "__JSON__"
     ],
     "handler": "agent_orch.external_work_cli.cmd_record",
+    "network_entry": "external_work_once",
+    "not_applicable": null
+  },
+  {
+    "command": "external-work packet open",
+    "argv": [
+      "external-work",
+      "packet",
+      "open",
+      "fixture-tag",
+      "--spec-id",
+      "spec_fixture__triage"
+    ],
+    "handler": "agent_orch.external_work_cli.cmd_packet",
+    "network_entry": "external_work_once",
+    "not_applicable": null
+  },
+  {
+    "command": "external-work packet working",
+    "argv": [
+      "external-work",
+      "packet",
+      "working",
+      "fixture-tag"
+    ],
+    "handler": "agent_orch.external_work_cli.cmd_packet",
+    "network_entry": "external_work_once",
+    "not_applicable": null
+  },
+  {
+    "command": "external-work packet queued",
+    "argv": [
+      "external-work",
+      "packet",
+      "queued",
+      "fixture-tag"
+    ],
+    "handler": "agent_orch.external_work_cli.cmd_packet",
+    "network_entry": "external_work_once",
+    "not_applicable": null
+  },
+  {
+    "command": "external-work packet review",
+    "argv": [
+      "external-work",
+      "packet",
+      "review",
+      "fixture-tag"
+    ],
+    "handler": "agent_orch.external_work_cli.cmd_packet",
+    "network_entry": "external_work_once",
+    "not_applicable": null
+  },
+  {
+    "command": "external-work packet close",
+    "argv": [
+      "external-work",
+      "packet",
+      "close",
+      "fixture-tag"
+    ],
+    "handler": "agent_orch.external_work_cli.cmd_packet",
+    "network_entry": "external_work_once",
+    "not_applicable": null
+  },
+  {
+    "command": "external-work packet ignore",
+    "argv": [
+      "external-work",
+      "packet",
+      "ignore",
+      "fixture-tag"
+    ],
+    "handler": "agent_orch.external_work_cli.cmd_packet",
     "network_entry": "external_work_once",
     "not_applicable": null
   },

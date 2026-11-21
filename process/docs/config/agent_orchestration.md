@@ -44,10 +44,10 @@ As of 2026-10-08. This profile assigns by task class and risk, without requiring
 | Work | Implementation | Independent QA |
 | --- | --- | --- |
 | Routine: bounded scope, clear method, objective acceptance | `codex / gpt-6-luna / max` | `codex / gpt-6-luna / max` |
-| Implementation judgment: accepted design, cross-file interactions, bounded failure | `claude / claude-sonnet-5-5 / high` or `codex / gpt-6.1-sol / medium` | `codex / gpt-6.1-sol / medium` or `claude / claude-opus-5-5 / medium`, independent of the implementer |
-| Demanding reasoning: competing causes, subtle invariants, hard regressions | `claude / claude-opus-5-5 / medium` or `codex / gpt-6.1-sol / high` | As for implementation judgment, or the hard-problem path when the risk warrants it |
-| Hard problem: reframing, deep root cause, substantial investigation and fix | `codex / gpt-6-astra / high` as a scoped lead | A reviewer from the other provider, named explicitly in the commission |
-| Planning and bounded advice | `codex / gpt-6-astra / high` or `claude / claude-fable-5-2 / high` | Spec QA chosen by the class of the work being specified |
+| Implementation judgment: accepted design, cross-file interactions, bounded failure | `claude / claude-sonnet-5-5 / high` or `codex / gpt-6.2-sol / medium` | `codex / gpt-6.2-sol / medium` or `claude / claude-opus-5-5 / medium`, independent of the implementer |
+| Demanding reasoning: competing causes, subtle invariants, hard regressions | `claude / claude-opus-5-5 / medium` or `codex / gpt-6.2-sol / high` | As for implementation judgment, or the hard-problem path when the risk warrants it |
+| Hard problem: reframing, deep root cause, substantial investigation and fix | `codex / gpt-6.2-astra / high` as a scoped lead | A reviewer from the other provider, named explicitly in the commission |
+| Planning and bounded advice | `codex / gpt-6.2-astra / high` or `claude / claude-fable-5-2 / high` | Spec QA chosen by the class of the work being specified |
 | Multi-lane coordinator | `claude / claude-opus-5-5 / high` | None of its own; each lane carries its QA |
 
 - Complexity and risk choose the row. File count or patch size alone is not a reason to escalate, and you select the required row directly rather than failing at lower rows first.
@@ -105,7 +105,7 @@ Non-QA completion carries `summary`, `findings` and `next_action`; it does not c
 
 ```sh
 agent-orch report --status done \
-  --result '{"summary":"Owned implementation and focused checks complete","findings":[],"next_action":"Parent integrates and commissions final independent QA"}'
+  --result '{"summary":"Owned implementation and focused checks complete","findings":[],"no_findings":true,"next_action":"Parent integrates and commissions final independent QA"}'
 ```
 
 Independent QA binds the candidate, reviewed scope and evidence digest, then reports before its END tell:
@@ -114,7 +114,7 @@ Independent QA binds the candidate, reviewed scope and evidence digest, then rep
 agent-orch report --status done --qa-verdict accept \
   --target-sha "$CANDIDATE_SHA" --qa-reviewed-scope "$REVIEWED_SCOPE" \
   --qa-gate-evidence-digest "$GATE_DIGEST" \
-  --result '{"summary":"Frozen acceptance reviewed","findings":[],"next_action":"Owner consumes scoped QA evidence"}'
+  --result '{"summary":"Frozen acceptance reviewed","findings":[],"no_findings":true,"next_action":"Owner consumes scoped QA evidence"}'
 ```
 
 Use `--qa-verdict reject` for a violated acceptance criterion with reproducible findings. A non-QA lead may claim readiness only after consuming a real independent accepting report for the candidate:
@@ -124,7 +124,7 @@ agent-orch report --status done --completion-kind implementation_ready \
   --target-sha "$CANDIDATE_SHA" \
   --qa-attestation-stream-id "$INDEPENDENT_QA_STREAM" \
   --qa-attestation-report-id "$INDEPENDENT_QA_REPORT" \
-  --result '{"summary":"Independent final QA consumed","findings":[],"next_action":"Parent validates readiness and integrates"}'
+  --result '{"summary":"Independent final QA consumed","findings":[],"no_findings":true,"next_action":"Parent validates readiness and integrates"}'
 ```
 
 The daemon checks the distinct QA stream, shared spec binding and prior durable accepting QA row. Readiness is consumable only when the daemon-owned attestation validation state is `verified`; reporter-written extras do not establish it. `PENTACLE_QA_ATTESTATION_MODE=warn` is the default: incomplete readiness may be persisted with an unverified warning. `enforce` rejects unverified readiness before insertion; `off` disables that rollout check. Ordinary terminal payload and QA-role field validation still apply. A written ACCEPT or END tell does not replace the typed report. File-based independent review remains valid when no daemon is installed; store the candidate, scope, verdict and evidence alongside the private spec.

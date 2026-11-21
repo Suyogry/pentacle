@@ -1000,7 +1000,8 @@ def test_item3_byte_bound_disables_reuse_and_matches_oracle(monkeypatch):
 
 # --- Item 4: membership decode on demand by spec_id ---------------------------
 #
-# Oracle: the pre-change membership functions, copied VERBATIM from the base
+# Oracle: the pre-change membership functions, copied from the base and updated
+# for the current progress metadata contract
 # (725e0e0e store_work_index.py: effective_membership_conn without a cache,
 # members_conn, enrich_goals_conn) so a frozen database is read by the old
 # full-table decode. `_baseline_membership()` swaps them into store_work_lanes,
@@ -1018,7 +1019,7 @@ from store_work_index import (_observed_record, effective_member_ids, effective_
 from store_work_lanes import work_lane_rows_conn
 
 from test_work_lanes import run as lanes_run
-from test_work_lane_episodes import member, seed_observations, NOW, OLD, episodes
+from test_work_lane_episodes import member, obs, seed_observations, NOW, OLD, episodes
 
 
 def _oracle_effective_membership(conn, decode_cache=None, **_ignored):
@@ -1043,6 +1044,8 @@ def _oracle_effective_membership(conn, decode_cache=None, **_ignored):
         if record.get("progress_changed_at"):
             member_["_progress_changed_at"] = record["progress_changed_at"]
         member_["_progress_at"] = record.get("progress_at")
+        member_["_progress_source_revisions"] = record.get("progress_source_revisions")
+        member_["_progress_epoch"] = record.get("progress_epoch")
         members[identity] = member_
     return {**snapshot, "records": records, "members": members}
 
@@ -1065,7 +1068,10 @@ def _oracle_enrich_goals_conn(conn, lane, snapshot=None):
         observation = member_.get("observation") or {}
         members.append((identity, (record.get("last_good") or {}).get("_epic"), member_.get("goal_id"),
                         record.get("source_hash"), observation.get("quality"), observation.get("error"),
-                        member_.get("checkpoint_revision"), member_.get("checkpoint_policy_revision")))
+                        member_.get("checkpoint_revision"), member_.get("checkpoint_policy_revision"),
+                        next(((m.get("_latest_event") or {}).get("kind"),
+                              (m.get("_latest_event") or {}).get("at"), m.get("_latest_report_id"))
+                             for m in lane.get("_members", []) if m["spec_id"] == identity)))
     goal_inputs = [(identity, record.get("source_hash"), record["quality"], record.get("error"))
                    for identity, record in goals.items()]
     lane["_goals"] = goals
@@ -1314,9 +1320,9 @@ def test_item4_reconcile_rereads_inside_begin_immediate():
     # decides the episode.
     async def body(env):
         lane = (await env.adopt(state="paused", lead=False, owner="operator", members=["spec_demo__span"]))["lane"]
-        await seed_observations(env.store, [member("in_progress")])
+        await seed_observations(env.store, [obs("in_progress")])
         await env.store.submit(lambda c: work_lane_rows_conn(c, include_done=True))     # preliminary read
-        await seed_observations(env.store, [member()])                                  # lands before the txn
+        await seed_observations(env.store, [obs()])                                     # lands before the txn; completes the goal
         seen: list[str] = []
         await env.store.submit(lambda c: c.set_trace_callback(seen.append))
         await env.store.reconcile_work_lane_episodes(None, now_iso=NOW)
