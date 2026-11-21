@@ -19,14 +19,18 @@ summary: Integrate current official main while preserving fork security, desktop
 ## Scope and tracking
 
 Merge official `https://github.com/HJK6/pentacle.git` main at
-`7eee1de89f3c8a8e52fd637445e6a95c984fc1de` into personal-fork main from
+`a4c7928e78cff0355a6a94370d217ed104dc5065` into personal-fork main from
 `https://github.com/Suyogry/pentacle.git` at
 `b9fce16c013694292b082b9452ee5476fc50d973`. Work in isolated worktree
 `pentacle-upstream-20261121` on `sync/upstream-2026-11-21`; backup ref
 `backup/pre-upstream-2026-11-21` pins the fork preimage. The live source
 checkout remains on fork main until an accepted candidate is promoted. Merge
-base is `c7c702d2043d392f6f6a340425265c1dfa79cb27`: 166 upstream-only and 44
-fork-only commits.
+base is `c7c702d2043d392f6f6a340425265c1dfa79cb27`: 224 upstream-only and 44
+fork-only commits. A final refetch after candidate `b0d118d3` was accepted
+found that official main had advanced from `7eee1de8` to `a4c7928e`; backup ref
+`backup/pre-late-upstream-2026-11-21` pins that accepted intermediate
+candidate. The late delta contains 44 non-merge commits across 158 files and a
+merge-tree simulation reports no conflicts.
 
 The separate feature branches remain unchanged: agent-work observability at
 `9b2b0a5faddc342488c10afec1b0d21b3e602c10`, optional code context at
@@ -81,14 +85,15 @@ unchanged PID proves no runtime activation of newly imported code.
 
 ## Current checkpoint
 
-Independent spec QA accepted commit `1278aa6d`. Merge commit `126f8bba` has
-both intended parents and the single conflict was resolved by contract. All
-focused security, mic, desktop, web and conflict tests pass; both builds and
-the complete Node gate pass. The broad daemon run completed with 13,653 passes
-and exposed only failures classified against unchanged inputs: 215 reproduce
-on fork main, two reproduce on pristine official main, and one imported test
-used an invented, unregistered operator credential. That fixture now issues a
-real scratch credential and its whole 98-test file passes. Detailed evidence
-is in `_artifacts/validation.md`. Next: commit the fixture/evidence repair,
-freeze the exact candidate for independent final QA, then refetch, promote and
-push normally if accepted. No runtime, credential or installed app changed.
+Independent final QA accepted intermediate candidate `b0d118d3`, but the
+required pre-promotion refetch found official main had advanced to `a4c7928e`.
+That accepted candidate is pinned at `backup/pre-late-upstream-2026-11-21` and
+has not been promoted. The late delta changes renderer/next lane and question
+views, design-library code, provider freshness, admission/quarantine tooling,
+agent-orch reliability code, and coordinated deployment/runtime code; it does
+not change the fork's daemon `server.py`, mic server, Electron `main.js`,
+preload bridge, dependency manifests or lockfile. Validate the expanded scope
+with renewed spec QA, all new/changed Python and Node tests, the complete Node
+gate, desktop/web builds, focused fork security/provider/limits checks,
+integrity scans, and a new exact-candidate final QA. No runtime, credential or
+installed app has changed.

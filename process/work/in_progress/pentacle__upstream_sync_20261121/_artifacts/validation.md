@@ -10,6 +10,14 @@ Preimage fork main: `b9fce16c013694292b082b9452ee5476fc50d973`
 
 Official main: `7eee1de89f3c8a8e52fd637445e6a95c984fc1de`
 
+Latest official main discovered at the required pre-promotion refetch:
+`a4c7928e78cff0355a6a94370d217ed104dc5065`.
+
+Intermediate candidate `b0d118d3ce60cb9bdc3587aaf4ab45a5de5085bb`
+received independent final QA acceptance but was not promoted because the
+official ref advanced. It is pinned at
+`backup/pre-late-upstream-2026-11-21`.
+
 ## Merge and isolation
 
 - Independent spec QA accepted exact spec commit
@@ -84,6 +92,19 @@ Additional pre-existing harness limits were reproduced on unchanged fork main:
 
 These comparisons preserve the mandatory-auth contract rather than weakening
 production behavior or tests to restore anonymous localhost access.
+
+## Late upstream expansion
+
+The mandatory final refetch found 44 additional non-merge upstream commits
+between `7eee1de8` and `a4c7928e`, changing 158 files. A merge-tree simulation
+against `b0d118d3` succeeds without conflicts. The late delta adds next-web
+lane/question views, design-library changes, provider-usage freshness,
+admission/quarantine infrastructure, agent-orch reliability work, and
+coordinated deployment/runtime changes. It does not touch daemon `server.py`,
+the mic server, Electron `main.js`, the preload bridge, `package.json`, or
+`package-lock.json`. The expanded candidate requires renewed spec and final QA,
+all new/changed Python and Node tests, the complete Node gate, both builds,
+focused fork security/provider/limits checks and final integrity/readback gates.
 
 ## Pre-promotion live continuity preimage
 
