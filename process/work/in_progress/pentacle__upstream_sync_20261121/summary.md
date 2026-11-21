@@ -16,13 +16,16 @@ summary: Integrate current official main while preserving fork security, desktop
 
 # Upstream integration checkpoint
 
-Intermediate candidate `b0d118d3` cleanly merged official `7eee1de8` with
-personal-fork main `b9fce16c`, passed its gates and received independent final
-QA acceptance. The required pre-promotion refetch then found official main had
-advanced to `a4c7928e`, so nothing was pushed. The accepted intermediate is
-pinned at `backup/pre-late-upstream-2026-11-21`; a merge-tree simulation of the
-58-commit (43 non-merge), 158-file late delta reports no conflicts. The live daemon,
-credentials, installed app and protected feature refs remain unchanged. Next:
-renewed spec QA, merge the late delta, run expanded broad validation plus a
-disposable real-daemon rehearsal and a new exact-candidate final QA, then
-refetch, promote, push and read back continuity.
+Merge commit `8aadca25` cleanly combines the accepted intermediate fork state
+with official main `a4c7928e`. Renewed spec QA accepted the expanded plan, all
+late changed tests and the complete Node gate pass, both builds pass, focused
+fork authentication/Electron/mic/provider/limits checks pass, and a disposable
+real daemon passed anonymous-denial plus authenticated websocket/CLI checks and
+owned cleanup. The corrected broad selector has the same 217 classified
+baseline failures as the accepted intermediate, with 53 additional passes.
+Production npm dependencies audit clean; six moderate findings remain confined
+to Electron packaging tooling and no breaking automatic fix was applied. The
+live daemon, credentials, installed app and protected feature refs remain
+unchanged. Next: final integrity/catalog evidence, exact-candidate independent
+final QA, then final refetch, fast-forward promotion, normal push and continuity
+readback.

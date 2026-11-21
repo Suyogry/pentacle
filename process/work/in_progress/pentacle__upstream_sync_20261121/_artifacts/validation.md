@@ -110,6 +110,54 @@ rehearsal must use scratch credentials and paths and must not touch the live
 daemon. Unchanged live PID after promotion establishes continuity/no restart,
 not broad runtime certification.
 
+## Expanded candidate validation
+
+- Late merge `8aadca2560ce421613fbf346e4873a8d651544ad` has parents
+  `ccd294546cb5eeabb4b6e8375f904ea2fe576cca` and
+  `a4c7928e78cff0355a6a94370d217ed104dc5065`. Both the official tip and
+  intermediate candidate `b0d118d3` are ancestors; the merge was conflict-free.
+- Renewed independent spec QA accepted exact spec commit `ccd29454` before the
+  late merge. No protected feature ref moved.
+- Dependency install passed with 383 packages. Production `npm audit` reports
+  zero vulnerabilities. The full audit reports six moderate `minimatch`
+  findings in the electron-builder packaging chain; its offered forced change
+  is breaking and was not applied.
+- The exact-candidate full Node gate ran in a disposable accepted-base checkout
+  so the newly imported admission policy could evaluate the post-promotion
+  base. It passed with exit code zero: 173 blocking files passed, 67 unadmitted
+  fork files ran advisory and passed, no runner or cleanup errors, and source
+  identity stayed clean at `8aadca25`.
+- All late changed Python files passed against that accepted-base checkout:
+  618 passed, one skipped, 129 subtests passed. Both `build:web` and
+  `build:desktop` passed and left source clean.
+- Focused fork desktop isolation, microphone security, web/Tailscale auth,
+  provider relogin/transport/UI, provider usage/limits and settings tests passed
+  across 15 Node files. The Python daemon-auth boundary set passed: 268 passed,
+  four skipped, one deprecation warning.
+- The broad non-smoke/non-soak daemon execution completed in 2,980.04 seconds.
+  An explicit `-m not quarantined` initially overrode `pytest.ini`'s combined
+  `not soak and not quarantined` selector and admitted four soak-marked tests;
+  two passed and two failed. Selector collection proves the proper blocking
+  gate deselects those four plus the two accepted quarantines. The corrected
+  result is therefore 13,706 passed, 217 failed, 17 skipped, six deselected and
+  115 subtests passed. Cache node-ID comparison shows all 217 failures are
+  identical to the already classified intermediate baseline after its repaired
+  auth fixture; late upstream adds 53 blocking passes and no new blocking
+  failure.
+- A disposable real daemon launched candidate source with an owned temporary
+  home, private 0600 scratch registry/token, scratch databases and disabled
+  external background integrations. An anonymous hello was denied with
+  `authentication_required`; authenticated hello/snapshot, `daemon.stats`,
+  account status and empty session inventory passed. The real stats CLI and
+  `agent-orch list` both passed. The owned PID exited and the scratch directory,
+  credentials and databases were removed. No live path, credential, daemon or
+  installed application was used or changed.
+- Final `git diff --check`, both-parent ancestry, conflict-marker scan and
+  tracked private-path/key-envelope scan pass. The protected feature refs still
+  resolve exactly to `9b2b0a5f`, `7bda1cf7` and `c9757199`. Catalog generation,
+  source-only validation and full validation pass; five unrelated pre-existing
+  stale-work warnings remain.
+
 ## Pre-promotion live continuity preimage
 
 - Live daemon PID: `805`; source checkout restored to fork main before merge.

@@ -72,20 +72,20 @@ certification or impossibility of lazy imports.
   final QA, retained both histories, resolved its one conflict by contract,
   preserved protected refs and completed its recorded focused/Node/build,
   broad-daemon classification, integrity and audit gates.
-- [ ] Renewed independent spec QA accepts the expanded `a4c7928e` scope and
+- [x] Renewed independent spec QA accepts the expanded `a4c7928e` scope and
   validation plan before the late merge is performed.
-- [ ] The final merge contains `a4c7928e`, preserves the intermediate fork
+- [x] The final merge contains `a4c7928e`, preserves the intermediate fork
   security/desktop behavior and leaves all protected feature refs byte-identical.
-- [ ] Run all new/changed Python and Node tests, the complete Node gate, both
+- [x] Run all new/changed Python and Node tests, the complete Node gate, both
   builds, focused fork security/provider/limits checks and the applicable broad
   daemon gate on the expanded candidate. Classify failures against unchanged
   fork or pristine-upstream inputs; do not weaken tests or use automatic fixes.
-- [ ] Run a non-promoting real-adapter rehearsal using a disposable daemon
+- [x] Run a non-promoting real-adapter rehearsal using a disposable daemon
   process, scratch store and credential registry, real websocket/CLI clients
   and bounded cleanup. Prove authenticated stats/ping, anonymous denial,
   relevant provider/status reads, process exit and removal of only owned
   temporary resources. Do not reuse the live daemon, credentials or paths.
-- [ ] Rerun `git diff --check`, conflict-marker and ancestry checks, dependency
+- [x] Rerun `git diff --check`, conflict-marker and ancestry checks, dependency
   audits, credential scans and process catalog validation on the expanded
   candidate.
 - [ ] Independent final QA accepts the frozen integration candidate and cold-
@@ -97,16 +97,15 @@ certification or impossibility of lazy imports.
 
 ## Current checkpoint
 
-Independent final QA accepted intermediate candidate `b0d118d3`, but the
-required pre-promotion refetch found official main had advanced to `a4c7928e`.
-That accepted candidate is pinned at `backup/pre-late-upstream-2026-11-21` and
-has not been promoted. The late delta changes renderer/next lane and question
-views, design-library code, provider freshness, admission/quarantine tooling,
-agent-orch reliability code, and coordinated deployment/runtime code; it does
-not change the fork's daemon `server.py`, mic server, Electron `main.js`,
-preload bridge, dependency manifests or lockfile. Validate the expanded scope
-with renewed spec QA, all new/changed Python and Node tests, the complete Node
-gate, desktop/web builds, focused fork security/provider/limits checks, the
-broad daemon gate, a disposable real-daemon rehearsal, integrity scans, and a
-new exact-candidate final QA. No runtime, credential or installed app has
-changed.
+Renewed independent spec QA accepted the expanded plan at `ccd29454`. Merge
+commit `8aadca25` contains both that reviewed fork state and official
+`a4c7928e`, with no late textual conflicts. The exact-candidate Node gate,
+618-test changed-Python gate, both builds, focused fork regressions and the
+disposable authenticated daemon rehearsal pass. After correcting a command-line
+marker override, the applicable broad daemon selector contains exactly the same
+217 previously classified failing node IDs as the accepted intermediate and 53
+additional passes from late upstream. No production behavior or test was
+weakened. Next: record final integrity/audit/catalog evidence, freeze the
+evidence commit, obtain new independent exact-candidate final QA, then refetch,
+promote, push and read back continuity. No runtime, credential or installed app
+has changed.
