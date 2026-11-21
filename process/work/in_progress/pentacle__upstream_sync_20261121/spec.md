@@ -118,14 +118,15 @@ certification or impossibility of lazy imports.
 
 ## Current checkpoint
 
-Independent spec QA accepted the repaired final-delta contract at `64e7c55a`.
-Merge `965c9257` contains official `09a05467` and the previously accepted
-candidate. Its one conflict preserves the fork seat-token/no-credential proof
-and adds upstream's authenticated assistant-priority proof; the full file
-passes. All final-delta Python tests pass (171), the blocking
-admission/authentication set passes (109), the complete Node gate exits zero,
-all three changed Node files execute successfully, both builds and audits match
-the accepted preimage, and the renewed disposable daemon rehearsal passes.
-Next: freeze the evidence commit, obtain new exact-candidate independent final
-QA, then refetch, promote, push and perform continuity readback. No live runtime,
-credential or installed app has changed.
+Independent final QA rejected `ca2c025e` because the new priority client could
+replace a resolved worker-seat credential with an ambient operator envelope.
+Repair `80d40a01` restricts the proof route to actual operator identity and adds
+five list/add/move/remove/owner seat regressions that forbid both operator
+loaders and prove seat-token hello. The complete proof file passes (48), all
+final-delta Python tests pass (176), the blocking admission/authentication set
+passes (109), the clean accepted-base Node gate exits zero, both builds pass,
+production audit is zero, and a renewed disposable enforced-auth daemon proves
+anonymous denial plus authenticated stats/list/priorities. Next: freeze the new
+evidence commit, obtain fresh exact-candidate independent final QA, then refetch,
+promote, push and perform continuity readback. No live runtime, credential or
+installed app has changed.

@@ -196,8 +196,9 @@ renewed bounded validation and exact-candidate final QA.
   `64e7c55a` and official `09a05467`. The one conflict in
   `test_screen_operator_proof.py` retains the fork's seat-token fixture path,
   request selection and no-operator-credential regression and appends upstream's
-  authenticated assistant-priority proof. Its complete file passes: 43 tests.
-- All six changed Python test files pass: 171 tests. This covers priority CLI,
+  authenticated assistant-priority proof. After the independent-QA repair below,
+  its complete file passes: 48 tests.
+- All six changed Python test files pass: 176 tests. This covers priority CLI,
   full proof-file behavior, assistant brief/lane/priorities and the store
   diagnostic test removed from quarantine. A focused blocking
   admission/quarantine and daemon authentication boundary set passes: 109 tests
@@ -222,3 +223,32 @@ renewed bounded validation and exact-candidate final QA.
   and protected-feature-ref checks pass. The live checkout, daemon, launch
   configuration, credentials, microphone state and installed app remain
   untouched.
+
+## Independent-QA priority credential repair
+
+- Independent final QA rejected candidate `ca2c025e`: upstream's new priority
+  branch selected the operator proof path for a resolved seat identity, allowing
+  an ambient operator envelope to replace the worker seat credential. All other
+  review checks passed, but promotion remained stopped.
+- Repair `80d40a01` now selects `_operator_envelope_rpc` only for an actual
+  operator identity. Five new list/add/move/remove/owner regressions run as a
+  seat, forbid both operator credential loaders, and prove the hello carries the
+  seat id/token with no `auth_v2`. The complete proof file passes: 48 tests.
+- The renewed changed-Python set passes 176 tests; the focused blocking
+  admission/quarantine and daemon-authentication set passes 109 tests. The only
+  warnings are the already-recorded store diagnostic mark warning and websocket
+  deprecation warning.
+- A clean accepted-base clone at `80d40a01`, with the project Python first on
+  `PATH`, completed the full Node gate with exit zero: 170 blocking files pass,
+  70 fork files run advisory, and there are no runner or cleanup errors. All
+  three final-upstream Node files execute with exit zero and clean cleanup. The
+  same pre-existing advisory `run_tests_bounds` status-oracle failure remains;
+  it does not affect the blocking gate.
+- Web and desktop builds pass. Production npm audit remains zero; the full audit
+  remains the same six moderate electron-builder/minimatch packaging findings
+  whose automatic complete fix is breaking.
+- A fresh disposable enforced-auth daemon proves anonymous hello denial with
+  `authentication_required`, authenticated daemon stats, an empty authenticated
+  session listing, and authenticated `assistant.priorities.list` revision zero.
+  The owned daemon exited and its scratch registry, token, stores and directory
+  were removed. The live daemon and checkout were not used or changed.

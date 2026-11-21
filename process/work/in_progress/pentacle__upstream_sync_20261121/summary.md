@@ -16,15 +16,15 @@ summary: Integrate current official main while preserving fork security, desktop
 
 # Upstream integration checkpoint
 
-Merge `965c9257` now includes official `09a05467`. Its one conflict was resolved
-by preserving the fork's seat-token/no-operator-credential proof and appending
-upstream's authenticated assistant-priority proof; the complete file passes.
-Every changed Python test passes (171), focused blocking admission/auth tests
-pass (109), the complete Node gate exits zero and all changed Node executions
-pass, both builds pass, production audit is zero, and the renewed disposable
-daemon rehearsal passes anonymous-denial, authenticated websocket/CLI and owned
-cleanup checks. The accepted pre-final candidate remains pinned at
-`backup/pre-final-upstream-2026-11-21`; your fork remote remains `b9fce16c`.
-Next: freeze evidence, new exact-candidate final QA, final refetch, normal push
-and continuity readback. The live daemon, credentials, installed app and
-protected feature refs remain unchanged.
+Merge `965c9257` includes official `09a05467`. Independent QA then caught that
+the new priority client could replace a resolved worker-seat credential with an
+ambient operator envelope. Repair `80d40a01` limits operator proof to actual
+operator identity and adds five seat negative regressions. Every changed Python
+test passes (176), focused blocking admission/auth tests pass (109), the clean
+accepted-base Node gate exits zero, both builds pass, production audit is zero,
+and a renewed disposable enforced-auth daemon passes anonymous denial plus
+authenticated stats/list/priorities and owned cleanup. The accepted pre-final
+candidate remains pinned at `backup/pre-final-upstream-2026-11-21`; your fork
+remote remains `b9fce16c`. Next: freeze evidence, fresh exact-candidate final QA,
+final refetch, normal push and continuity readback. The live daemon,
+credentials, installed app and protected feature refs remain unchanged.
