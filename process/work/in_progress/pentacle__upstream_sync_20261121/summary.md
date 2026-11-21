@@ -16,17 +16,15 @@ summary: Integrate current official main while preserving fork security, desktop
 
 # Upstream integration checkpoint
 
-Exact candidate `e16462a3` passed expanded validation and independent final QA,
-but the required promotion refetch found official main advanced from
-`a4c7928e` to `09a05467`. Your fork remote remains at its recorded preimage.
-The final official delta is 10 commits (six non-merge), 29 files, covering
-ranked assistant priorities, authenticated priority commands, lane activity UI,
-and a store diagnostic race fix. Merge simulation reports one conflict in the
-screen/operator proof test. Its resolution must preserve the fork's seat-token
-path and no-operator-credential assertion while adding upstream's authenticated
-assistant-priority proof coverage. The accepted candidate is pinned at
-`backup/pre-final-upstream-2026-11-21`. Next: independent spec review of the
-bounded catch-up, combined conflict resolution and proportionate exact-surface
-validation, renewed disposable daemon rehearsal and exact-candidate
-final QA, then another refetch, normal push and continuity readback. The live
-daemon, credentials, installed app and protected feature refs remain unchanged.
+Merge `965c9257` now includes official `09a05467`. Its one conflict was resolved
+by preserving the fork's seat-token/no-operator-credential proof and appending
+upstream's authenticated assistant-priority proof; the complete file passes.
+Every changed Python test passes (171), focused blocking admission/auth tests
+pass (109), the complete Node gate exits zero and all changed Node executions
+pass, both builds pass, production audit is zero, and the renewed disposable
+daemon rehearsal passes anonymous-denial, authenticated websocket/CLI and owned
+cleanup checks. The accepted pre-final candidate remains pinned at
+`backup/pre-final-upstream-2026-11-21`; your fork remote remains `b9fce16c`.
+Next: freeze evidence, new exact-candidate final QA, final refetch, normal push
+and continuity readback. The live daemon, credentials, installed app and
+protected feature refs remain unchanged.

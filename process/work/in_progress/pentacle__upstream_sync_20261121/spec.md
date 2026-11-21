@@ -100,7 +100,7 @@ certification or impossibility of lazy imports.
 - [x] Rerun `git diff --check`, conflict-marker and ancestry checks, dependency
   audits, credential scans and process catalog validation on the expanded
   candidate.
-- [ ] Independent spec QA accepts the final `a4c7928e..09a05467` catch-up and
+- [x] Independent spec QA accepts the final `a4c7928e..09a05467` catch-up and
   its proportionate validation: every changed/new Python and Node test, the
   complete Node gate, both builds, focused fork auth/security regressions,
   quarantine/admission checks, exact changed daemon/store/priority files and a
@@ -118,13 +118,14 @@ certification or impossibility of lazy imports.
 
 ## Current checkpoint
 
-Exact candidate `e16462a3` received independent final QA acceptance, but the
-required promotion refetch found official main had advanced again to
-`09a05467`. The accepted candidate is pinned at
-`backup/pre-final-upstream-2026-11-21`; your fork remote remains unchanged at
-`b9fce16c`. The final official delta is 10 commits (six non-merge) across 29
-files and has one bounded security-test conflict. Next: independent review of
-this scope, combined conflict resolution, every changed test plus complete Node/build,
-focused security/admission and disposable runtime gates, then obtain new exact-
-candidate final QA before another refetch and promotion. No runtime, credential
-or installed app has changed.
+Independent spec QA accepted the repaired final-delta contract at `64e7c55a`.
+Merge `965c9257` contains official `09a05467` and the previously accepted
+candidate. Its one conflict preserves the fork seat-token/no-credential proof
+and adds upstream's authenticated assistant-priority proof; the full file
+passes. All final-delta Python tests pass (171), the blocking
+admission/authentication set passes (109), the complete Node gate exits zero,
+all three changed Node files execute successfully, both builds and audits match
+the accepted preimage, and the renewed disposable daemon rehearsal passes.
+Next: freeze the evidence commit, obtain new exact-candidate independent final
+QA, then refetch, promote, push and perform continuity readback. No live runtime,
+credential or installed app has changed.

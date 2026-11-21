@@ -187,3 +187,38 @@ coverage and adds upstream's authenticated assistant-priority proof case. The
 accepted candidate is pinned at
 `backup/pre-final-upstream-2026-11-21`; promotion remains stopped pending
 renewed bounded validation and exact-candidate final QA.
+
+## Final delta integration validation
+
+- Independent spec QA accepted the repaired final-delta contract at
+  `64e7c55addb5339ac1cb722cdf14fc1e64001aec`.
+- Merge `965c92577ef5d6a6daee6a5e02df0cf8e57b6a6c` has parents
+  `64e7c55a` and official `09a05467`. The one conflict in
+  `test_screen_operator_proof.py` retains the fork's seat-token fixture path,
+  request selection and no-operator-credential regression and appends upstream's
+  authenticated assistant-priority proof. Its complete file passes: 43 tests.
+- All six changed Python test files pass: 171 tests. This covers priority CLI,
+  full proof-file behavior, assistant brief/lane/priorities and the store
+  diagnostic test removed from quarantine. A focused blocking
+  admission/quarantine and daemon authentication boundary set passes: 109 tests
+  with one existing websockets deprecation warning.
+- The complete accepted-base Node gate exits zero with 170 blocking files
+  passing, 70 fork files executed advisory, no runner or cleanup error, and a
+  clean source identity at `965c9257`. The three changed Node files each have
+  execution exit zero and clean cleanup. The unadmitted `run_tests_bounds` file
+  retains one pre-existing advisory oracle failure: its nested fork-modified mic
+  adapter executes successfully but is labeled `advisory`, while the old oracle
+  demands the literal status `pass`. The identical internal failure is present
+  in the accepted `8aadca25` summary; it is not introduced by this delta and no
+  blocking gate is affected.
+- Web and desktop builds pass. Production npm audit remains zero; the full audit
+  retains the same six moderate electron-builder/minimatch packaging findings
+  and no breaking automatic fix was applied.
+- A renewed disposable real daemon passed anonymous denial, authenticated
+  hello/snapshot, daemon stats, account status, empty session inventory, the
+  real stats CLI and `agent-orch list`. Its owned process exited and its scratch
+  credentials, stores and directory were removed.
+- Final ancestry, `git diff --check`, conflict-marker, tracked private-material
+  and protected-feature-ref checks pass. The live checkout, daemon, launch
+  configuration, credentials, microphone state and installed app remain
+  untouched.
