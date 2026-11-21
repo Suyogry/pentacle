@@ -276,3 +276,25 @@ def test_assistant_priorities_operator_uses_proof(protocol, action):
     assert [f["type"] for f in socket.frames] == ["hello", "pong", verb]
     assert socket.frames[0].get("auth_v2") and "token" not in socket.frames[0]
     assert "token" not in socket.frames[-1] and "stream_token" not in socket.frames[-1]
+
+
+@pytest.mark.parametrize("action", ["list", "add", "move", "remove", "owner"])
+def test_assistant_priorities_seat_never_reads_operator_credentials(protocol, monkeypatch, action):
+    cfg, socket = protocol
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "fixture:seat")
+    monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN", "synthetic-seat-token")
+
+    def forbidden(*args):
+        pytest.fail("seat priority RPC attempted to read operator credentials")
+
+    monkeypatch.setattr(wsclient, "resolve_operator_token", forbidden)
+    monkeypatch.setattr("agent_orch.send_boundary.resolve_operator_token", forbidden)
+    verb = "assistant.priorities." + action
+    reply = asyncio.run(wsclient.assistant_once(cfg, {"type": verb}))
+    assert reply["type"] == verb + ".ok"
+    assert socket.closed
+    assert [frame["type"] for frame in socket.frames] == ["hello", verb, "pong"]
+    hello = socket.frames[0]
+    assert hello["from_stream_id"] == "fixture:seat"
+    assert hello["stream_token"] == "synthetic-seat-token"
+    assert "auth_v2" not in hello and "token" not in hello

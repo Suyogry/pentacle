@@ -1765,7 +1765,7 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
     payload.setdefault("request_id", f"assistant-{uuid.uuid4()}")
     if verb.startswith("assistant.priorities."):
         identity = resolve_outbound_identity(from_stream_id)
-        if identity.kind not in {"service", "ambiguous"} and resolve_operator_token(config).form == "envelope":
+        if identity.kind == "operator" and resolve_operator_token(config).form == "envelope":
             return await _operator_envelope_rpc(config, payload, caller=from_stream_id, prefix=prefix, timeout=timeout)
     return await _one_shot_rpc(config, payload, prefix=prefix, timeout=timeout, from_stream_id=from_stream_id)
 
