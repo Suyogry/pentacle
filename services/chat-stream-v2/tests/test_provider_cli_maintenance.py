@@ -24,13 +24,14 @@ async def rpc(daemon, verb, **fields):
 async def ready_daemon(tmp_path,monkeypatch,*,serving_seat=False,provider="codex"):
     from test_provider_cli_initial_activation import ready_fixture
     from server import Server
+    from main import assemble_server
     from spawnctl import SpawnCtl
     store,runtime,host,selected,target,row,native=await ready_fixture(tmp_path,monkeypatch,serving_seat=serving_seat,provider=provider)
     token_path=tmp_path/"admin.token"
     local_admin.initialize(token_path)
     monkeypatch.setattr(local_admin.verify,"__defaults__",(token_path,))
     ctl=SpawnCtl(store,runtime.sessions)
-    daemon=Server(port=0,store=store,sessions=runtime.sessions,spawnctl=ctl,
+    daemon=assemble_server(port=0,store=store,sessions=runtime.sessions,spawnctl=ctl,
         local_host=selected.host,seat_operator_authority=False)
     daemon.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operator-credentials.json")
     _, envelope = daemon.operator_credential_registry.issue("pentacle")
@@ -338,7 +339,8 @@ def test_tell_freeze_between_paste_and_enter_retains_receipt_and_never_repastes(
             comms._submission_evidence=evidence
             message={"stream_id":row["stream_id"],"text":"one physical paste","tell_id":"paste-once"}
             result=await comms.tell(message)
-            assert result["delivery_status"]=="pasted_unsubmitted" and not result["submission_confirmed"]
+            # S2: no Enter-only retry, so the freeze never meets a second Enter.
+            assert result["delivery_status"]=="committed_pending_proof" and not result["submission_confirmed"]
             assert len(tmux.pastes)==1 and tmux.enter_only==0
             assert (await store.get_tell_delivery("paste-once"))["reply"]==result
             assert (await rpc(daemon,"spawn_unfreeze",**clear_request(request,frozen)))["type"]=="spawn_freeze.ok"

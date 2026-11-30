@@ -110,6 +110,91 @@ Managed
 attachment GC retains archive-owned bytes, fails closed on unknown archive state,
 and never treats retention ownership as fetch authorization.
 
+## Session and event rows
+
+Terminal session rows and archivable `session_event_tail` rows move in the same
+order, one batch at a time, on the Store connection with the archive attached.
+Selection only chooses candidate keys; nothing it read is trusted later. Both
+transactions below hold the hot write lock and re-read the current hot rows:
+
+1. A `BEGIN IMMEDIATE` transaction copies the candidates that are present and
+   eligible now into the archive. It changes only the archive, so its commit is
+   the archive file's alone. It never deletes or replaces an archived row whose
+   hot source is absent.
+2. A second `BEGIN IMMEDIATE` transaction also holds the archive reservation.
+   It checks that the configured archive (the hot sequence row's path) is the
+   attached one, with the same device, inode and pair. It re-reads each hot row
+   and keeps only rows that are still eligible, equal to their archived copy in
+   every column and, for events, free of an alternate-key collision. It checks
+   the binding again, then deletes those rows. Its commit writes the hot file
+   only.
+
+Eligibility is decided from the current row in each transaction. A session must
+still be terminal, outside the caller's keep-set and outside the lineage
+keep-set. An event's stream must still be closed, or the event must still be
+below its open stream's tail cutoff, and not an assistant composite's. A crash
+at any instant leaves each row hot, archived or both, including when a second
+mover or a reopen races the pass. The next pass converges. Hot-side triggers
+fire with the delete, never with the copy.
+
+`bind_history_archive` relocates a pair in a hot write transaction, so it is
+serialized with the delete. The path, device and inode checks detect an archive
+file replaced between the attach and either check. A rename of the archive path
+by a process that does not take the hot lock is not serialized beyond those
+checks: do not move or replace a live archive file outside
+`bind_history_archive` and the offline procedures below.
+
+Events keep their original `event_id`, `event_key`, identity and bytes. An
+identical archived event is already copied. A hot event whose current row
+collides with a different archived event stays hot, is logged once and is counted
+in `events_retained`. The collision can be the same `event_id` with other bytes,
+or another archived `event_id` with the same `event_key` or non-null identity
+within the same stream and birth, including for an exact copy. A same-id difference
+that appears between the copy and the delete is counted in that same pass. So is an
+event whose archived copy is missing while another archived event holds its event
+key or identity. A row the delete refuses for any other reason (gone from hot, no
+longer eligible, its archived copy missing with no other holder) is not a
+collision and is handled by the next pass.
+Selection advances past retained rows. A reused session name keeps today's behavior: the newer
+terminal row replaces the archived incarnation, through the same order. The
+archive still holds one row per `(host, session_name)`.
+
+The collision check looks up each batch's event keys and non-null identities in
+the archive, once per stream and birth. Event keys use the table's unique index.
+Identities use `idx_archive_session_event_tail_identity` on
+`(stream_id, session_created_at, identity)`. Each eligible pass tries
+`CREATE INDEX IF NOT EXISTS` for it once, on the first event chunk: after the
+archive is prepared and attached, in its own `BEGIN IMMEDIATE` transaction on the
+Store connection, right after the same binding check the delete uses (configured
+path, device, inode and pair), and before the first copy transaction. It never
+runs at Store startup, during receipt work or per batch, and a failed attempt
+still counts as the pass's attempt. A binding refusal rolls back and fails the
+pass as before, before any schema write: a stale binding cannot receive the index
+write. A rebind after the index commits can leave a valid index on the former
+archive; the copy and delete then behave as they do without the index. The
+index is not unique, because an archive written before the collision check may
+hold one identity under two event ids. A first build on a large archive holds
+both write locks, the hot database's and the archive's, for the whole build
+(about half a second to a second per million rows), so other hot writers and
+queued Store work wait; the busy timeout governs acquiring the locks, not the
+build. If the reservation, the build or its commit fails, that transaction alone
+rolls back, the pass logs one warning with the SQLite error, probes without the
+index (reading the stream and birth's archived rows) and tries again next pass.
+An archive outage that also stops the copy fails the pass as before. The index
+changes no table, marker or pair id, and older code reads and writes an indexed
+archive the same way. To remove it, run
+`DROP INDEX IF EXISTS idx_archive_session_event_tail_identity` on the archive.
+
+Late receipt reconciliation treats one empty-identity event that is found in both
+files with the same id and bytes as a single match.
+
+`tests/archive_crash/crash_cases.py` checks these boundaries with the real writer
+and real process exit. Run it on a named host, not in the hosted workflow:
+
+```sh
+python -m pytest tests/archive_crash/crash_cases.py -v
+```
+
 ## Offline backup and compatible recovery
 
 Keep this version of `retention.py` and its matching source/interpreter with the

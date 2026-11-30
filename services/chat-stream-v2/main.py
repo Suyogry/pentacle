@@ -29,7 +29,11 @@ import time
 import uuid
 
 import socket
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+
+from module_paths import install as install_module_paths
+install_module_paths()
 
 from alerts import Alerts
 from loop_watchdog import LoopWatchdog
@@ -71,9 +75,10 @@ from usage_history import HISTORY_FILENAME, HistoryLog
 from usage_provenance import ProvenanceSink
 from retention import RetentionConfig, RetentionJob
 from routing_integrity import RoutingIntegrity
-from server import RECENT_LIMIT, Server
+from send_timing import send_counter
+from server import RECENT_LIMIT, Server, ServerHooks
 from shutdown_budget import ShutdownBudget, configured_budget_s
-from sessions import Sessions
+from sessions import Sessions, SessionsHooks
 from spawnctl import SHUTDOWN_SPAWN_DRAIN_S, SpawnCtl
 from tmux_transport import Tmux
 from store import Store
@@ -84,7 +89,6 @@ from voice_answers import dispatch_block as voice_answers_dispatch_block
 from send_metadata import voice_context_from_route, voice_context_dispatch_block
 from window_schedule import WindowSchedule
 import restart_notice
-import quarantine_scheduler
 
 log = logging.getLogger("chat_streamd_v2")
 
@@ -133,6 +137,38 @@ async def _deliver_composite_notice(
     return "handoff"
 
 
+def assemble_retention(store, config=None) -> RetentionJob:
+    """The construction path for RetentionJob that `run()` uses; the usage-history
+    prune and the managed-attachment sweep follow their archive stages."""
+    import attachment_retention
+    import store_usage
+    from retention import RetentionHooks
+    job = RetentionJob(store, config)
+    cursor = [""]
+
+    async def sessions_archived(result) -> None:
+        # Usage generation history (AC10) is never archived with its session:
+        # a row is deleted only 30 days after its close, open rows never.
+        result.history_pruned = await store.submit(
+            lambda conn: store_usage.prune_generation_history_conn(conn, time.time()))
+
+    async def events_stage_done(result, archive_path) -> None:
+        cfg = job.config
+        if cfg.blob_root is None:
+            return
+        # Advance past pinned digests so bounded batches cannot starve later orphans.
+        counts = await store.submit(lambda conn: attachment_retention.sweep_managed(
+            conn, cfg.blob_root, archive_path=archive_path,
+            limit=min(cfg.batch_size, 500), after_sha=cursor[0]))
+        cursor[0] = counts["next_cursor"]
+        result.managed_blobs_deleted = counts["deleted"]
+        result.managed_uploads_reconciled = counts["reconciled"]
+        result.managed_uploads_promoted = counts["promoted"]
+
+    job.hooks = RetentionHooks(on_sessions_archived=sessions_archived, on_events_stage_done=events_stage_done)
+    return job
+
+
 async def _start_restart_notice(*, enabled: bool, **kwargs: Any) -> "asyncio.Task | None":
     """Capture the startup snapshot and schedule the restart notice, or do nothing.
 
@@ -175,7 +211,7 @@ def _read_checkout_sha() -> str:
 
 
 def _read_deploy_stamp_sha(path: str | None) -> str:
-    """The deploy stamp deploy.py writes records the deployed SHA; use it when a
+    """A deploy stamp records the deployed SHA; use it when a
     non-git runtime (an exported tree) has no reachable git HEAD."""
     if not path:
         return ""
@@ -229,6 +265,27 @@ async def _run_machine_stats(server: Server, host: str) -> None:
         except Exception as exc:  # noqa: BLE001 - a host sample must not stop the daemon
             log.warning("machine stats sample failed host=%s: %s", host, exc)
         await asyncio.sleep(STATS_INTERVAL_S)
+
+
+def attach_reconciler_reactions(reconciler):
+    """The presence overlay and the dead-session and survivor notices follow
+    the reconcile facts; `run()` and the tests that assert them call this."""
+    from outbound_notices import reconciler_dead_session_notice, reconciler_survivor_notice
+    from reconciler import ReconcilerHooks
+
+    async def hosts_observed(rows_by_host: dict, observations: dict) -> None:
+        for host, rows in rows_by_host.items():
+            reconciler.presence.apply_observation(rows, observations[host])
+        await reconciler.presence.capture_previews()
+
+    reconciler.hooks = ReconcilerHooks(
+        on_hosts_observed=hosts_observed,
+        on_session_confirmed_dead=lambda row, episode, reason: reconciler_dead_session_notice(
+            reconciler, row, episode, reason),
+        on_survivors_remain=lambda sid, survivors, exhausted: reconciler_survivor_notice(
+            reconciler, sid, survivors, exhausted),
+    )
+    return reconciler
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -318,6 +375,57 @@ def _local_machine_for_spawn(args: argparse.Namespace, configured_machines: tupl
     )
 
 
+def attach_event_push_reactions(event_push):
+    """Presence activity, the routing observer, the capacity refresh and the
+    pin-drift episodes follow the sink's facts; `run()` and the tests that
+    assert them call this."""
+    from event_push import EventPushHooks
+    from pin_drift import PinDrift
+
+    def activity_admitted(stream_id: str, *, generation: str, now_ms: int) -> None:
+        event_push.presence.record_admitted_activity(stream_id, generation=generation, now_ms=now_ms)
+
+    async def event_appended(event: dict) -> None:
+        if event_push.routing_integrity is not None:
+            await event_push.routing_integrity.observe_claude_event(event)
+
+    event_push.hooks = EventPushHooks(
+        on_activity_admitted=activity_admitted, on_event_appended=event_appended,
+        on_batch_broadcast=_refresh_capacity(event_push), on_pin_verdict=PinDrift(event_push).record)
+    return event_push
+
+
+def _refresh_capacity(owner):
+    """The registry copy of capacity after a batch's frames, for event.push and ingest."""
+    import store_capacity_retry
+
+    async def batch_broadcast(stream_ids: list[str]) -> None:
+        if owner.sessions is not None:
+            for sid in stream_ids:
+                await store_capacity_retry.refresh_after_broadcast(owner.store, owner.sessions, sid)
+    return batch_broadcast
+
+
+def attach_ingest_reactions(ingest):
+    """The provenance realign, the capacity refresh and the identity incident
+    follow the pump's facts; `run()` and the tests that assert them call this."""
+    import usage_accounting
+    from error_adapters import ErrorFact
+    from ingest import IngestHooks
+
+    def span_partly_consumed(provider: str, consumed: list[dict], *, native_session_id, state: dict) -> None:
+        usage_accounting.native_provenance(provider, consumed, native_session_id=native_session_id,
+                                           state=state, proof=True)
+
+    async def identity_blocked(episode: str, reason: str):
+        fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
+        return await ingest.alerts.error(fact) if ingest.alerts is not None else None
+
+    ingest.hooks = IngestHooks(on_span_partly_consumed=span_partly_consumed,
+                               on_batch_broadcast=_refresh_capacity(ingest), on_identity_blocked=identity_blocked)
+    return ingest
+
+
 def _spec_catalog(sessions: Sessions) -> object | None:
     """Build the shared memory catalog without importing the v1 service tree."""
     services_root = Path(__file__).resolve().parents[1]
@@ -334,6 +442,159 @@ def _spec_catalog(sessions: Sessions) -> object | None:
     )
 
 
+def stop_requester(server: Server, stop: asyncio.Future) -> Callable[..., None]:
+    """The SIGTERM/SIGINT handler: make the stop transition at once, even
+    mid-boot, so input and spawn admission close before boot finishes; the
+    first signal also resolves `stop`, and a repeat is harmless."""
+    def _request_stop(*_a: object) -> None:
+        server.begin_stopping()
+        if not stop.done():
+            stop.set_result(None)
+    return _request_stop
+
+
+def open_spawn_gate(server: Server) -> None:
+    """Boot's one spawn-gate opening, which a requested stop overrides."""
+    if not server.stopping:
+        server.spawn_ready.set()
+
+
+def assemble_sessions(store, **kwargs) -> Sessions:
+    """The one construction path for Sessions, shared by `run()` and tests.
+    A bare `Sessions(...)` has no assistant policy."""
+    from assistant_policy import AssistantPolicy
+    from notify import offline_close_notification
+    from routing_integrity import overlay_inventory_episode
+    sessions = Sessions(store, **kwargs)
+    sessions.assistant = AssistantPolicy(store, sessions.local_host)
+
+    def condition(kind: str, **fields: Any) -> None:
+        if sessions.alerts is not None:
+            sessions.alerts.emit(kind, **fields)
+
+    async def durable_condition(kind: str, **fields: Any) -> None:
+        if sessions.alerts is not None:
+            await sessions.alerts.record(kind, **fields)
+
+    sessions.hooks = SessionsHooks(
+        on_condition=condition, on_durable_condition=durable_condition,
+        on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
+        on_offline_close=lambda notify, deferred: offline_close_notification(notify, sessions.store, deferred),
+    )
+    return sessions
+
+
+def slow_call_reaction(error: Callable[[Any], Awaitable[Any]]) -> Callable[[str, str], Awaitable[None]]:
+    """A Store call past the alert bound becomes one typed daemon fact."""
+    from error_adapters import ErrorFact
+
+    async def slow_call(name: str, day: str) -> None:
+        await error(ErrorFact("daemon_runtime.v1", "store_call_slow", f"{name}:{day}"))
+    return slow_call
+
+
+def loop_stall_reaction(alerts: Any) -> Callable[..., Awaitable[Any]]:
+    """A stalled-loop episode is recorded as the `daemon_loop_stalled` alert."""
+    return lambda **fields: alerts.record("daemon_loop_stalled", **fields)
+
+
+def assemble_blobs(*args, **kwargs) -> BlobStore:
+    """The one construction path for BlobStore, shared by `run()` and tests.
+    A bare `BlobStore(...)` has no voice uploads."""
+    from blobs import BlobHooks
+    from voice_uploads import VoiceUploadStore
+    blobs = BlobStore(*args, **kwargs)
+
+    async def blob_committed(msg: dict, sha: str) -> None:
+        finisher = getattr(blobs.error_alerts, "finisher", None)
+        if finisher is not None:
+            await finisher.kick_blob(await blobs.error_alerts.principal(msg), sha)
+
+    async def voice_upload_committed(voice_operation: tuple, sha: str) -> None:
+        await blobs.error_alerts.store.voice_milestone(*voice_operation, 'upload_committed', blob_sha=sha)
+
+    blobs.hooks = BlobHooks(on_blob_committed=blob_committed, on_voice_upload_committed=voice_upload_committed)
+    blobs.voice_uploads = VoiceUploadStore(blobs)
+    return blobs
+
+
+def attach_spawnctl_reactions(spawnctl: SpawnCtl) -> None:
+    """Reactions to facts spawn control recorded, read late so `run()` may
+    attach the account runtime and notify after construction."""
+    from account_runtime import signal_spawn_refusal
+    from outbound_notices import native_delivery_failure_notice
+    from spawnctl import SpawnCtlHooks
+
+    async def authority_carried(moved: dict, successor_stream_id: str, scheduled: bool) -> None:
+        notify = getattr(spawnctl, "consent_notify", None)
+        if notify is not None:
+            await notify.notification({"type": "notification.create", "producer": "lifecycle.continuity",
+                "title": "Lifecycle manager continued",
+                "body": f"Lifecycle manager continued to {successor_stream_id} ({'scheduled' if scheduled else 'live'})",
+                "severity": "info", "actions": [],
+                "dedup_key": f"lifecycle-carry:{moved['revision']}"})
+
+    spawnctl.hooks = SpawnCtlHooks(
+        on_spawn_refused=lambda *refusal: signal_spawn_refusal(spawnctl, *refusal),
+        on_token_staged=lambda **fields: spawnctl.token_telemetry.record_issuance(**fields),
+        on_native_delivery_failed=lambda *failure: native_delivery_failure_notice(
+            spawnctl.store, spawnctl.sessions, *failure),
+        on_authority_carried=authority_carried,
+    )
+
+
+def assemble_server(**kwargs) -> Server:
+    """The one construction path for Server, shared by `run()` and tests.
+    A bare `Server(...)` has no telemetry fallback, lane rulings, host
+    transfer, watch/wake or household verbs."""
+    from assistant_lane_rulings import AssistantLaneRulings
+    from host_transfer import HostTransfer
+    from household import Household
+    from seat_token_telemetry import SeatTokenTelemetry
+    from watch_wake import WatchWake
+    server = Server(**kwargs)
+    server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
+    if server.store is not None:
+        server.lane_rulings = AssistantLaneRulings(server)
+    server.host_transfer = HostTransfer(server)
+    if server.sessions is not None:
+        server.sessions.actor_effect_lock = server.host_transfer.actor_lock
+    server.handlers['assistant.transfer'] = server.host_transfer.operation
+    server.watch_wake = WatchWake(getattr(server.sessions, "store", None), server.sessions)
+    server.handlers.update(server.watch_wake.wire_handlers())
+    # Operator-only adapter to the Cosmo household store (Pentacle Personal).
+    server.handlers.update(Household().wire_handlers())
+    _attach_server_reactions(server)
+    return server
+
+
+def _attach_server_reactions(server: Server) -> None:
+    """Reactions to facts the server recorded, read late so tests and
+    `run()` may replace the feature after assembly."""
+    from datetime import datetime, timezone
+    from error_adapters import ErrorFact
+
+    async def broadcast_failed(site: str) -> None:
+        if server.error_alerts is not None:
+            await server.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
+                                                     f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
+
+    async def scoped_blob_uploaded(sha: str, credential_id: str) -> None:
+        await server.store.record_scoped_owner(kind="blob", key=sha, credential_id=credential_id)
+
+    async def spawn_unfrozen() -> None:
+        if server.lane_rulings is not None:
+            await server.lane_rulings.tick()
+
+    server.hooks = ServerHooks(
+        on_broadcast_failed=broadcast_failed,
+        on_scoped_blob_uploaded=scoped_blob_uploaded,
+        on_token_checked=lambda **fields: server.token_telemetry.record_verification(**fields),
+        on_spawn_unfrozen=spawn_unfrozen,
+        on_assistant_rebound=lambda composite: composite.wake_route_worker(),
+    )
+
+
 async def run(args: argparse.Namespace) -> int:
     daemon_started_monotonic = time.monotonic()
     # A malformed value fails startup before anything is opened.
@@ -344,8 +605,9 @@ async def run(args: argparse.Namespace) -> int:
     lifecycle = DaemonLifecycle(store, host=args.local_host)
     tmux = Tmux(args.tmux_bin)
     alerts = Alerts(store)
-    store.call_diag.alert = alerts.error
-    watchdog = LoopWatchdog.from_env(store, alerts)
+    store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
+        slow_call_reaction(alerts.error))
+    watchdog = LoopWatchdog.from_env(store, loop_stall_reaction(alerts))
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every
     # machine with an ssh_target that is not this host is a peer; with none, v2
@@ -363,7 +625,7 @@ async def run(args: argparse.Namespace) -> int:
         tmux_bin=args.tmux_bin, ssh_bin=args.ssh_bin, config=HostsConfig.from_env(),
     )
     presence_config = PresenceConfig.from_env()
-    sessions = Sessions(
+    sessions = assemble_sessions(
         store, tmux=tmux, local_host=args.local_host, alerts=alerts, hosts=hosts,
         capture_timeout_s=presence_config.list_timeout_s,
     )
@@ -376,7 +638,7 @@ async def run(args: argparse.Namespace) -> int:
     # Build the prompt blob store before spawnctl so blob-backed
     # `initial_prompt_file` requests can be dereferenced at the same durable
     # handoff boundary as inline prompts.
-    blobs = BlobStore(args.blob_root, attachment_store=store)
+    blobs = assemble_blobs(args.blob_root, attachment_store=store)
     submission_proof = DurableUserEventProof(
         store, local_host=args.local_host,
     )
@@ -389,6 +651,7 @@ async def run(args: argparse.Namespace) -> int:
         owner_instance_id=lifecycle.instance_id,
         submission_proof=submission_proof,
     )
+    attach_spawnctl_reactions(spawnctl)
     comms = Comms(
         store, sessions, spawnctl, hosts=hosts, blob_store=blobs,
         submission_proof=submission_proof,
@@ -399,7 +662,7 @@ async def run(args: argparse.Namespace) -> int:
         config=OutboundNoticeConfig.from_env(),
     )
     binds = list(args.bind) or [args.host]
-    server = Server(
+    server = assemble_server(
         host=binds[0], port=args.port, store=store, sessions=sessions,
         spawnctl=spawnctl, comms=comms, local_host=args.local_host, binds=binds,
         hosts=hosts,
@@ -640,12 +903,13 @@ async def run(args: argparse.Namespace) -> int:
                                    episode_sink=WorkLaneAlertSink(alerts))
     sessions.refresh_work_for_close = work_lanes.observe_for_close
     sessions.refresh_work_for_report = work_lanes.refresh
+    sessions.request_lane_reconcile = work_lanes.refresh
     server.work_lanes = work_lanes
     _session_emit = inventory_emitter.emit_if_changed
 
     async def _emit_sessions_and_lanes(*, immediate: bool = False) -> bool:
         changed = await _session_emit(immediate=immediate)
-        work_lanes.refresh()
+        work_lanes.sessions_changed()
         return changed
     inventory_emitter.emit_if_changed = _emit_sessions_and_lanes
     server.lifecycle = lifecycle
@@ -771,6 +1035,8 @@ async def run(args: argparse.Namespace) -> int:
     from queued_send_now import QueuedSendNow
     queued_send_now = QueuedSendNow(store, sessions, comms, tmux, owner=lifecycle.instance_id)
     uiverbs.queued_send_now = comms.queued_send_now = server.queued_send_now = queued_send_now
+    server.chat_commit_wake = queued_send_now.commit_wake
+    queued_send_now.start()
     server.handlers["capacity_retry.control"] = capacity_retry.control
     # Presence remains observation-only; the durable reconciler owns the
     # thresholded state transition and the read-only reconcile.status verb.
@@ -820,6 +1086,7 @@ async def run(args: argparse.Namespace) -> int:
         host_stats_handler=server.merge_host_stats,
         provenance=provenance_sink,
     )
+    attach_event_push_reactions(event_push)
     server.handlers.update(event_push.wire_handlers())
     from watch_wake import WatchWake, run_reconcile_callbacks
     watch_wake = WatchWake(
@@ -861,6 +1128,7 @@ async def run(args: argparse.Namespace) -> int:
         spawnctl=spawnctl,
         on_reconcile_tick=reconcile_callbacks,
     )
+    attach_reconciler_reactions(reconciler)
     server.reconciler = reconciler
 
     # Daff seat recovery: daemon-owned respawn of the Daff assistant only.  The primary
@@ -958,11 +1226,7 @@ async def run(args: argparse.Namespace) -> int:
     # stop future), not the default disposition that kills the process (rc=-15);
     # boot still finishes, then `await stop` returns at once and shutdown runs.
     stop = asyncio.get_running_loop().create_future()
-
-    def _request_stop(*_a: object) -> None:
-        if not stop.done():
-            stop.set_result(None)
-
+    _request_stop = stop_requester(server, stop)
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             asyncio.get_running_loop().add_signal_handler(sig, _request_stop)
@@ -1028,11 +1292,15 @@ async def run(args: argparse.Namespace) -> int:
     # is empty would turn the first periodic no-op into a spurious snapshot.
     inventory_emitter.prime()
     log.info("adopted %d open session(s)", adopted)
+    # The recovery job's first pass, before its first sleep, resolves waiters
+    # left by a crash. It runs alongside the rest of boot, never ahead of readiness.
+    awaiter_task = None
     if not args.disable_awaiter_resolution:
-        startup_awaiter_result = await server.ledger.sweep_awaited_unreported(
-            limit=AwaiterResolutionConfig.from_env().max_per_pass,
+        acfg = AwaiterResolutionConfig.from_env()
+        awaiter_task = asyncio.create_task(
+            AwaiterResolutionJob(server.ledger, acfg).run_forever(),
+            name="awaiter-resolution",
         )
-        log.info("awaiter resolution startup sweep: %s", startup_awaiter_result)
     # Inventory is populated from persisted rows: `list_sessions` may serve.
     server.inventory_ready.set()
     # Keep the bind-first startup rule: git I/O happens only after the accept
@@ -1061,7 +1329,7 @@ async def run(args: argparse.Namespace) -> int:
     await watch_wake.tick()
     # Reconciliation has settled the inventory and every interrupted intent, so
     # a new spawn can no longer race it: open the spawn gate (QA #18).
-    server.spawn_ready.set()
+    open_spawn_gate(server)
     if assistant_config.enabled and server.lane_rulings is not None:
         await server.lane_rulings.start()
     await lifted  # both are fast; ensure done before the background tasks below
@@ -1103,12 +1371,9 @@ async def run(args: argparse.Namespace) -> int:
             ocfg.lease_s,
             ocfg.max_attempts,
         )
-    if not args.disable_awaiter_resolution:
-        acfg = AwaiterResolutionConfig.from_env()
-        tasks.append(asyncio.create_task(
-            AwaiterResolutionJob(server.ledger, acfg).run_forever(),
-            name="awaiter-resolution",
-        ))
+    if awaiter_task is not None:
+        tasks.append(awaiter_task)
+        # The web gate reads this line as "error alerts configured"; keep it here.
         log.info(
             "awaiter-resolution: every %.0fs, cap %d rows/pass",
             acfg.interval_s, acfg.max_per_pass,
@@ -1116,7 +1381,7 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_retention:
         cfg = RetentionConfig.from_env()
         cfg.blob_root = Path(args.blob_root)
-        tasks.append(asyncio.create_task(RetentionJob(store, cfg).run_forever(), name="retention"))
+        tasks.append(asyncio.create_task(assemble_retention(store, cfg).run_forever(), name="retention"))
         log.info("retention: every %.0fs, cap %d rows/pass", cfg.interval_s, cfg.max_rows_per_pass)
     # Structured transcript ingest owns local transcript event persistence and
     # activity.
@@ -1129,6 +1394,13 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
+        attach_ingest_reactions(ingest)
+        # S2 PR 2: send and tell proof waiters read the queue map, hint the
+        # ingest task and wake on its commit signal.
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        send_counter.pending_probe = store.pending_send_receipt_counts
+        comms.submission_proof.proof_wake = ingest.proof_wake
+        ingest.queue_map.on_unclaimed = comms.promote_queued_send
         tasks.append(asyncio.create_task(ingest.run_forever(), name="ingest"))
         log.info("ingest: every %.1fs, cap %d events/pass", icfg.interval_s, icfg.max_events_per_pass)
 
@@ -1192,11 +1464,6 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_usage_state_publisher:
         tasks.append(asyncio.create_task(limits_publisher.run_forever(), name="usage-state-publisher"))
 
-    quarantine_config = os.environ.get("PENTACLE_QUARANTINE_CONFIG", "").strip()
-    if quarantine_config:
-        tasks.append(asyncio.create_task(quarantine_scheduler.run_forever(quarantine_config),
-                                         name="flaky-test-quarantine"))
-
     await stop
     log.info("shutdown requested")
     await shutdown(
@@ -1210,6 +1477,8 @@ async def run(args: argparse.Namespace) -> int:
 
 #: How much earlier than its shutdown step Server.close's own waits must end.
 SERVER_CLOSE_MARGIN_S = 0.1
+#: How long shutdown lets admitted input finish before stopping anything else.
+SHUTDOWN_INPUT_DRAIN_S = 5.0
 
 
 async def shutdown(budget: ShutdownBudget, *, server, spawnctl, tasks, composites, lane_rulings,
@@ -1218,9 +1487,19 @@ async def shutdown(budget: ShutdownBudget, *, server, spawnctl, tasks, composite
     every step gets min(its cap, what remains), and an overrunning step is
     abandoned, so the store stops before launchd's SIGKILL. Never touches
     panes (B10)."""
-    # Restart continuity: no new spawn admission once stopping, then hand every
-    # in-flight admitted spawn to durable state while the store still runs.
-    server.spawn_ready.clear()
+    # The stop transition (normally already made by the signal handler):
+    # refuse new input retryably and close spawn admission. Then let input
+    # already admitted (its pre-input record may be committed) paste and
+    # record its outcome while every dependency below still runs. The wait
+    # takes at most a third of the budget, and ends a little before its step
+    # does, so stuck input never starves the steps below.
+    server.begin_stopping()
+    if hasattr(server, "drain_input"):
+        drain_s = min(SHUTDOWN_INPUT_DRAIN_S, budget.remaining() / 3)
+        await budget.step("input-drain", server.drain_input(max(0.0, drain_s - SERVER_CLOSE_MARGIN_S)),
+                          cap=drain_s)
+    # Restart continuity: spawn admission closed above; hand every in-flight
+    # admitted spawn to durable state while the store still runs.
     if getattr(server, "queued_send_now", None) is not None:
         await budget.step("queued-send-now", server.queued_send_now.close(), cap=2.0)
     if getattr(server, "account_runtime", None) is not None:
@@ -1266,6 +1545,7 @@ async def shutdown(budget: ShutdownBudget, *, server, spawnctl, tasks, composite
         log.error("store stop failed", exc_info=stop_task.exception())
     if budget.abandoned:
         log.warning("shutdown abandoned steps after the budget: %s", ", ".join(budget.abandoned))
+    send_counter.flush(time.monotonic(), force=True)
 
 
 def main(argv: list[str] | None = None) -> int:

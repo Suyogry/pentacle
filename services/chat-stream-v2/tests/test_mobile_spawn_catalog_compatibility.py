@@ -109,12 +109,13 @@ def test_real_dispatch_uses_hello_label_and_strips_rpc_auth_context(tmp_path, ca
     import json
     from server import Server
     from _shared import operator_auth
+    from main import assemble_server
 
     class Socket:
         remote_address = ('127.0.0.1', 12345)
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         socket = Socket()
         daemon.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / 'operators.json')
         _, envelope = daemon.operator_credential_registry.issue(hello_client)

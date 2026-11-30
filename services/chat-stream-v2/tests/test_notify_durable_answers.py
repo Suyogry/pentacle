@@ -239,7 +239,7 @@ def test_late_proof_holds_original_generation_until_lookup_finishes(tmp_path,mon
             await store.submit(_expire_abandoned_leases)
             await queue.drain_once(force=True)
             assert (await state(notify,q))['resolution']['delivery_status']=='unconfirmed'
-            original_tail=store.fetch_session_event_tail
+            original_tail=store.fetch_session_event_tail_for_proof
             replacement=None
             blocked=None
             async def tail(*args,**kwargs):
@@ -249,7 +249,7 @@ def test_late_proof_holds_original_generation_until_lookup_finishes(tmp_path,mon
                     await asyncio.sleep(.03)
                     blocked=not replacement.done()
                 return await original_tail(*args,**kwargs)
-            store.fetch_session_event_tail=tail
+            store.fetch_session_event_tail_for_proof=tail
             await notify.recover_once()
             assert replacement is not None
             await replacement
@@ -281,8 +281,9 @@ def test_save_diagnostic_precedes_queue_and_omits_answer(tmp_path,caplog):
 def test_answer_response_diagnostic_is_socket_outcome_only(caplog,sent):
     import json
     from server import Server
+    from main import assemble_server
     async def run():
-        server=Server(port=0)
+        server=assemble_server(port=0)
         async def dispatch(*args,**kwargs):
             return [{'type':'notification.resolve.ok','request_id':'request-send-diagnostic',
                      'notification':{'notification_id':'diagnostic-notification','resolution':{'text':'private answer contents'}}}]

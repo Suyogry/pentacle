@@ -39,6 +39,7 @@ import math
 import os
 import shlex
 import stat as stat_module
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,12 +48,16 @@ from time import monotonic
 from typing import Any, Awaitable, Callable
 
 from claude_jsonl_norm import normalize_claude_jsonl_records
+from commit_wake import ProofWake
 from codex_rollout_norm import codex_is_guardian_review, codex_session_identity, normalize_codex_rollout_record
 from context_adapters import parse_codex_context_reading
 from message_envelopes import annotate_message_envelope
+from queue_map import QueueMap
+from receipt_proof import epoch
 from prockill import canonical_start, process_tree, process_record, pid_alive
-from error_adapters import ErrorFact
+from loop_watchdog import RequestTiming, request_timing
 from store import ENTRY_DROPPED
+from tell_proof import is_native_input_event
 from tmux_transport import TRANSCRIPT_DIRS, _exec
 from provider_accounts import transcript_allowed
 from usage_accounting import native_provenance
@@ -62,7 +67,13 @@ import ingest_checkpoint as checkpoint
 
 log = logging.getLogger("chat_streamd_v2.ingest")
 
-DEFAULT_INTERVAL_S = 1.5
+DEFAULT_INTERVAL_S = 0.5
+#: Send-hinted priority visits (S2 PR 2): revisit step, visits per loop turn,
+#: pending hints, and each visit's own event charge.
+HINT_STEP_S = 0.05
+HINT_VISITS_PER_TURN = 4
+HINT_CAP = 64
+HINT_EVENT_BUDGET = 50
 #: Per-pass work cap (loop rule 2): at most this many newly-appended events per
 #: pass. Rotating the starting stream prevents a replay from monopolizing
 #: successive passes; the remainder is picked up on its next rotation.
@@ -70,17 +81,56 @@ DEFAULT_MAX_EVENTS_PER_PASS = 500
 #: Cap the bytes read from one transcript per pass so a multi-GB log never lands
 #: on the loop thread in one gulp; the tail advances over successive passes.
 DEFAULT_MAX_READ_BYTES = 4 * 1024 * 1024
+#: One line longer than the read window grows that read (doubling) up to this
+#: cap; a line past it is dropped like an unparseable record instead of wedging.
+MAX_LINE_READ_BYTES = 64 * 1024 * 1024
 DEFAULT_BACKOFF_BASE_S = 1.0
 DEFAULT_BACKOFF_MAX_S = 30.0
 
 ENV_PREFIX = "PENTACLE_INGEST_"
+#: Writer operations named in one slow-pass line; `writer_total` still covers all.
+WRITER_OPS_LOGGED = 16
+
+
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class IngestHooks:
+    """Facts the pump just established; `main.attach_ingest_reactions` attaches
+    the reactions. Each runs at its stage with the pump's await and handling."""
+    #: (provider, consumed records, *, native_session_id, state): a capped pass
+    #: kept only this prefix of the span, so carried state realigns to it.
+    on_span_partly_consumed: Callable[..., None] = _ignore
+    on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # stream ids
+    #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
+    on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
+
+
+@dataclass
+class _VisitTiming(RequestTiming):
+    proof_s: float = 0.0
+    replay_bytes: int = 0
+    records_accepted: int = 0
+
+    def metrics(self, wall_ms):
+        phases = {"proof_ms": self.proof_s * 1000, "store_queue_ms": self.queue_s * 1000,
+                  "store_execution_ms": self.execution_s * 1000, "store_resume_ms": self.resume_s * 1000}
+        return {"wall_ms": wall_ms, **phases, "residual_ms": wall_ms - sum(phases.values()),
+                "store_calls": self.calls, "replay_bytes": self.replay_bytes,
+                "records_accepted": self.records_accepted, "events_appended": self.events_appended}
 
 
 @dataclass
 class IngestConfig:
     """Loop-rule knobs (event-loop rule 2), mirroring MirrorConfig.
 
-    cadence      `interval_s`, default 1.5s, env `PENTACLE_INGEST_INTERVAL_S`
+    cadence      `interval_s`, default 0.5s, env `PENTACLE_INGEST_INTERVAL_S`
     per-pass cap `max_events_per_pass` newly-appended events across all streams
     backoff      exponential PER STREAM from `backoff_base_s`, capped at max
     kill switch  `--disable-ingest` (main.py never constructs the job)
@@ -151,6 +201,14 @@ class _StreamIngest:
     idle_proof_inputs: tuple | None = None
     replay_boundary: int | None = None
     replay_complete: bool = False
+    #: End offset of the last `enqueue` handed to the queue map, per resume key,
+    #: so a capped span's re-read never hands one twice (S2 PR 2).
+    queue_offset: int = 0
+    queue_key: Any = None
+    #: Set when this lifecycle had no earlier intake (no checkpoint, no events):
+    #: its birth (epoch). The file can still be older, as a Claude resume's is,
+    #: so only a record stamped at or after it is new (S2 PR 2, N2 and R1).
+    first_bind_since: float | None = None
     replay_pending: bool = False
     resume_key: tuple | None = None
     resume_reason: str = "unbound"
@@ -246,19 +304,78 @@ def codex_source_pane_pid(value: Any) -> str | None:
 Broadcast = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+#: The fate of a row whose append did not report one: its mirror is looked up by source.
+MIRROR_UNKNOWN: Any = object()
+
+
+def mirror_fates_for(fates: list, sequences: list) -> list:
+    """One fate per sequence; an append that reported none leaves each unknown."""
+    return fates if len(fates) == len(sequences) else [MIRROR_UNKNOWN] * len(sequences)
+
+
 async def broadcast_assistant_mirror(
     store: Any, broadcast: Broadcast, source_event_id: int, *, sessions: Any = None,
+    failed: list[dict[str, Any]] | None = None, fate: Any = MIRROR_UNKNOWN,
 ) -> None:
     """Fan out the already-committed canonical projection of one source row.
 
+    The append's `fate` says what it wrote: None, no mirror and no read; an (event
+    id, composite) pair, that row fetched on the feature reader; unknown, a lookup
+    by source there. A known row that cannot be read raises, never "no mirror".
     The mirror row lands on the composite stream without touching the session
-    registry, so it advances that stream's preview here.
+    registry, so it advances that stream's preview here. A batch caller folds a failed row into its report via `failed`.
     """
-    event = await store.assistant_mirror_event_for_source(source_event_id)
+    if fate is None:
+        return
+    if fate is MIRROR_UNKNOWN:
+        event = await store.assistant_mirror_event_for_source(source_event_id)
+    else:
+        event = await store.assistant_mirror_event(fate[0])
+        if event is None:
+            raise LookupError(f"committed mirror {fate[0]} is not readable")
     if event is not None:
-        if sessions is not None:
-            sessions.apply_genuine_activity_event(str(event.get("stream_id") or ""), event)
-        await broadcast({"type": "chat.event", "event": event})
+        try:
+            if sessions is not None:
+                sessions.apply_genuine_activity_event(str(event.get("stream_id") or ""), event)
+            await broadcast({"type": "chat.event", "event": event})
+        except Exception:
+            if failed is None:
+                await report_broadcast_failure(broadcast, [event], "assistant_mirror")
+            else:
+                failed.append(event)
+            raise
+
+
+BROADCAST_FAILED = "chat.broadcast_failed"
+
+
+async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None,
+                                   fates: list | None = None) -> None:
+    """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch.
+
+    `fates`, one per event, name a mirror's composite without a read, so a reader
+    failure still closes it; an unknown fate is looked up by source."""
+    fates = [MIRROR_UNKNOWN] * len(events) if fates is None else fates
+    mirrors = [{"stream_id": fate[1], "daemon_seq": fate[0], "kind": "ASSIST_TEXT"}
+               for fate in fates if fate is not None and fate is not MIRROR_UNKNOWN]
+    cancelled = None
+    try:
+        for event, fate in zip(events, fates) if store is not None else []:
+            if fate is MIRROR_UNKNOWN:
+                mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
+    except Exception as exc:  # noqa: BLE001 - still close the source streams
+        log.warning("mirror lookup failed after broadcast failure site=%s: %s", site, exc)
+    except asyncio.CancelledError as exc:  # Send the close with the streams known so far, then re-raise.
+        cancelled = exc
+    events = events + [m for m in mirrors if m is not None]
+    streams = {str(e.get("stream_id") or ""): e for e in reversed(events)}
+    for stream_id, event in streams.items():
+        log.error("broadcast failed after commit stream=%s daemon_seq=%s kind=%s site=%s",
+                  stream_id, event.get("daemon_seq"), event.get("kind"), site)
+    if streams:
+        await broadcast({"type": BROADCAST_FAILED, "stream_ids": list(streams), "site": site})
+    if cancelled is not None:
+        raise cancelled
 
 
 async def append_ingested_event(
@@ -272,15 +389,19 @@ async def append_ingested_event(
     sessions: Any = None,
     _segments_prepared: bool = False,
     on_incomplete: Callable[[str], None] | None = None,
+    commit_gaps_ms: list[float] | None = None,
+    proof_wake: ProofWake | None = None,
 ) -> int | None:
     """Append one event under its raw identity, stamping durable receipt metadata."""
-    if not _segments_prepared and hasattr(store, "prepare_native_input_events"):
+    if (not _segments_prepared and hasattr(store, "prepare_native_input_events")
+            and is_native_input_event(payload)):
         segments = await store.prepare_native_input_events([payload])
         last = None
         for segment in segments:
             seq = await append_ingested_event(store, broadcast, segment, recent_limit=recent_limit,
                 routing_integrity=routing_integrity, lifecycle=lifecycle, sessions=sessions,
-                _segments_prepared=True, on_incomplete=on_incomplete)
+                _segments_prepared=True, on_incomplete=on_incomplete, commit_gaps_ms=commit_gaps_ms,
+                proof_wake=proof_wake)
             if seq is not None:
                 last = seq
         return last
@@ -289,19 +410,24 @@ async def append_ingested_event(
     corrected = annotate_message_envelope(
         await store.stamp_event_with_send_receipt(payload),
     )
+    fates: list = []
     if lifecycle is None:
         seq = await store.append_session_event(
-            stream_id, corrected, identity=raw_identity, limit=recent_limit,
+            stream_id, corrected, identity=raw_identity, limit=recent_limit, mirror_fates=fates,
         )
+        fate = mirror_fates_for(fates, [seq])[0]
     else:
         sequences = await store.append_session_events_lifecycle_cas([
             {"stream_id": stream_id, "event": corrected, "identity": raw_identity, "lifecycle": lifecycle},
-        ], limit=recent_limit)
+        ], limit=recent_limit, commit_gaps_ms=commit_gaps_ms, mirror_fates=fates)
         if sequences is None or sequences[0] is ENTRY_DROPPED:
             if on_incomplete is not None:
                 on_incomplete("lifecycle_refused")
             return None
-        seq = sequences[0]
+        seq, fate = sequences[0], mirror_fates_for(fates, sequences)[0]
+    if seq is not None and proof_wake is not None:
+        # The commit returned: wake proof waiters before projection can fail.
+        proof_wake.signal(stream_id)
     if routing_integrity is not None:
         try:
             observation = await routing_integrity.observe_claude_event(corrected)
@@ -312,16 +438,20 @@ async def append_ingested_event(
                 on_incomplete("routing_observation")
             log.warning("routing-integrity Claude observation failed sid=%s: %s", stream_id, exc)
     if seq is not None:
-        projected = await store.project_session_events([
-            {**corrected, "daemon_seq": seq},
-        ])
-        if sessions is not None:
-            sessions.apply_genuine_activity_event(
-                stream_id, projected[0],
-                expected_generation=lifecycle["generation"] if lifecycle else None,
-            )
-        await broadcast({"type": "chat.event", "event": projected[0]})
-        await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+        try:
+            projected = await store.project_session_events([
+                {**corrected, "daemon_seq": seq},
+            ])
+            if sessions is not None:
+                sessions.apply_genuine_activity_event(
+                    stream_id, projected[0],
+                    expected_generation=lifecycle["generation"] if lifecycle else None,
+                )
+            await broadcast({"type": "chat.event", "event": projected[0]})
+            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions, fate=fate)
+        except Exception:
+            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store, [fate])
+            raise
     return seq
 
 
@@ -356,6 +486,7 @@ class Ingest:
         self.config = config or IngestConfig()
         self.routing_integrity = routing_integrity
         self.inventory_emitter = inventory_emitter
+        self.hooks = IngestHooks()
         self._streams: dict[str, _StreamIngest] = {}
         self._last_visited_sid: str | None = None
         self._previous_inventory: tuple[str, ...] = ()
@@ -371,10 +502,137 @@ class Ingest:
         self._proof_calls = 0
         self._pass_window_started = monotonic()
         self._pass_durations: list[float] = []
+        self._pass_commit_gaps_ms: list[float] = []
         self._pass_seats: list[int] = []
         self._pass_backoff_skips = 0
         self._pass_idle_skips = 0
         self._pass_proof_calls = 0
+        self.queue_map = QueueMap()
+        self.proof_wake = ProofWake()
+        self._hints: dict[tuple[str, str], float] = {}
+        self._hint_due: dict[tuple[str, str], float] = {}
+        self._hint_waiters: dict[tuple[str, str], int] = {}
+        self._hinted = asyncio.Event()
+
+    @staticmethod
+    def generation_of(row: dict[str, Any]) -> str:
+        return str(row.get("session_generation") or row.get("created_at") or "")
+
+    def hint(self, stream_id: str, generation: str, deadline: float) -> bool:
+        """Ask the ingest task for a priority visit of one stream until
+        `deadline` (monotonic). Records the hint only; the ingest task serves it
+        at its own loop boundary."""
+        key = (stream_id, generation)
+        if key not in self._hints and len(self._hints) >= HINT_CAP:
+            return False
+        self._hints[key] = max(self._hints.get(key, 0.0), deadline)
+        self._hint_due.setdefault(key, 0.0)
+        self._hint_waiters[key] = self._hint_waiters.get(key, 0) + 1
+        self._hinted.set()
+        return True
+
+    def unhint(self, stream_id: str, generation: str) -> None:
+        """A waiter returned: its hint goes when no other waiter holds it."""
+        key = (stream_id, generation)
+        if self._hint_waiters.get(key, 0) > 1:
+            self._hint_waiters[key] -= 1
+        else:
+            self._drop_hint(key)
+
+    def _drop_hint(self, key: tuple[str, str]) -> None:
+        self._hints.pop(key, None)
+        self._hint_due.pop(key, None)
+        self._hint_waiters.pop(key, None)
+
+    async def _wait_turn(self, delay: float) -> bool:
+        """Sleep `delay` (the pass cadence), ended early by a new hint or a due
+        hint step. True when the pass is due; False when hints are."""
+        self._hinted.clear()
+        step = delay
+        if self._hint_due:
+            step = min(delay, max(0.0, min(self._hint_due.values()) - monotonic()))
+        # One bounded await, so a cancel leaves no task behind; it propagates.
+        try:
+            async with asyncio.timeout(step):
+                await self._hinted.wait()
+        except TimeoutError:
+            return step == delay
+        return False
+
+    async def _serve_hints(self) -> None:
+        """Priority visits at a loop boundary: the whole per-stream path, its own
+        charge, never the round-robin cursor or the pass budget."""
+        now = monotonic()
+        served = 0
+        owner = asyncio.current_task()
+        for key in sorted(self._hint_due, key=self._hint_due.__getitem__):
+            if served >= HINT_VISITS_PER_TURN:
+                break
+            if key not in self._hint_due or self._hint_due[key] > now:
+                continue
+            sid, generation = key
+            row = self.sessions.get(sid)
+            if (now >= self._hints[key] or not isinstance(row, dict) or row.get("status") != "open"
+                    or str(row.get("host") or "") != self.local_host
+                    or str(row.get("provider") or "") == "composite"
+                    or self.generation_of(row) != generation):
+                self._drop_hint(key)
+                continue
+            served += 1
+            self._hint_due[key] = now + HINT_STEP_S
+            await self._visit_stream(row, HINT_EVENT_BUDGET, asyncio.get_running_loop().time(), owner)
+
+    async def _visit_stream(self, row, budget, now, owner):
+        """One supervised per-stream visit, shared by full passes and hints.
+        Returns (outcome, appended, wall_ms, timing)."""
+        cfg = self.config
+        sid = row["stream_id"]
+        st = self._streams.setdefault(sid, _StreamIngest())
+        visit_started = monotonic()
+        timing = _VisitTiming(owner=owner)
+        token = request_timing.set(timing)
+        outcome, n = "ingested", 0
+        try:
+            if now < st.next_attempt_monotonic:
+                outcome = "backoff"  # this stream is in its own backoff window
+            elif await self._skip_idle_stream(row, st):
+                outcome = "idle"
+            else:
+                n = await self._ingest_stream(row, st, budget)
+        except Exception as exc:  # noqa: BLE001 - one sick stream never kills the pump
+            outcome = "failed"
+            st.failures += 1
+            back = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** min(st.failures - 1, 1023)))
+            st.next_attempt_monotonic = now + back
+            log.warning("ingest stream failed sid=%s (%d): %s; backing off %.0fs",
+                        sid, st.failures, exc, back)
+        else:
+            if outcome == "ingested":
+                st.failures = 0
+        finally:
+            request_timing.reset(token)
+        return outcome, n, (monotonic() - visit_started) * 1000, timing
+
+    def _take_queue_records(self, sid, st, records, ends) -> None:
+        """Hand each newly read `enqueue` to the queue map before the span's
+        events append, so a waiter sees the queue before the queued echo.
+        Nothing is stored."""
+        if st.queue_key != st.resume_key:
+            st.queue_key, st.queue_offset = st.resume_key, 0
+        added = False
+        for record, end in zip(records, ends):
+            if end <= st.queue_offset:
+                continue  # already handed over on an earlier, capped read
+            st.queue_offset = end
+            if (record.get("type") == "queue-operation" and record.get("operation") == "enqueue"
+                    and isinstance(record.get("content"), str)):
+                stamp = epoch(record.get("timestamp"))  # none or unparseable: not live
+                live = st.replay_complete or (st.first_bind_since is not None and stamp is not None
+                                              and stamp >= st.first_bind_since)
+                self.queue_map.add(sid, record["content"], live=live)
+                added = True
+        if added:
+            self.proof_wake.signal(sid)
 
     def _hold_position(self, sid, st, reason):
         if not st.checkpoint_hold:
@@ -397,6 +655,7 @@ class Ingest:
             if self.routing_integrity is not None:
                 getattr(self.routing_integrity, "_claude_tuples", {}).pop(row["stream_id"], None)
         reason = "missing"
+        saved = None
         try:
             if self.force_full_replay:
                 raise ValueError("forced_full_replay")
@@ -405,7 +664,7 @@ class Ingest:
             loader = getattr(self.store, "load_ingest_position", None)
             if loader is None:
                 raise ValueError("store_unavailable")
-            saved = await loader(row["stream_id"])
+            saved = await loader(row["stream_id"], str(row.get("created_at") or "") or None)
             position, provenance, routing = checkpoint.decode(saved)
             expected = {"stream_id": row["stream_id"], "generation": st.generation,
                         "lifecycle": str(row.get("created_at") or ""), "provider": provider,
@@ -434,7 +693,15 @@ class Ingest:
         except Exception:  # A checkpoint is optional; ordinary intake stays available.
             reason = "unreadable"
         st.resume_reason = reason
-        log.info("ingest_position sid=%s reason=%s offset=%d", row["stream_id"], reason, st.offset)
+        origin = ""
+        if reason == "missing":
+            # Events already durable for this lifecycle mean an earlier frontier was lost
+            # (invalidated, or never saved); none means this is the lifecycle's first intake.
+            prior = saved.get("prior_events") if isinstance(saved, dict) else None
+            origin = " origin=" + {True: "lost_frontier", False: "first_bind"}.get(prior, "unknown")
+        st.first_bind_since = (epoch(str(row.get("created_at") or ""))
+                               if reason == "missing" and prior is False else None)
+        log.info("ingest_position sid=%s reason=%s offset=%d%s", row["stream_id"], reason, st.offset, origin)
 
     async def _finish_position(self, row, st):
         span = st.checkpoint_span
@@ -551,8 +818,8 @@ class Ingest:
         if before.get("_bound") != bound:
             before.clear()
             before["_bound"] = bound
-        native_provenance(provider, consumed, native_session_id=st.session_id or None,
-                          state=before, proof=True)
+        self.hooks.on_span_partly_consumed(provider, consumed, native_session_id=st.session_id or None,
+                                           state=before)
 
     # -- loop --------------------------------------------------------------
 
@@ -564,13 +831,27 @@ class Ingest:
         cfg = self.config
         delay = cfg.interval_s if cfg.first_delay_s is None else cfg.first_delay_s
         failures = 0
+        swept = False
+        next_pass = monotonic() + delay
         while True:
-            try:
-                await asyncio.sleep(delay)
-            except asyncio.CancelledError:
-                raise
+            # Hints are served here, between passes, by this one task. A turn
+            # with no hint is the old sleep(delay).
+            if not await self._wait_turn(delay):
+                await self._serve_hints()
+                delay = max(0.0, next_pass - monotonic())
+                if delay > 0:
+                    continue
             try:
                 await self.run_pass()
+                if not swept:
+                    # Once per boot, after the first pass: input an earlier boot
+                    # already ingested is never replayed to the ingest hook. Its
+                    # failure is not a pass failure, so it never slows ingest.
+                    swept = True
+                    try:
+                        await self.store.reconcile_prior_boot_tells()
+                    except Exception as exc:  # noqa: BLE001 - one attempt per boot
+                        log.warning("prior-boot tell sweep failed; not retried this boot: %s", exc)
                 failures = 0
                 # sleep(0) still yields between bounded round-robin passes.
                 delay = 0 if self._replay_backlog() else cfg.interval_s
@@ -578,8 +859,9 @@ class Ingest:
                 raise
             except Exception as exc:  # noqa: BLE001 - one bad pass never kills the pump
                 failures += 1
-                delay = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** (failures - 1)))
+                delay = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** min(failures - 1, 1023)))
                 log.warning("ingest pass failed (%d): %s; retrying in %.0fs", failures, exc, delay)
+            next_pass = monotonic() + delay
 
     async def run_pass(self) -> int:
         """One bounded ingest pass. Returns the number of events newly appended.
@@ -592,6 +874,7 @@ class Ingest:
         """
         pass_started = monotonic()
         proof_calls_before = self._proof_calls
+        writer_before = self._writer_ops()
         seats = backoff_skips = idle_skips = 0
         cfg = self.config
         rows = [
@@ -607,6 +890,7 @@ class Ingest:
                 stale = self._streams.pop(sid, None)
                 if stale is not None:
                     _close_stream(stale)
+                self.queue_map.forget(sid)
 
         # Scheduling state uses identities, not indices into a mutable registry.
         # If the cursor disappeared, follow its previous cyclic successors to
@@ -630,6 +914,8 @@ class Ingest:
         now = asyncio.get_running_loop().time()
         budget = cfg.max_events_per_pass
         appended = 0
+        visits = []
+        owner = asyncio.current_task()
         for row in rows:
             if budget <= 0:
                 break
@@ -638,27 +924,43 @@ class Ingest:
             # A backoff skip is a visit, not an ingest attempt. It must still
             # advance the frontier, as must zero inserts and handled failures.
             self._last_visited_sid = sid
-            st = self._streams.setdefault(sid, _StreamIngest())
-            if now < st.next_attempt_monotonic:
-                backoff_skips += 1
-                continue  # this stream is in its own backoff window
-            try:
-                if await self._skip_idle_stream(row, st):
-                    idle_skips += 1
-                    continue
-                n = await self._ingest_stream(row, st, budget)
-            except Exception as exc:  # noqa: BLE001 - one sick stream never kills the pump
-                st.failures += 1
-                back = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** (st.failures - 1)))
-                st.next_attempt_monotonic = now + back
-                log.warning("ingest stream failed sid=%s (%d): %s; backing off %.0fs",
-                            sid, st.failures, exc, back)
-            else:
-                st.failures = 0
-                budget -= n
-                appended += n
+            outcome, n, wall_ms, timing = await self._visit_stream(row, budget, now, owner)
+            backoff_skips += outcome == "backoff"
+            idle_skips += outcome == "idle"
+            budget -= n
+            appended += n
+            visits.append((sid, wall_ms, timing))
         finished = monotonic()
-        self._pass_durations.append((finished - pass_started) * 1000)
+        pass_ms = (finished - pass_started) * 1000
+        if pass_ms > 5000:
+            totals = Counter(_VisitTiming().metrics(0))
+            slowest = []
+            for index, (sid, wall_ms, timing) in enumerate(sorted(visits, key=lambda visit: -visit[1])):
+                metrics = timing.metrics(wall_ms)
+                totals.update(metrics)
+                if index < 5:
+                    slowest.append({"stream_id": sid, **{key: round(value, 3) for key, value in metrics.items()}})
+            totals["residual_ms"] += pass_ms - totals["wall_ms"]
+            totals["wall_ms"] = pass_ms
+            # Every writer callback finished during the pass, by exact operation and from
+            # any caller: the work this pass's Store queue waited behind.
+            writer_ops = []
+            for name, (calls, queue_s, execution_s) in self._writer_ops().items():
+                calls_before, queue_before, execution_before = writer_before.get(name, (0, 0.0, 0.0))
+                if calls > calls_before:
+                    writer_ops.append({"name": name, "calls": calls - calls_before,
+                                       "queue_ms": round((queue_s - queue_before) * 1000, 3),
+                                       "execution_ms": round((execution_s - execution_before) * 1000, 3)})
+            writer_ops.sort(key=lambda op: -op["execution_ms"])
+            log.info("ingest_slow_pass %s", json.dumps({
+                "seats": seats, "slowest": slowest,
+                "totals": {key: round(value, 3) for key, value in totals.items()},
+                "replay_bytes_by_seat": {sid: timing.replay_bytes for sid, _, timing in visits if timing.replay_bytes},
+                "writer_ops": writer_ops[:WRITER_OPS_LOGGED],
+                "writer_total": {key: round(sum(op[key] for op in writer_ops), 3)
+                                 for key in ("calls", "queue_ms", "execution_ms")},
+            }, separators=(",", ":")))
+        self._pass_durations.append(pass_ms)
         self._pass_seats.append(seats)
         self._pass_backoff_skips += backoff_skips
         self._pass_idle_skips += idle_skips
@@ -669,6 +971,8 @@ class Ingest:
                 "passes": len(self._pass_durations),
                 "pass_ms_median": median(self._pass_durations),
                 "pass_ms_max": max(self._pass_durations),
+                "transcript_commit_ms_max": max(self._pass_commit_gaps_ms, default=None),
+                "transcript_commit_ms_median": median(self._pass_commit_gaps_ms) if self._pass_commit_gaps_ms else None,
                 "seats_median": median(self._pass_seats),
                 "backoff_skips": self._pass_backoff_skips,
                 "idle_skips": self._pass_idle_skips,
@@ -677,9 +981,13 @@ class Ingest:
             }, separators=(",", ":")))
             self._pass_window_started = finished
             self._pass_durations.clear()
+            self._pass_commit_gaps_ms.clear()
             self._pass_seats.clear()
             self._pass_backoff_skips = self._pass_idle_skips = self._pass_proof_calls = 0
         return appended
+
+    def _writer_ops(self):
+        return dict(getattr(getattr(self.store, "call_diag", None), "ops", None) or {})
 
     # -- per-stream ingest -------------------------------------------------
 
@@ -768,6 +1076,7 @@ class Ingest:
         if st.generation != generation:
             _close_stream(st)
             st.__dict__.update(_StreamIngest(generation=generation).__dict__)
+            self.queue_map.forget(sid)
         binding = row.get("observer_binding")
         if isinstance(binding, dict):
             if await self._provider_root(row, name) is None:
@@ -954,9 +1263,9 @@ class Ingest:
                     return 0
             return 0
 
-        read_to = min(size, st.offset + self.config.max_read_bytes)
         read = await asyncio.to_thread(
-            _read_bound_span, st.path, st.fd, st.offset, read_to
+            _read_line_span, st.path, st.fd, st.offset, size,
+            self.config.max_read_bytes, MAX_LINE_READ_BYTES,
         )
         if read is None:
             _close_stream(st)
@@ -982,11 +1291,16 @@ class Ingest:
                 st.file_id = None
                 return 0
             st.session_id = current_session_id
+        timing = request_timing.get()
+        if isinstance(timing, _VisitTiming) and st.replay_boundary is not None:
+            timing.replay_bytes += min(len(chunk), max(0, st.replay_boundary - st.offset))
         # Consume only up to the last complete line; a partial trailing line is
         # left for the next pass (advance offset by the consumed byte count).
         last_nl = chunk.rfind(b"\n")
         if last_nl < 0:
-            return 0  # no complete line yet
+            if len(chunk) < MAX_LINE_READ_BYTES or st.offset + len(chunk) >= size:
+                return 0  # no complete line yet
+            return await self._drop_overlong_line(row, st, size, chunk)
         consumed = chunk[: last_nl + 1]
         st.checkpoint_span = (st.offset, consumed)
         new_offset = st.offset + len(consumed)
@@ -1039,6 +1353,8 @@ class Ingest:
                     return 0
             records.append(record)
             record_end_offsets.append(cursor)
+        if isinstance(timing, _VisitTiming):
+            timing.records_accepted += len(records)
 
         # Legacy rows can lack an authoritative provider while the existing
         # chat reader infers one from the session name. Keep that chat path;
@@ -1105,7 +1421,8 @@ class Ingest:
                 payloads = normalize_codex_rollout_record(
                     record, host=host, session_name=name, session_id=st.session_id,
                 )
-                payloads = await self.store.prepare_native_input_events(payloads)
+                if any(is_native_input_event(payload) for payload in payloads):
+                    payloads = await self.store.prepare_native_input_events(payloads)
                 if payloads and len(entries) + len(payloads) > budget:
                     # Leave this record and the rest of the span for next pass.
                     capped = True
@@ -1139,9 +1456,10 @@ class Ingest:
                 return 0
             for entry in entries:
                 entry["lifecycle"] = lifecycle
+            fates: list = []
             try:
                 sequences = await self.store.append_session_events_lifecycle_cas(
-                    entries, limit=self.recent_limit,
+                    entries, limit=self.recent_limit, commit_gaps_ms=self._pass_commit_gaps_ms, mirror_fates=fates,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed before broadcast
                 self._hold_position(sid, st, "append_binding_promotion")
@@ -1149,6 +1467,8 @@ class Ingest:
                 return 0
             if sequences is None:
                 return 0
+            if any(seq is not None and seq is not ENTRY_DROPPED for seq in sequences):
+                self.proof_wake.signal(sid)
             if any(seq is ENTRY_DROPPED for seq in sequences):
                 # This local batch is one stream, so a per-entry predicate miss
                 # the lines are re-read once a live pane rebinds the row.
@@ -1160,17 +1480,17 @@ class Ingest:
                     except Exception as exc:  # noqa: BLE001 - existing best-effort observer
                         self._hold_position(sid, st, "routing_observation")
                         log.warning("routing-integrity local observation failed sid=%s: %s", sid, exc)
+            inserted = [
+                {**entry["event"], "daemon_seq": seq}
+                for entry, seq in zip(entries, sequences)
+                if seq is not None
+            ]
+            fates = mirror_fates_for(fates, sequences)
+            inserted_fates = [fate for fate, seq in zip(fates, sequences) if seq is not None]
+            projected_index, mirror_failed = 0, []
             try:
-                inserted = [
-                    {**entry["event"], "daemon_seq": seq}
-                    for entry, seq in zip(entries, sequences)
-                    if seq is not None
-                ]
                 projected = await self.store.project_session_events(inserted)
-                from store_capacity_retry import refresh_projection
-                await refresh_projection(self.store, self.sessions, sid)
-                projected_index = 0
-                for entry, seq in zip(entries, sequences):
+                for entry, seq, fate in zip(entries, sequences, fates):
                     if seq is not None:
                         self.sessions.apply_genuine_activity_event(
                             sid, projected[projected_index], expected_generation=lifecycle["generation"],
@@ -1179,13 +1499,17 @@ class Ingest:
                             "type": "chat.event",
                             "event": projected[projected_index],
                         })
-                        await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions)
+                        await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
+                                                         failed=mirror_failed, fate=fate)
                         projected_index += 1
+                await self.hooks.on_batch_broadcast([sid])
                 if any(seq is not None for seq in sequences) and self.inventory_emitter is not None:
                     await self.inventory_emitter.emit_if_changed()
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
+                await report_broadcast_failure(self.broadcast, inserted[projected_index:] + mirror_failed, "codex_batch",
+                                               self.store, inserted_fates[projected_index:] + [None] * len(mirror_failed))
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)
@@ -1208,6 +1532,7 @@ class Ingest:
             )
         else:
             events = normalize_claude_jsonl_records(records, host=host, session_name=name)
+            self._take_queue_records(sid, st, records, record_end_offsets)
         appended = 0
         capped = False
         for payload in events:
@@ -1228,6 +1553,8 @@ class Ingest:
                 lifecycle=lifecycle,
                 sessions=self.sessions,
                 on_incomplete=lambda reason: self._hold_position(sid, st, reason),
+                commit_gaps_ms=self._pass_commit_gaps_ms,
+                proof_wake=self.proof_wake,
             )
             if seq is not None:
                 appended += 1
@@ -1240,6 +1567,33 @@ class Ingest:
             await self.inventory_emitter.emit_if_changed()
         return appended
 
+    async def _drop_overlong_line(self, row: dict[str, Any], st: _StreamIngest, size: int, chunk: bytes) -> int:
+        """Drop a line past `MAX_LINE_READ_BYTES` exactly as an unparseable record:
+        a malformed usage span with no records, offset past its newline. The
+        checkpoint digest advances over the dropped bytes without holding them."""
+        synced = st.checkpoint_offset == st.offset
+        dropped = await asyncio.to_thread(
+            _line_end, st.fd, st.offset, size, chunk, st.checkpoint_hash.copy() if synced else None,
+        )
+        if dropped is None:
+            return 0  # its newline has not arrived yet
+        end, digest = dropped
+        if row.get("provider") in {"codex", "claude"}:
+            usage = await self.store.record_usage(
+                row, [], native_session_id=st.session_id,
+                collection_host=self.local_host, malformed=True,
+            )
+            if usage is None:
+                return 0
+            self.sessions.apply_durable(row["stream_id"], usage=usage)
+        log.error("ingest_line_dropped sid=%s offset=%d bytes=%d reason=over_line_cap",
+                  row["stream_id"], st.offset, end - st.offset,
+                  extra={"subsystem": "ingest", "stream_id": row["stream_id"]})
+        if synced:
+            st.checkpoint_hash, st.checkpoint_offset = digest, end
+        st.offset = end
+        return 0
+
     async def _provider_root(self, row: dict[str, Any], name: str, *, observation: dict | None = None) -> tuple[str, str] | None:
         started = monotonic()
         inputs = self._idle_proof_inputs(row)
@@ -1249,7 +1603,12 @@ class Ingest:
             # Clear before the call so refusals and raised exceptions both revoke it.
             st.idle_proof_at = None
             st.idle_proof_inputs = None
-        result = await self._prove_provider_root(row, name, observation=observation)
+        try:
+            result = await self._prove_provider_root(row, name, observation=observation)
+        finally:
+            timing = request_timing.get()
+            if isinstance(timing, _VisitTiming):
+                timing.proof_s += monotonic() - started
         if result is not None and st is not None:
             st.idle_proof_at = started
             st.idle_proof_inputs = inputs
@@ -1285,7 +1644,8 @@ class Ingest:
         if observation is not None:
             observation["start"] = canonical_start(record.get("start_id")) if record else ""
         if (not record or record["uid"] != os.getuid()
-                or canonical_start(record["start_id"]) != started
+                or (record.get("birth") != binding["birth"]
+                    if "birth" in binding else canonical_start(record["start_id"]) != started)
                 or not _provider_command_matches(record["command"], str(binding.get("executable") or ""), binding.get("cursor") if row.get("provider") == "cursor" else None)):
             return None
         return pid, canonical_start(record["start_id"])
@@ -1333,8 +1693,12 @@ class Ingest:
         prior_start = canonical_start(binding.get("pane_started_at"))
         if not started or not prior_start:
             return row
-        if binding.get("pane_pid") == pid and started == prior_start:
-            return row  # presentation equality cannot repair another failed predicate
+        birth = record.get("birth")
+        if "birth" in binding and birth is None:
+            return row
+        same_process = birth == binding["birth"] if "birth" in binding else started == prior_start
+        if binding.get("pane_pid") == pid and same_process:
+            return row  # equality cannot repair another failed predicate
         if not isinstance(transcript, dict):
             observation["reason"] = "start_mismatch" if started != prior_start else "proof_unavailable"
             return row  # recorded/first-bind paths cannot seed recovery authority
@@ -1346,8 +1710,8 @@ class Ingest:
             # Claude Code need not keep its transcript open, so there is no
             # writer to census. Only the SAME process may resume its anchored,
             # launch-recorded transcript (a shifted start presentation).
-            if binding.get("pane_pid") != pid:
-                return row
+            if binding.get("pane_pid") != pid or "birth" in binding:
+                return row  # a differing durable birth token cannot use this shortcut
             if (transcript.get("path") != row.get("jsonl_path")
                     or transcript.get("session_id") != row.get("claude_session_id")):
                 observation["reason"] = "foreign_identity"
@@ -1389,12 +1753,14 @@ class Ingest:
         current = await process_record(pid)
         if (not current or current.get("pid") != record.get("pid")
                 or current.get("pid") != int(pid) or current.get("uid") != record.get("uid")
-                or canonical_start(current.get("start_id")) != started
+                or (current.get("birth") != birth if birth is not None
+                    else canonical_start(current.get("start_id")) != started)
                 or not _provider_command_matches(current.get("command", ""), str(binding.get("executable") or ""))):
             return row
         rebound = await self.store.rebind_observer_pane(
             row["stream_id"], generation=str(generation or ""), pane_pid=pid,
             pane_started_at=started, expected=binding,
+            **({"pane_birth": birth} if birth is not None else {}),
         )
         if not rebound:
             observation["reason"] = "cas_changed"
@@ -1467,8 +1833,7 @@ class Ingest:
                                "expected_binding_digest": digest, "stored_pid": binding.get("pane_pid"),
                                "observed_pid": row.get("pane_pid"), "stored_start": canonical_start(binding.get("pane_started_at")),
                                "observed_start": started, "reason": reason})
-            fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
-            ref = await self.alerts.error(fact) if self.alerts is not None else None
+            ref = await self.hooks.on_identity_blocked(episode, reason)
             if ref:
                 st.identity_incident_id = episode
             else:
@@ -1612,6 +1977,48 @@ def _read_bound_span(
         return chunk, consumed_id, path_id
     except OSError:
         return None
+
+
+def _read_line_span(
+    path: str,
+    fd: int,
+    start: int,
+    size: int,
+    window: int,
+    cap: int,
+) -> tuple[bytes, tuple[int, int, int], tuple[int, int, int]] | None:
+    """`_read_bound_span` of one window; only a window cut short of `size` with no
+    newline grows, doubling up to `cap`, so one long line cannot wedge the seat."""
+    end = min(size, start + window)
+    read = _read_bound_span(path, fd, start, end)
+    while read is not None and end < size and window < cap and b"\n" not in read[0]:
+        window = min(cap, window * 2)
+        end = min(size, start + window)
+        more = _read_bound_span(path, fd, start + len(read[0]), end)
+        read = None if more is None else (read[0] + more[0], more[1], more[2])
+    return read
+
+
+def _line_end(fd: int, start: int, size: int, head: bytes, digest: Any) -> tuple[int, Any] | None:
+    """Offset just past the newline ending the line that `head` begins at `start`,
+    with `digest` (when given) advanced over those bytes; None before its newline."""
+    if digest is not None:
+        digest.update(head)
+    pos = start + len(head)
+    try:
+        while pos < size:
+            block = os.pread(fd, min(1024 * 1024, size - pos), pos)
+            if not block:
+                return None
+            newline = block.find(b"\n")
+            if digest is not None:
+                digest.update(block if newline < 0 else block[:newline + 1])
+            if newline >= 0:
+                return pos + newline + 1, digest
+            pos += len(block)
+    except OSError:
+        return None
+    return None
 
 
 def _codex_session_identity_from_fd(fd: int) -> str | None:

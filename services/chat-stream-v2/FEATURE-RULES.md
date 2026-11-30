@@ -1,0 +1,74 @@
+# Rules for daemon features
+
+The chat core is the module list `CORE_MODULES` in [`store_call_diag.py`](store_call_diag.py).
+Every other daemon module is a feature. [`tests/test_feature_rules.py`](tests/test_feature_rules.py)
+holds the tree to its pin, [`tests/fixtures/feature_rules.json`](tests/fixtures/feature_rules.json),
+and each failure prints `file:line · name · FEATURE-RULES.md#section`.
+
+## Reads
+
+Features read on the feature reader, `Store.read_feature`. Callers wait for it; it never
+answers busy and never falls back to the writer, so each read has one path. A read that has
+shown over 250 ms in `store_call_slow` lines passes `slow=True` and runs on the history reader.
+A feature read has a 5 s deadline from submit, which a caller may only shorten; on
+`FeatureReadTimeout` the caller does exactly what it does on a reader error.
+Under a host-transfer actor scope the read first checks the actor's authority on the same
+connection. Use `Store.submit` for every write and for reads that decide an effect inside a write
+transaction, require ordering with a write, or use connection-local state. User-facing advisory
+reads keep `Store.read`.
+Never await a feature read while holding a lock: read before the lock is taken, and the writer
+step under it keeps its own check. A read that must agree with the lock it is taken under stays
+on the writer, is labelled `feature_write`, and is named here: `get_assistant_binding` under the
+assistant binding lock, and the error-alert rebind's notice reads, `notice_rows(writer=True)`,
+under the same lock.
+A feature read callback is synchronous and returns fully materialised results, never a cursor
+or iterator. It manages no transaction and never waits on another read; a read submitted from
+inside the reader's callback, on its thread or bridged to an event loop, raises.
+The pin labels each function that calls `.submit(` as `core`, `feature_write` or
+`feature_read_pending`. A new one fails; a pending one moves its reads to the feature reader.
+
+## Periodic writes
+
+A periodic job writes only after the would-change question says yes. Ask it on the feature
+reader with the same decision functions the writer transaction calls, stopping at the first
+intended write. It answers no, yes or unknown; unknown covers any case it does not model. Yes
+and unknown run the existing writer transaction unchanged, with its own in-transaction checks;
+a reader result is never applied on the writer. Only no skips the writer, and no is never
+cached: each pass asks again. Return when there is no work, before touching files or the
+network. If an input change can wake the job, use that wake instead of polling.
+
+## Chat core and features
+
+Keep new work out of the chat append transaction, so feature latency and failures cannot delay
+or roll back chat appends. Chat core tells features through the commit signal,
+[`CommitWake`](commit_wake.py), or through a hook object assembled at wiring, and never imports
+a feature module, at top level or inside a function. Each feature owns one wake; `wake()` and
+`schedule_at()` run in memory and never await. The feature owns its deadline, idle fallback and
+boot pass, and recovers missed work from durable rows. The pin freezes the core-to-feature
+imports that remain, and the reaction tokens, call shapes by which core still reaches a feature,
+with a residual count per core file.
+
+## Names
+
+Give each feature's Store calls one unique name prefix and add it to `FEATURE_GROUPS` in
+[`store_call_diag.py`](store_call_diag.py), so its cost appears in the hourly `feature_groups`. A call
+from a feature that matches no group counts in the hourly `feature_ungrouped` bucket.
+
+## Derived state
+
+Document how to rebuild derived state: name its source of truth and the rebuild procedure.
+
+## Entry points
+
+Call [`module_paths.install()`](module_paths.py) in every new entry point before its first flat
+import, so modules in domain folders keep their flat import names.
+
+## Changing the pin
+
+A pin changes only by a reviewed edit that shrinks it: delete a writer caller that no longer
+submits, relabel a `feature_read_pending` caller `feature_write` once its reads have moved and it
+still writes or its remaining writer read is named under Reads, delete an import pair that is gone, or lower a residual. Make the change in the tree, then run
+`PYTHONPATH=services/chat-stream-v2 python services/chat-stream-v2/tests/test_feature_rules.py --regenerate`
+from the repository root and review the diff. It keeps each label and the token patterns. A diff
+that adds an entry, raises a residual or changes `CORE_MODULES` is a request to change these
+rules, not a routine edit.

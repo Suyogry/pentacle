@@ -184,12 +184,13 @@ def test_template_update_reruns_admission_and_name_update_does_not(tmp_path) -> 
 
 def test_snapshot_carries_recurring_key_beside_schedules(tmp_path) -> None:
     from server import Server
+    from main import assemble_server
     from test_schedule_transport import AcceptingRegistry, _authenticated_hello
 
     store, sessions, _c, _spawn, surface = harness(tmp_path)
     try:
         rid = create_rule(surface)["recurring_id"]
-        server = Server()
+        server = assemble_server()
         server.window_schedule = surface
         server.operator_credential_registry = AcceptingRegistry()
         websocket = object()
@@ -536,3 +537,12 @@ def test_service_created_rule_template_update_is_not_refused_by_the_create_owner
         assert updated["recurring"]["recurring_id"] == rid
     finally:
         store.stop()
+
+
+def test_scheduler_uses_flat_recurrence_patch():
+    from unittest.mock import patch
+
+    rule = {'every': 'daily', 'at_time': '02:00'}
+    with patch('recurrence.next_occurrence', return_value=OCCURRENCE) as next_occurrence:
+        assert WindowSchedule._next_fire(rule, OCCURRENCE) == OCCURRENCE_ISO
+    next_occurrence.assert_called_once_with(rule, OCCURRENCE)

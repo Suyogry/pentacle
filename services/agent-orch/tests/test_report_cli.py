@@ -1374,7 +1374,8 @@ def test_report_terminate_defaults_msg_id_to_zero(monkeypatch, capsys, tmp_path)
     assert calls["request"]["close_on_ingest"] is True
 
 
-def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("close_result", ["closed", "saved", "unsaved"])
+def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, tmp_path, capsys, close_result):
     calls = {}
 
     async def fake_report_once(config, request, timeout):
@@ -1388,7 +1389,9 @@ def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, 
 
     async def fake_close_once(config, stream_id, **kwargs):
         calls["close"] = {"stream_id": stream_id, **kwargs}
-        return {"type": "close.ok"}
+        if close_result == "closed":
+            return {"type": "close.ok"}
+        return {"type": "close.deferred", "intent_saved": close_result == "saved"}
 
     snapshot = {
         "sessions": [
@@ -1406,8 +1409,12 @@ def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, 
     monkeypatch.setattr(cli, "close_once", fake_close_once)
     monkeypatch.setattr(cli, "fetch_snapshot", lambda _config, **_kwargs: snapshot)
 
-    assert cli.report(_args(terminate=True)) == 0
+    assert cli.report(_args(terminate=True)) == (5 if close_result == "unsaved" else 0)
     assert calls["close"]["stream_id"] == "hostb:codex-x"
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["type"] == "report.ok"
+    notice = "Close saved. The daemon closes this seat when the current turn ends."
+    assert captured.err.splitlines().count(notice) == (1 if close_result == "saved" else 0)
 
 
 def test_report_terminate_refusal_sends_report_without_close_on_ingest(monkeypatch, capsys, tmp_path):
@@ -1645,3 +1652,19 @@ def test_no_findings_marker_passes_cli_and_reaches_payload():
             "next_action": "none"}
     payload, _ = cli._report_payload_from_args(_args(result=json.dumps(body)))
     assert payload["no_findings"] is True and payload["findings"] == []
+
+
+def test_inline_advisor_rule_rejects_client_stamp():
+    rule = {
+        "version": 1, "verdict": "accept", "operator_message_id": "fixture-input", "fd_event_id": "fixture-tell",
+        "path": "docs/reference/assistant_" + "bar" + "t_context.md", "base_revision": "a" * 64, "new_bytes_sha256": "b" * 64,
+        "scope": {"mode": "single", "removed": [], "added": ["c" * 64]},
+    }
+    payload, blob = cli._report_payload_from_args(_args(
+        status="progress", msg_id=0, result=json.dumps({"extras": {"advisor_rule": rule}})))
+    assert payload["extras"]["advisor_rule"] == rule and blob is None
+    rule["advisor_generation"] = "forged-generation"
+    with pytest.raises(SchemaError) as rejected:
+        cli._report_payload_from_args(_args(
+            status="progress", msg_id=0, result=json.dumps({"extras": {"advisor_rule": rule}})))
+    assert rejected.value.code == "advisor_rule_invalid"

@@ -71,6 +71,27 @@ async function pollUntil(read, predicate, timeoutMs, label) {
 
 // ── the scenarios ───────────────────────────────────────────────────────────
 
+async function webDefaultRoutes({ session, report, url, timeoutMs }) {
+  try {
+    await session.send('Page.navigate', { url: new URL('/', url).href });
+    await session.waitFor(`location.pathname === '/' && window.cc && !!document.querySelector('.next-app')`, { timeoutMs });
+    const nextLoaded = await session.eval(`performance.getEntriesByName(location.origin + '/next/bundle.js').length > 0`);
+    report.ok('root runs the new shell and loads its bundle', nextLoaded);
+  } finally {
+    await session.send('Page.navigate', { url });
+    await session.waitFor(`location.pathname === '/legacy/' && window.cc && !!document.querySelector('#session-list')`, { timeoutMs });
+  }
+  const assets = await session.eval(`(async () => {
+    const loaded = ['/bundle.js', '/styles.css'].map(file =>
+      performance.getEntriesByName(location.origin + file).length > 0);
+    const manifest = await fetch(document.querySelector('link[rel="manifest"]').href);
+    const icon = await fetch(document.querySelector('link[rel="icon"]').href);
+    return { loaded, manifest: manifest.status, icon: icon.status };
+  })()`);
+  report.ok('legacy shell loads its script, stylesheet, manifest and icon',
+    assets.loaded.every(Boolean) && assets.manifest === 200 && assets.icon === 200, assets);
+}
+
 // The page installs the bridge and the host-injected config matches HTTP.
 async function transportAndConfig(ctx) {
   const { session, report, cdp, url, timeoutMs } = ctx;
@@ -82,7 +103,7 @@ async function transportAndConfig(ctx) {
   report.ok('the host injected the computed config', injected.hasConfig && !!injected.hostname, injected);
 
   const viaCc = await session.eval('window.cc.getConfig().then(c => ({ appName: c.appName, hostIds: c.hostIds, localHostId: c.localHostId }))', { awaitPromise: true });
-  const viaHttp = await fetch(`${url}api/config`).then((r) => r.json());
+  const viaHttp = await fetch(new URL('/api/config', url)).then((r) => r.json());
   report.ok('getConfig() over the websocket matches GET /api/config',
     viaCc.appName === viaHttp.appName && JSON.stringify(viaCc.hostIds) === JSON.stringify(viaHttp.hostIds),
     { viaCc, viaHttp });
@@ -586,6 +607,7 @@ const SCENARIOS = [
   ['default-pane-assistant', defaultPaneAssistant],
   ['transport-and-config', transportAndConfig],
   ['branding', branding],
+  ['web-default-routes', webDefaultRoutes],
   ['provider-visibility', providerVisibility],
   // Opens and closes its own foreign-origin targets; the served page is untouched.
   ['cross-origin-boundary', crossOriginBoundary],
@@ -620,6 +642,8 @@ const SCENARIOS = [
   ['web-voice-answers', webVoiceAnswers],
   ['web-dashboards-revamp', webDashboardsRevamp],
   ['dashboard_catalog', dashboardCatalog],
+  ['model-library-publish', require('./model_library_scenario.cjs').modelLibraryPublish],
+  ['model-library-picture', require('./model_library_scenario.cjs').modelLibraryPicture],
   ['design-gallery', require('./design_gallery_scenario.cjs').designGallery],
   // Reloads the page at both ends and injects only the frozen lane wire fixture; runs before closed-chat-slot.
   ['web-work-lanes', webWorkLanes],
@@ -632,8 +656,38 @@ const SCENARIOS = [
   ['composer-draft-per-chat', composerDraftPerChat],
   ['composer-draft-pending-send', composerDraftPendingSend],
   ['composer-draft-retire', composerDraftRetire],
+  ...require('./next_design_scenarios.cjs'),
+  ...require('./next_picture_scenarios.cjs'),
+  ['next-melody', require('./next_scenarios').melody],
+  ['next-settings-width', require('./next_settings_scenarios').width],
+  ['next-settings-mic', require('./next_settings_scenarios').mic],
+  ['next-settings-scrollbars', require('./next_settings_scenarios').scrollbars],
+  ['next-settings-phone', require('./next_settings_scenarios').phone],
+  ['next-chats-switch', require('./next_chat_tools_scenarios').switching],
+  ['next-chats-head', require('./next_chat_tools_scenarios').head],
+  ['next-chats-rename', require('./next_chat_tools_scenarios').renaming],
+  ['next-chats-delete', require('./next_chat_tools_scenarios').deleting],
+  ['next-chat-header-tools', require('./next_chat_tools_scenarios').headerTools],
+  ['next-chat-header-cover', require('./next_chat_tools_scenarios').headerCover],
+  ['next-chat-header-snapshot', require('./next_chat_tools_scenarios').headerSnapshot],
+  ['next-chat-header-bare-snapshot', require('./next_chat_tools_scenarios').headerBareSnapshot],
+  ['next-chats-unread', require('./next_chat_tools_scenarios').unread],
+  ['next-chats-working', require('./next_chat_tools_scenarios').work],
+  ['next-chats-send', require('./next_chat_tools_scenarios').sendStatus],
+  ['next-send-delivery', require('./next_chat_tools_scenarios').sendDelivery],
+  ['next-chats-phone', require('./next_chat_tools_scenarios').phone],
+  ['next-fluid-rail', require('./next_scenarios').fluidRail],
+  ['next-fluid-assistant-switch', require('./next_scenarios').fluidBartSwitch],
+  ['next-fluid-two-chats', require('./next_scenarios').fluidTwoChats],
+  ['next-fluid-move', require('./next_scenarios').fluidMove],
+  ['next-fluid-sides', require('./next_scenarios').fluidSides],
+  ['next-fluid-boundaries', require('./next_scenarios').fluidBoundaries],
+  ['next-fluid-phone', require('./next_scenarios').fluidPhone],
   ['next-home-rail', require('./next_scenarios').homeRail],
+  ['next-shell-bridge', require('./next_shell_bridge_scenario').nextShellBridge],
   ['next-chat-card', require('./next_scenarios').chatCard],
+  ['next-attachment-thumbnail', require('./next_scenarios').attachmentThumbnail],
+  ['next-lanes-fixed-width', require('./next_scenarios').fixedLanesWidth],
   ['next-composer', require('./next_scenarios').composer],
   ['next-voice', require('./next_scenarios').voice],
   ['next-terminal-status', require('./next_scenarios').terminalStatus],
@@ -643,6 +697,7 @@ const SCENARIOS = [
   ['next-lanes-questions', require('./next_scenarios').lanesQuestions],
   ['next-lanes-root', require('./next_lanes_scenarios').nextLanesRoot],
   ['next-lanes-drill', require('./next_lanes_scenarios').nextLanesDrill],
+  ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
   ['next-questions-list', require('./next_lanes_scenarios').nextQuestionsList],
   ['next-question-answer', require('./next_lanes_scenarios').nextQuestionAnswer],
   ['next-question-uncertain', require('./next_lanes_scenarios').nextQuestionUncertain],
@@ -653,6 +708,9 @@ const SCENARIOS = [
   ['next-scroll-focus', require('./next_scenarios').scrollAndFocus],
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['closed-chat-slot', closedChatSlot],
+  // Forge owns additional Chrome processes for its renderer and publisher.
+  // Run those fixtures after the shared workspace's frame-timing checks.
+  ...require('./next_forge_scenarios.cjs'),
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.
   ['reliability-viewport-fixture', require('./reliability_fixtures').viewportReliability],

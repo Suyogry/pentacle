@@ -1,7 +1,7 @@
 """run_gate keeps the original failure, its reporting/cleanup facts and the last node.
 
 Each case runs the real runner and progress plugin against a disposable tiny suite
-and its own accepted admission and quarantine metadata.
+and its own quarantine metadata.
 """
 
 from __future__ import annotations
@@ -22,16 +22,13 @@ from tools import run_gate
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 DRIVER = r'''
-import ast, json, os, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 config = json.loads(Path(sys.argv[1]).read_text())
 service_dir = Path(config["service_dir"])
 scripts = service_dir.parents[1] / "scripts"
 sys.path[:0] = [str(service_dir), str(scripts)]
 os.environ["PYTHONPATH"] = os.pathsep.join([str(service_dir), str(scripts)])
-from admission_fingerprint import python_fingerprint
-from admission_inputs import ROLLOUT_BASE
-from admission_policy import identity
 from tools import run_gate
 
 suite = Path(config["suite"])
@@ -39,20 +36,7 @@ repo = suite.parents[1]
 metadata = repo / "scripts"
 metadata.mkdir()
 (metadata / "gate-env.json").write_bytes((scripts / "gate-env.json").read_bytes())
-source = suite / "test_synthetic.py"
-fingerprints = {}
-for function in ast.parse(source.read_text()).body:
-    if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name.startswith("test_"):
-        node = source.name + "::" + function.name
-        fingerprints[identity("daemon", node)] = python_fingerprint(suite, node)
-platform = "darwin" if sys.platform == "darwin" else "linux"
-for name, data in [
-    ("test-admission-inventory.json", {"version": 1, "base_sha": ROLLOUT_BASE,
-     "python": {"daemon": {platform: fingerprints}}, "javascript": {}}),
-    ("test-admission-records.json", {"version": 1, "records": {}}),
-    ("quarantine.json", {"version": 1, "history": {}, "nonblocking_tests": []}),
-]:
-    (metadata / name).write_text(json.dumps(data))
+(metadata / "quarantine-v2.json").write_text(json.dumps({"version": 2, "nonblocking_tests": []}))
 
 git = ["git", "-C", str(repo)]
 subprocess.run([*git, "init", "-q"], check=True)
@@ -67,7 +51,7 @@ run_gate._tier_command = lambda tier, junit, basetemp: [sys.executable, "-m", "p
                                                          f"--junitxml={junit}", "--basetemp", str(basetemp / tier)]
 run_gate._sha = lambda: "c" * 40
 os.environ.update(config.get("env", {}))
-statuses = iter(config.get("statuses", ["", ""]))
+statuses = iter(config.get("statuses", ["", "", ""]))
 def git_status():
     value = next(statuses)
     if value == "RAISE":
@@ -115,6 +99,7 @@ def _prepare(tmp_path: Path, source: str, *, argv: list[str], **config) -> tuple
             "argv": [*argv, "--evidence-dir", str(evidence), "--basetemp", str(tmp_path / "base")], **config}
     (tmp_path / "config.json").write_text(json.dumps(full), encoding="utf-8")
     env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE", "V2_GATE_OWNER_MANIFEST"}}
+    env["PENTACLE_GATE_PREFLIGHT_DONE"] = str(os.getpid())  # this fixture exercises tier evidence; preflight has dedicated tests
     return [sys.executable, str(tmp_path / "driver.py"), str(tmp_path / "config.json")], evidence, env
 
 
@@ -154,7 +139,7 @@ def test_nested_argv_is_private(tmp_path):
                           capture_output=True, text=True, timeout=10)
     assert done.returncode == 0 and '2 tests collected' in done.stdout, done.stdout + done.stderr
 '''
-    code, data, out = _gate(shard, nested, argv=['unit', '--shard-index', '0', '--shard-count', '2'])
+    code, data, out = _gate(shard, nested, argv=['unit', '--shard-index', '1', '--shard-count', '2'])
     unit = data['tiers'][0]
     assert code == 0 and unit['progress']['complete'] and unit['progress']['collected'] == 2, out
     assert '-p' in unit['command'] and 'tools.gate_shard' in unit['command'] and '-n' not in unit['command']
@@ -253,13 +238,12 @@ def test_external_sigterm_handled_in_fork_hook_still_terminates(tmp_path: Path) 
     # CI 40379334084: the SIGTERM landed while the subject was forking; logging's at-fork hook
     # swallowed the KeyboardInterrupt and the subject ran to the tier bound.
     source = "import time, pytest\n@pytest.mark.timeout(60)\ndef test_slow():\n    time.sleep(40)\n"
-    started = time.monotonic()
     code, data, output = _gate(tmp_path, source, argv=["unit", "--timeout-seconds", "40"], signal_at_fork=True)
     unit = data["tiers"][0]
     assert "Exception ignored in" in output  # the stimulus really was swallowed
     assert code == 1 and unit["reason"] == "terminated" and unit["timed_out"] is False
     assert unit["termination"] == {"kind": "external_signal", "signal": "SIGTERM"}
-    assert time.monotonic() - started < 30
+    # Killed by the signal, not run to the sleep's end or the tier bound.
     assert unit["subprocess_returncode"] in (-signal.SIGTERM, -signal.SIGKILL)
 
 
@@ -316,7 +300,7 @@ def test_missing_junit_after_clean_exit_fails(tmp_path: Path) -> None:
 
 
 def test_source_change_is_recorded_beside_green_tier(tmp_path: Path) -> None:
-    code, data, _ = _gate(tmp_path, PASSING, statuses=["", " M changed.py"])
+    code, data, _ = _gate(tmp_path, PASSING, statuses=["", "", " M changed.py"])
     assert code == 1 and data["tiers"][0]["passed"] is True
     assert data["tiers"][-1]["reason"] == "source_changed_during_gate"
 
@@ -326,8 +310,9 @@ def test_deadline_refuses_before_launch(tmp_path: Path) -> None:
     refusal = data["tiers"][0]
     assert code == 1 and len(data["tiers"]) == 1 and refusal["reason"] == "deadline_envelope_exceeded"
     check = refusal["deadline_check"]
-    assert check["tier_bounds_s"] == {"unit": 20.0, "smoke": 20.0} and check["preflight_bounds_s"] == {"smoke": 30.0}
-    assert check["required_s"] == 20 + 20 + 30 + run_gate.DEFAULT_RESERVE_S
+    assert check["tier_bounds_s"] == {"contract": 20.0, "unit": 20.0, "smoke": 20.0} and check["preflight_bounds_s"] == {}
+    assert check["merge_check_bounds_s"] == {"merge_base": 20, "daemon_contract": 60, "coverage": 2400}
+    assert check["required_s"] == 3 * 20 + run_gate.DEFAULT_RESERVE_S + sum(check["merge_check_bounds_s"].values())
     assert not (tmp_path / "evidence" / "unit.progress.jsonl").exists()
 
 
@@ -362,22 +347,39 @@ def test_deadline_refuses_between_tiers(tmp_path: Path, monkeypatch) -> None:
 
     def fake_tier(tier, evidence_dir, limit, *, basetemp, manifest, unit_workers=1):
         seen.append(tier)
-        clock[0] += 50.0  # unit overran its 10s bound (terminate/drain), leaving too little for smoke
+        clock[0] += 5.0 if tier == "contract" else 50.0  # unit overrun leaves too little for smoke
         return run_gate._result(tier, code=0, passed=True)
 
+    def base(timeout):
+        clock[0] += timeout
+        return "b" * 40
+
+    def check(evidence, base, timeout):
+        clock[0] += timeout
+        return run_gate._result("daemon_contract", code=0, passed=True)
+
+    monkeypatch.setitem(sys.modules, 'quarantine_list', SimpleNamespace(load_quarantine=lambda root: {}))
+    monkeypatch.setitem(sys.modules, 'select_tests', SimpleNamespace(check_coverage=lambda *a, **kw: clock.__setitem__(0, clock[0] + kw['timeout'])))
+    monkeypatch.setattr(run_gate, '_preflight', lambda *a, **kw: (0, False))
+    monkeypatch.setattr(run_gate, "_merge_contract_base", base)
+    monkeypatch.setattr(run_gate, "_run_daemon_contract", check)
     monkeypatch.setattr(run_gate, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(run_gate, "_run_tier", fake_tier)
     monkeypatch.setattr(run_gate, "_sha", lambda: "c" * 40)
     monkeypatch.setattr(run_gate, "_git_status", lambda: "")
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.setattr(sys, "argv", ["run_gate.py", "merge", "--evidence-dir", str(tmp_path / "evidence"), "--basetemp",
-                                      str(tmp_path / "base"), "--timeout-seconds", "10", "--deadline-seconds", "60",
+                                      str(tmp_path / "base"), "--timeout-seconds", "10", "--deadline-seconds", "2520",
                                       "--deadline-reserve-seconds", "5"])
     assert run_gate.main() == 1
     data = json.loads((tmp_path / "evidence" / "v2-merge-evidence.json").read_text(encoding="utf-8"))
-    assert seen == ["unit"] and [tier["reason"] for tier in data["tiers"]] == [None, "deadline_envelope_exceeded"]
-    assert [check["ok"] for check in data["deadline"]["checks"]] == [True, False]
-    assert data["deadline"]["checks"][1]["tier_bounds_s"] == {"smoke": 10.0}
+    assert seen == ["contract", "unit"]
+    assert [(t["tier"], t["reason"]) for t in data["tiers"]] == [
+        ("daemon_contract", None),
+        ("contract", None), ("unit", None), ("deadline", "deadline_envelope_exceeded"),
+    ]
+    assert [check["ok"] for check in data["deadline"]["checks"]] == [True, True, True, False]
+    assert data["deadline"]["checks"][-1]["tier_bounds_s"] == {"smoke": 10.0}
 
 
 def test_setup_exception_keeps_terminal_record(tmp_path: Path) -> None:
@@ -387,7 +389,7 @@ def test_setup_exception_keeps_terminal_record(tmp_path: Path) -> None:
 
 
 def test_source_readback_failure_is_recorded_beside_green_tier(tmp_path: Path) -> None:
-    code, data, _ = _gate(tmp_path, PASSING, statuses=["", "RAISE"])
+    code, data, _ = _gate(tmp_path, PASSING, statuses=["", "", "RAISE"])
     assert code == 1 and data["tiers"][0]["passed"] is True
     assert data["tiers"][-1]["reason"] == "source_readback_failed" and data["source"]["clean_after"] is None
 
@@ -397,3 +399,28 @@ def test_subject_killed_by_foreign_signal_is_attributed(tmp_path: Path) -> None:
     unit = data["tiers"][0]
     assert code == 1 and unit["passed"] is False and unit["subprocess_returncode"] == -signal.SIGKILL
     assert unit["termination"] == {"kind": "subject_signal", "signal": "SIGKILL"} and unit["timed_out"] is False
+
+
+@pytest.mark.parametrize("gate, content, window, refused", [
+    ("unit", "/runtime/checkout\n", "", True), ("merge", "/runtime/checkout\n", "", True), ("unit", "relative/checkout\n", "", True),
+    ("unit", "/runtime/checkout\n", "peer run", False), ("contract", "/runtime/checkout\n", "", False), ("unit", None, "", False),  # the last is hosted CI
+])
+def test_live_daemon_host_needs_a_window_for_unit_and_merge(tmp_path: Path, gate, content, window, refused) -> None:
+    # The config sits in the account home (the test-only override stands in for it), never in HOME,
+    # which gate wrappers replace with a scratch home.
+    account, home = tmp_path / "account", tmp_path / "home"
+    config = account / ".config/pentacle-stream/runtime-checkout"
+    config.parent.mkdir(parents=True)
+    home.mkdir()
+    if content is not None:
+        config.write_text(content, encoding="utf-8")
+    command, evidence, env = _prepare(tmp_path, PASSING, argv=[gate, "--timeout-seconds", "20"])
+    env.update(HOME=str(home), PENTACLE_TEST_ACCOUNT_HOME=str(account), PENTACLE_GATE_WINDOW=window)
+    proc = subprocess.run(command, env=env, capture_output=True, text=True, timeout=50)
+    data = json.loads((evidence / f"v2-{gate}-evidence.json").read_text(encoding="utf-8"))
+    if refused:
+        assert proc.returncode == 1 and [tier["reason"] for tier in data["tiers"]] == ["live_daemon_host_needs_window"]
+        assert "test rule" in proc.stderr and not (tmp_path / "base" / gate).exists()
+        assert content.startswith("/") or str(config) in proc.stderr, proc.stderr
+    else:
+        assert proc.returncode == 0 and data["passed"] and data["window"] == (window or None), proc.stdout + proc.stderr

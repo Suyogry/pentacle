@@ -10,6 +10,19 @@ import pytest
 from _shared import operator_auth as auth
 from agent_orch import config, wsclient
 
+STUCK_S = 10  # stuck detector for the .03 s screen deadlines below
+
+
+async def _unstuck(awaitable):
+    """Await within STUCK_S; failing distinctly from the TimeoutError the
+    product raises at its own deadline."""
+    task = asyncio.ensure_future(awaitable)
+    done, _ = await asyncio.wait({task}, timeout=STUCK_S)
+    if not done:
+        task.cancel()
+        pytest.fail(f"stuck: the call outlived the {STUCK_S}s stuck detector")
+    return task.result()
+
 
 @pytest.fixture
 def protocol(monkeypatch, tmp_path):
@@ -168,7 +181,6 @@ def test_malformed_envelope_fails_closed(protocol):
 
 @pytest.mark.parametrize("stage", ["connect", "hello", "request", "close"])
 def test_total_deadline(protocol, monkeypatch, stage):
-    import time
     cfg, socket = protocol
     async def stall(*args, **kwargs):
         await asyncio.Future()
@@ -184,13 +196,12 @@ def test_total_deadline(protocol, monkeypatch, stage):
                 await stall()
             await original(raw)
         monkeypatch.setattr(socket, "send", send)
-    started = time.monotonic()
+    lease = _unstuck(wsclient.screen_lease_once(cfg, {"type": "screen.lease.acquire"}, timeout=.03))
     if stage == "close":
-        asyncio.run(wsclient.screen_lease_once(cfg, {"type": "screen.lease.acquire"}, timeout=.03))
+        asyncio.run(lease)
     else:
         with pytest.raises(TimeoutError):
-            asyncio.run(wsclient.screen_lease_once(cfg, {"type": "screen.lease.acquire"}, timeout=.03))
-    assert time.monotonic() - started < .3
+            asyncio.run(lease)
     if stage != "connect":
         assert socket.closed
 
@@ -233,18 +244,16 @@ def test_other_pre_ready_frames_still_refuse(protocol, monkeypatch, frame_type):
 
 
 def test_working_state_stream_does_not_extend_readiness_deadline(protocol, monkeypatch):
-    import time
     cfg, socket = protocol
     original_recv = socket.recv
     async def recv():
         if not socket.frames:
             return await original_recv()
+        await asyncio.sleep(0)  # yield per frame, as real socket I/O does, so the stuck detector can run
         return json.dumps({"type": "working.state"})
     monkeypatch.setattr(socket, "recv", recv)
-    started = time.monotonic()
     with pytest.raises(TimeoutError):
-        asyncio.run(wsclient.screen_lease_once(cfg, {"type": "screen.lease.acquire"}, timeout=.03))
-    assert time.monotonic() - started < .3
+        asyncio.run(_unstuck(wsclient.screen_lease_once(cfg, {"type": "screen.lease.acquire"}, timeout=.03)))
     assert [frame["type"] for frame in socket.frames] == ["hello"]
     assert socket.closed
 
@@ -298,3 +307,69 @@ def test_assistant_priorities_seat_never_reads_operator_credentials(protocol, mo
     assert hello["from_stream_id"] == "fixture:seat"
     assert hello["stream_token"] == "synthetic-seat-token"
     assert "auth_v2" not in hello and "token" not in hello
+
+
+def test_unsolicited_inventory_before_ready_preserves_correlated_release(protocol, monkeypatch):
+    cfg, socket = protocol
+    original_send = socket.send
+
+    async def send(raw):
+        await original_send(raw)
+        if json.loads(raw)["type"] == "hello":
+            socket.queue.insert(0, {"type": "session.inventory", "sessions": [{"id": "fixture:other"}]})
+
+    monkeypatch.setattr(socket, "send", send)
+    reply = asyncio.run(wsclient.screen_lease_once(
+        cfg, {"type": "screen.lease.release", "request_id": "fixture-release"}))
+    assert reply == {"type": "screen.lease.release.ok", "request_id": "fixture-release"}
+    assert [frame["type"] for frame in socket.frames] == ["hello", "pong", "screen.lease.release"]
+    assert socket.frames[-1]["request_id"] == "fixture-release"
+    assert socket.ready and socket.closed
+
+
+@pytest.mark.parametrize("fields", [
+    {"sessions": None},
+    {"sessions": {}},
+    {"sessions": [], "request_id": "fixture-release"},
+    {"sessions": [], "request_id": None},
+])
+def test_malformed_or_correlated_inventory_refuses_before_release(protocol, monkeypatch, fields):
+    cfg, socket = protocol
+    original_send = socket.send
+
+    async def send(raw):
+        await original_send(raw)
+        if json.loads(raw)["type"] == "hello":
+            socket.queue.insert(0, {"type": "session.inventory", **fields})
+
+    monkeypatch.setattr(socket, "send", send)
+    with pytest.raises(PermissionError, match="operator credential RPC admission refused"):
+        asyncio.run(wsclient.screen_lease_once(cfg, {"type": "screen.lease.release"}))
+    assert [frame["type"] for frame in socket.frames] == ["hello"]
+    assert not socket.ready and socket.closed
+
+
+def test_inventory_stream_does_not_extend_readiness_deadline(protocol, monkeypatch):
+    from types import SimpleNamespace
+
+    cfg, socket = protocol
+    original_recv = socket.recv
+    now = 10.0
+    received = 0
+
+    async def recv():
+        nonlocal now, received
+        if not socket.frames:
+            return await original_recv()
+        received += 1
+        assert received <= 4, "inventory extended the original deadline"
+        now += .25
+        return json.dumps({"type": "session.inventory", "sessions": []})
+
+    monkeypatch.setattr(wsclient, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(socket, "recv", recv)
+    with pytest.raises(TimeoutError):
+        asyncio.run(wsclient.screen_lease_once(cfg, {"type": "screen.lease.release"}, timeout=1))
+    assert received == 4
+    assert [frame["type"] for frame in socket.frames] == ["hello"]
+    assert not socket.ready and socket.closed

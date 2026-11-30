@@ -36,6 +36,8 @@ import shlex
 import shutil
 import uuid
 import hashlib
+import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -45,18 +47,23 @@ from dataclasses import dataclass, replace
 #: through `agent-orch prompt ask`, not AskUserQuestion).
 CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion"
 
-#: Keep orchestrated Codex seats non-blocking while preserving Codex's
-#: workspace sandbox and external approval review. Full approval/sandbox bypass
-#: is not acceptable on managed developer machines.
-CODEX_REQUIRED_FLAGS = ("--approve-for-me", "--no-alt-screen")
-CODEX_STARTUP_CONFIG = (
-    "check_for_update_on_startup=false",
-    # agent-orch is a loopback RPC client. Keep the workspace-write filesystem
-    # sandbox, but let spawned seats reach their local daemon without requiring
-    # every model turn to rediscover the escalation fallback.
-    "sandbox_workspace_write.network_access=true",
-)
+#: Orchestrated Codex seats run with approvals and the sandbox fully bypassed
+#: (operator order 2026-11-29). The CLI flag outranks a retained config.toml
+#: `sandbox_mode`/`approval_policy`; managed Codex requirements can still refuse
+#: it at boot.
+CODEX_REQUIRED_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen")
+CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false",)
 CODEX_DISABLED_FEATURES = ("plugins",)
+
+#: Managed Claude seats only: refuse searches rooted at / or home, which have
+#: stalled the daemon. A hook error or a timeout lets the command run.
+#: A missing script (moved checkout, rollback) exits 1, which never blocks.
+_SEARCH_ROOT_GUARD = shlex.quote(str(Path(__file__).resolve().with_name("tools") / "search_root_guard.py"))
+CLAUDE_SEAT_SETTINGS = json.dumps({
+    "forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False,
+    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command":
+        f"test -f {_SEARCH_ROOT_GUARD} && exec {shlex.quote(sys.executable)} -I {_SEARCH_ROOT_GUARD}"}]}]},
+}, separators=(",", ":"))
 
 #: Operator-question policy injected as a launch-level developer_instructions
 #: override (ranks above AGENTS.md). The portable public default routes operator
@@ -70,9 +77,7 @@ CODEX_OPERATOR_QUESTION_INSTRUCTION = (
     "prose question and ending your turn, and never via a native approval or "
     "request_user_input surface. When you need operator input, run agent-orch "
     "prompt ask (asynchronous and durable) then continue or report; if that is "
-    "impossible, report blocked to your lead. If an agent-orch command is blocked "
-    "because the workspace sandbox denies its loopback connection, retry only that "
-    "agent-orch command with require_escalated. Do not stop your turn waiting for an "
+    "impossible, report blocked to your lead. Do not stop your turn waiting for an "
     "operator reply in the pane."
 )
 
@@ -443,7 +448,7 @@ def _claude_command(
     *, launch_model: str | None, launch_effort: str | None,
     operator_facing: bool = False,
     resume: bool = False,
-    resume_cwd: str | None = None,
+    launch_cwd: str | None = None,
 ) -> str:
     """The claude launch shell command (v1 session.py:1417). `launch_model`/
     `launch_effort` are the flags v1 passes ONLY when the client explicitly asked
@@ -458,7 +463,7 @@ def _claude_command(
     )
     identity_flag = "--resume" if resume else "--session-id"
     return (
-        f"cd {shlex.quote(resume_cwd or machine.cwd)} && "
+        f"cd {shlex.quote(launch_cwd or machine.cwd)} && "
         f"{agent_orch_path_export(machine, provider_bin=claude_bin)}"
         f"{stream_env_assignments(machine, tmux_session, stream_token_file)} "
         f"exec {shlex.quote(claude_bin)} "
@@ -518,6 +523,7 @@ def _codex_command(
     operator_facing: bool = False,
     initial_prompt_file: str | None = None,
     launch_cwd: str | None = None,
+    resume_session_id: str | None = None,
 ) -> str:
     """The codex launch shell command (v1 codex_provider.py:_codex_launch_prefix).
 
@@ -578,6 +584,8 @@ def _codex_command(
     )
     merged = "\n\n".join(merged_parts)
     args.extend(["-c", f"developer_instructions={merged}"])
+    if resume_session_id is not None:
+        args.extend(["resume", resume_session_id])
     argv = " ".join(shlex.quote(part) for part in [executable, *args])
     env_prefix = f"{stream_env_assignments(machine, tmux_session, stream_token_file)} "
     if initial_prompt_file:
@@ -678,7 +686,7 @@ def build_launch(
             # authentication helpers cannot override the selected subscription.
             marker = f"exec {shlex.quote(_resolve_local_executable(account_binding.executable))} "
             plan = replace(plan, command=plan.command.replace(marker, marker +
-                "--setting-sources user --settings " + shlex.quote('{"forceLoginMethod":"claudeai","apiKeyHelper":"","autoMemoryEnabled":false}') + " ", 1))
+                "--setting-sources user --settings " + shlex.quote(CLAUDE_SEAT_SETTINGS) + " ", 1))
         # The target shell expands only allowlisted names, then execs a clean
         # non-login shell. API/WIF/cloud/token/endpoint overrides cannot leak in.
         passthrough = " ".join(f'{key}="${{{key}-}}"' for key in sorted(ENV_ALLOWLIST - {"PENTACLE_AUTH_CLAUDE_BIN"}))
@@ -693,17 +701,23 @@ def build_launch(
     stream_token_file = stream_token_file_for(machine, tmux_session)
     if provider == "claude":
         session_id = resume_session_id or str(uuid.uuid4())
+        if cwd and not resume_cwd and not machine.resolve_cwd_locally:
+            cwd = None
+        elif cwd and not resume_cwd and not Path(cwd).resolve().is_relative_to(Path(machine.cwd).resolve()):
+            logging.getLogger(__name__).warning("Ignoring Claude cwd %s: folder trust is not established", cwd)
+            cwd = None
+        effective_cwd = resume_cwd or cwd or machine.cwd
         command = _claude_command(
             machine, tmux_session, session_id, stream_token_file,
             launch_model=launch_model, launch_effort=launch_effort,
             operator_facing=operator_facing,
             resume=resume_session_id is not None,
-            resume_cwd=resume_cwd,
+            launch_cwd=effective_cwd,
         )
         jsonl_path = (
             resume_jsonl_path
             if resume_session_id is not None and resume_jsonl_path
-            else jsonl_path_for(machine, machine.cwd, session_id)
+            else jsonl_path_for(machine, effective_cwd, session_id)
         )
         return LaunchPlan(
             command=command,
@@ -713,14 +727,13 @@ def build_launch(
             stream_token_file=stream_token_file,
         )
     if provider == "codex":
-        if resume_session_id is not None:
-            raise ValueError("resume_unsupported_provider: codex")
         command = _codex_command(
             machine, tmux_session, stream_token_file,
             launch_model=launch_model, launch_effort=launch_effort,
             operator_facing=operator_facing,
             initial_prompt_file=initial_prompt_file,
-            launch_cwd=cwd,
+            launch_cwd=resume_cwd or cwd,
+            resume_session_id=resume_session_id,
         )
         return LaunchPlan(
             command=command,

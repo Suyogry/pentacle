@@ -20,6 +20,7 @@ import spawnctl as spawnctl_mod  # noqa: E402
 import store as store_mod  # noqa: E402
 from inventory import InventoryEmitter  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -120,7 +121,7 @@ def test_delivery_failure_leaves_no_open_row(monkeypatch: pytest.MonkeyPatch) ->
         store.start()
         try:
             tmux = BootReadyTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             terminal_frames = []
 
             async def capture_terminal(frame):
@@ -172,7 +173,7 @@ def test_delivery_proof_failure_leaves_the_owned_live_pane_indeterminate(
         store.start()
         try:
             tmux = IdentityMatchedBootReadyTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             reply = await ctl.spawn(_spawn_msg(), HOST)
             row = await store.fetch_session(HOST, NAME)
@@ -218,7 +219,7 @@ def test_attested_codex_proof_failure_without_identity_is_owned_and_indeterminat
         store.start()
         try:
             tmux = AttestedUnknownIdentityTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
 
             async def _resolve_launch(_msg, _host, _name):
@@ -289,7 +290,7 @@ def test_post_open_failure_closes_the_orphan_row(monkeypatch: pytest.MonkeyPatch
         store.start()
         try:
             tmux = BootReadyTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             # No brief: boot succeeds, the row is opened, then the outcome write
             # raises — exercising the post-`sessions.open` failure window.
             msg = {"objective": "Exercise the existing spawn contract", "command": "run", "session_name": NAME, "request_id": "r2"}
@@ -347,7 +348,7 @@ def test_spawn_cleanup_close_is_generation_fenced(monkeypatch: pytest.MonkeyPatc
         holder["store"] = store
         try:
             tmux = BootReadyTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             holder["sessions"] = sessions
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             reply = await ctl.spawn(_spawn_msg(), HOST)
@@ -391,7 +392,7 @@ def test_successor_reusing_name_after_admission_check_is_not_killed(
         holder["store"] = store
         try:
             tmux = BootReadyTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             reply = await ctl.spawn(_spawn_msg(), HOST)
             return reply, await store.fetch_session(HOST, NAME), tmux
         finally:
@@ -431,7 +432,7 @@ def test_rollback_preserves_when_durable_pane_pid_is_missing() -> None:
                 status="open", pane_status="pane_alive", pane_pid="",
             )
             tmux = IdentityTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             rolled_back = await ctl._rollback_kill(
                 HOST, NAME, tmux, expected_generation="expected-generation",
             )
@@ -466,7 +467,7 @@ def test_delayed_retry_preserves_an_admitted_live_pane(monkeypatch: pytest.Monke
         store.start()
         holder["store"] = store
         tmux = BootReadyTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=tmux)
 
         reply = await ctl.spawn(_spawn_msg(), HOST)
@@ -493,7 +494,7 @@ def test_close_of_pane_less_open_row_is_ok() -> None:
         store.start()
         try:
             tmux = BootReadyTmux()  # alive=False: the pane is already gone
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await store.open_session(HOST, NAME, status="open")
             ok = await sessions.close(HOST, NAME)
             # No row and no pane -> honest unknown_session (the close.error state).

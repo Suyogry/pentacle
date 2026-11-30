@@ -10,6 +10,7 @@ import pytest
 
 from _shared import operator_auth
 from server import Server
+from main import assemble_server
 
 
 CREDENTIAL_ID = "00000000-0000-4000-8000-000000000001"
@@ -69,7 +70,7 @@ def _authenticated_hello(server: Server, websocket: object) -> dict[str, Any]:
 
 def test_authenticated_hello_reseeds_schedule_snapshot_on_reconnect() -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         inventory = Inventory()
         server.window_schedule = inventory
         server.operator_credential_registry = AcceptingRegistry()
@@ -89,7 +90,7 @@ def test_authenticated_hello_reseeds_schedule_snapshot_on_reconnect() -> None:
 @pytest.mark.parametrize("connection_kind", ["authless", "token_client", "peer"])
 def test_hello_schedule_snapshot_is_default_deny(connection_kind: str) -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         inventory = Inventory()
         server.window_schedule = inventory
         websocket = object()
@@ -117,7 +118,7 @@ def test_registered_broadcast_recipient_gets_schedule_frames_only_after_operator
     frame_type: str,
 ) -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         server.operator_credential_registry = AcceptingRegistry()
         pre_hello = object()
         token_cli = object()

@@ -12,11 +12,14 @@ import asyncio
 import json
 import os
 import shutil
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -76,7 +79,7 @@ def _stub_tmux_nonce(ctl: SpawnCtl, *, readable: bool, value: str) -> None:
 
 
 async def _new_ctl(store: Store, tmux: IdentityTmux, *, instance_id: str = "") -> SpawnCtl:
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     # Set as an attribute so the same test remains compatible with constructors
     # that do not expose this option.
@@ -150,16 +153,16 @@ def test_foreign_nonce_mismatch_terminalizes_without_kill_or_delivery() -> None:
 # -- Expiry does not delete a payload-bearing intent ---------------------------
 
 
-def test_expiry_exempts_a_payload_bearing_intent() -> None:
+@patch("store.time", wraps=time)
+def test_expiry_exempts_a_payload_bearing_intent(clock) -> None:
     async def _go():
         store = Store(":memory:")
         store.start()
         try:
-            # A pre-create intent: payload present, tmux_created=0, TTL lapsed.
-            # No nonce is needed for this payload-retention case.
-            assert await store.reserve_stream_id(HOST, "pending", ttl_s=0.01, request_id="r")
-            await store.record_spawn_intent(HOST, "pending", {"open_fields": {"objective": "Exercise interrupted spawn adoption", }, "brief": BRIEF})
-            await asyncio.sleep(0.03)
+            clock.time.return_value = 1_000.0
+            assert await store.reserve_stream_id(HOST, "pending", ttl_s=60.0, request_id="r")
+            assert await store.record_spawn_intent(HOST, "pending", {"open_fields": {"objective": "Exercise interrupted spawn adoption", }, "brief": BRIEF})
+            clock.time.return_value += 61.0
             # A reservation of another id runs the expiry sweep. The sweep
             # collects only rows that are BOTH pane-less AND intent-less, so the
             # payload-bearing intent survives to be reconciled.
@@ -278,7 +281,7 @@ def test_disabled_peer_intent_retains_handle_past_deadline() -> None:
         store.start()
         try:
             tmux = IdentityTmux(alive=True, pane_pid="1")
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=_PeerHosts({"peerbox": object()}))
             # A configured peer whose reachability never resolves (--disable-hosts).
             assert await store.reserve_stream_id("peerbox", "remote", ttl_s=0.01, request_id="r", nonce="n")
@@ -300,7 +303,7 @@ def test_configured_peer_intent_defers_before_deadline() -> None:
         store.start()
         try:
             tmux = IdentityTmux(alive=True, pane_pid="1")
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=_PeerHosts({"peerbox": object()}))
             assert await store.reserve_stream_id("peerbox", "remote", ttl_s=60.0, request_id="r", nonce="n")
             await store.record_spawn_intent("peerbox", "remote", {"open_fields": {"objective": "Exercise interrupted spawn adoption", }, "brief": BRIEF})

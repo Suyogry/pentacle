@@ -18,10 +18,12 @@ import errno
 import hashlib
 import os
 import select
+import shutil
 import signal
 import sys
 import time
-from typing import Any
+from pathlib import Path
+from typing import Any, Sequence
 
 
 # Darwin ps has no numeric sid column (sess is not an equivalent). This
@@ -87,23 +89,49 @@ async def terminate_and_reap(proc: object) -> None:
             pass
 
 
-async def _ps() -> str:
+def spawn_options(argv: Sequence[str]) -> dict[str, Any]:
+    """Popen options that let CPython posix_spawn ``argv`` instead of forking the daemon.
+
+    ``shutil.which`` reads the current PATH at every call; nothing is cached, so
+    a PATH wrapper such as the test tmux isolation still wins. A resolved name
+    is passed as ``executable`` with ``close_fds=False``: argv itself is
+    unchanged, the daemon's descriptors are non-inheritable (PEP 446) and every
+    caller sets all three stdio streams. An unresolved name keeps today's call."""
+    executable = shutil.which(argv[0]) if argv else None
+    if executable is None or not os.path.dirname(executable):
+        return {}
+    return {"executable": executable, "close_fds": False}
+
+
+class ProcessTableUnavailable(OSError):
+    """`ps` could not enumerate the process table."""
+
+
+async def _ps(*, strict: bool = False) -> str:
     """One `ps` exec, off the loop. Empty string on any failure — a caller that
-    cannot enumerate the tree falls back to the root pid alone."""
+    cannot enumerate the tree falls back to the root pid alone. With `strict`,
+    anything but exit 0 (a partial listing with a failing exit included)
+    raises ProcessTableUnavailable carrying the exit status and stderr."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "ps", "-eo", "pid=,ppid=",
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE if strict else asyncio.subprocess.DEVNULL,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=10.0)
     except asyncio.CancelledError:
         await terminate_and_reap(proc)
         raise
-    except (asyncio.TimeoutError, OSError):
+    except (asyncio.TimeoutError, OSError) as exc:
         await terminate_and_reap(proc)
+        if strict:
+            raise ProcessTableUnavailable(f"ps could not run: {type(exc).__name__}") from exc
         return ""
+    if strict and proc.returncode != 0:
+        diagnostic = (err or b"").decode("utf-8", "replace").strip()
+        raise ProcessTableUnavailable(f"ps exited {proc.returncode}: {diagnostic}")
     return (out or b"").decode("utf-8", "replace")
 
 
@@ -112,16 +140,29 @@ def canonical_start(value: object) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
+def _linux_birth(pid: int) -> list[str | int] | None:
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        # comm can contain spaces and ')'; the suffix starts at field 3.
+        ticks = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        return [boot, ticks] if boot else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 async def process_record(pid: str) -> dict[str, Any] | None:
     """Read one provider root with fields supported by Darwin and Linux."""
     if not str(pid).isdecimal() or int(pid) <= 0:
         return None
+    linux = sys.platform.startswith("linux")
+    birth = await asyncio.to_thread(_linux_birth, int(pid)) if linux else None
     proc = None
     try:
+        argv = ("ps", "-ww", "-p", str(pid), "-o", "pid=,uid=,lstart=,command=")
         proc = await asyncio.create_subprocess_exec(
-            "ps", "-ww", "-p", str(pid), "-o", "pid=,uid=,lstart=,command=",
+            *argv,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, **spawn_options(argv),
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
         if proc.returncode != 0:
@@ -129,8 +170,11 @@ async def process_record(pid: str) -> dict[str, Any] | None:
         fields = out.decode("utf-8", "replace").strip().split(None, 7)
         if len(fields) != 8 or int(fields[0]) != int(pid):
             return None
+        if linux and birth != await asyncio.to_thread(_linux_birth, int(pid)):
+            return None
         return {"pid": int(fields[0]), "uid": int(fields[1]),
-                "start_id": canonical_start(" ".join(fields[2:7])), "command": fields[7]}
+                "start_id": canonical_start(" ".join(fields[2:7])), "command": fields[7],
+                **({"birth": birth} if birth is not None else {})}
     except asyncio.CancelledError:
         await terminate_and_reap(proc)
         raise
@@ -264,13 +308,17 @@ def identity_proof(
     }
 
 
-async def process_tree(root_pid: str) -> list[str]:
+async def process_tree(root_pid: str, *, strict: bool = False) -> list[str]:
     """`root_pid` plus every descendant pid. The agent CLI (and the transcript
-    it holds open) is a descendant of the pane's shell, not the pane pid."""
+    it holds open) is a descendant of the pane's shell, not the pane pid.
+    When `ps` fails the tree falls back to the root alone, or with `strict`
+    raises ProcessTableUnavailable."""
     if not root_pid:
         return []
-    out = await _ps()
+    out = await (_ps(strict=True) if strict else _ps())
     if not out:
+        if strict:
+            raise ProcessTableUnavailable("ps could not enumerate the process table")
         return [root_pid]
     children: dict[str, list[str]] = {}
     for line in out.splitlines():

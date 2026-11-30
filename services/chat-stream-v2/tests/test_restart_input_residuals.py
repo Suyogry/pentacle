@@ -26,6 +26,7 @@ import pytest
 import spawnctl
 from spawnctl import SpawnCtl
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 HOST, NAME, REQUEST, KEY, NONCE = "diagnosis-host", "residual-seat", "request-original", "key-original", "nonce-original"
@@ -75,7 +76,7 @@ class FakePane:
 async def child(root, mode):
     store = Store(str(root / "sessions.db")); store.start()
     pane = FakePane(root, crash=True)
-    sessions = Sessions(store, tmux=pane, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=pane, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=pane, owner_instance_id="dead-instance")
     claimed = await store.atomic_claim_or_replay(HOST, NAME, idempotency_key=KEY,
         request_payload_hash=ctl._spawn_payload_hash(MSG), ttl_s=600, request_id=REQUEST,
@@ -96,13 +97,13 @@ async def inspect_case(root, variant):
     store = Store(str(root / "sessions.db")); store.start()
     try:
         pane = FakePane(root)
-        sessions = Sessions(store, tmux=pane, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=pane, local_host=HOST)
         await sessions.refresh()
         ctl = SpawnCtl(store, sessions, tmux=pane, owner_instance_id="new-instance")
         # External process/transcript discovery only: real transcript searching
         # and the full adoption/event-proof decision machinery remain intact.
-        async def process_tree(pid): return [pid]
-        async def paths(pids):
+        async def process_tree(pid, **_kw): return [pid]
+        async def paths(pids, **_kw):
             return [] if variant == "no_transcript" else [str(root / "provider.jsonl")]
         original_tree = spawnctl.process_tree
         spawnctl.process_tree = process_tree
@@ -498,7 +499,11 @@ def test_private_daemon_null_intent_is_interruption(tmp_path):
         assert before[0]["payload"] is None
         cell.daemon.extra_env["PENTACLE_FORCE_LIVE_DAEMON"] = "1"
         cell.daemon.start()
-        assert rm.wait_for(lambda: bool(cell.outcomes("null-seat")), 10, .05)
+        # await_spawn waits for boot reconciliation, including reservation release.
+        settled = rm.rpc(cell.daemon.url, {
+            "type": "await_spawn", "spawn_request_id": before[0]["request_id"],
+        })
+        assert (settled["type"], settled.get("state")) == ("await_spawn.error", "failed"), settled
         outcome = cell.outcomes("null-seat")[0]
         write(tmp_path / "evidence/result.json", {"before": before, "outcome": outcome})
         assert outcome["reason"] == "spawn_interrupted: daemon restarted before spawn intent was persisted"

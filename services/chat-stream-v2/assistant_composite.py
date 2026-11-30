@@ -60,13 +60,6 @@ _NON_DISTINCTIVE_SUMMARY_TOKENS = frozenset({
     "assistant", "composite", "lane", "summary", "bounded", "task", "work",
     "project", "request", "issue", "item", "topic", "active", "current", "new", "plan",
 })
-# Anchoring is deliberate: a word such as “there” or “continue” inside
-# independent prose is not structural continuation.
-_STRUCTURAL_CONTINUATION_RE = re.compile(
-    r"^\s*(?:(?:please\s+)?continue(?:\s+(?:it|there|this|with\s+that))?"
-    r"|(?:(?:what(?:'s|\s+is)\s+)?(?:the\s+)?next\s+step(?:\s+there)?))\s*[?.!]*\s*$",
-    re.IGNORECASE,
-)
 
 
 log = logging.getLogger("chat_streamd_v2.assistant_composite")
@@ -487,6 +480,9 @@ class AssistantComposite:
             )
             if not receipt.get("duplicate"):
                 self._apply_binding(receipt["new_binding"])
+                if self.work_lanes_changed is not None:
+                    # The direct-primary binding decides lead and work-seat qualification.
+                    await self.work_lanes_changed()
                 guidelines = getattr(self, "guidelines", None)
                 if guidelines is not None:
                     new_binding = receipt["new_binding"]
@@ -536,14 +532,11 @@ class AssistantComposite:
         from outbound_notices import ASSISTANT_AUTHORITY_REQUEST_TOKEN
         if msg.get("_assistant_authority_request_token") is ASSISTANT_AUTHORITY_REQUEST_TOKEN:
             from sessions import VerbError
-            if not self.enabled:
-                raise VerbError("unknown_session", "configured assistant authority changed")
-            # A lane-ruling request/result notice wakes its OWN bound target: the
-            # configured lane-ruling authority (any seat), or the requesting lead
-            # for a result. That target is validated against the durable ruling
-            # row in comms, so it is not pinned here. Only the composite's own
-            # decision-authority request stays pinned to the astra backend seat.
-            if not msg.get("_assistant_lane_ruling") and target_stream_id != self.config.astra_stream_id:
+            # Comms validates lane notices against their bound recipient. The
+            # router configuration only governs its own decision-authority requests.
+            if msg.get("_assistant_lane_ruling"):
+                return None
+            if not self.enabled or target_stream_id != self.config.astra_stream_id:
                 raise VerbError("unknown_session", "configured assistant authority changed")
             return None
         if not self.is_backend_stream(target_stream_id):
@@ -760,10 +753,8 @@ class AssistantComposite:
     async def refresh_activity(self, *, broadcast=True):
         if not self.enabled:
             return
-        from assistant_activity import summarize_activity
         async with self._activity_lock:
-            inputs = await self.store.assistant_composite_activity(stream_id=self.config.stream_id)
-            next_activity = summarize_activity(inputs)
+            next_activity = await self.store.assistant_composite_activity_summary(stream_id=self.config.stream_id)
             changed = next_activity != self._activity
             self._activity = next_activity
             if changed and broadcast and self.broadcast is not None:
@@ -803,12 +794,22 @@ class AssistantComposite:
             projected.pop("session_generation", None)
         return projected
 
-    async def accept_input(self, msg: dict[str, Any], *, operator_principal: str | None = None, scoped_credential_id: str | None = None, desk_dispatch: bool | None = None) -> dict[str, Any]:
+    async def accept_input(
+        self, msg: dict[str, Any], *, operator_principal: str | None = None,
+        scoped_credential_id: str | None = None, desk_dispatch: bool | None = None,
+        operator_admission: Callable[[], str | None] | None = None,
+    ) -> dict[str, Any]:
         """Accept literal operator input once and wake the routing consumer."""
         async with self._binding_lock:
-            return await self._accept_input_locked(msg, operator_principal=operator_principal, scoped_credential_id=scoped_credential_id, desk_dispatch=desk_dispatch)
+            return await self._accept_input_locked(msg, operator_principal=operator_principal,
+                scoped_credential_id=scoped_credential_id, desk_dispatch=desk_dispatch,
+                operator_admission=operator_admission)
 
-    async def _accept_input_locked(self, msg: dict[str, Any], *, operator_principal: str | None = None, scoped_credential_id: str | None = None, desk_dispatch: bool | None = None) -> dict[str, Any]:
+    async def _accept_input_locked(
+        self, msg: dict[str, Any], *, operator_principal: str | None = None,
+        scoped_credential_id: str | None = None, desk_dispatch: bool | None = None,
+        operator_admission: Callable[[], str | None] | None = None,
+    ) -> dict[str, Any]:
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
         body = msg.get("text") if "text" in msg else msg.get("message")
@@ -882,6 +883,7 @@ class AssistantComposite:
             voice_answers=voice_answers,
             direct_binding=direct_binding,
             binding_env=self._env_binding(),
+            operator_admission=operator_admission,
             # Server-owned (finisher) sends only; installed clients are unchanged.
             expected_origin_generation=msg.get("_voice_operation_generation")
             if (msg.get("_auth_context") or {}).get("outbound_finisher") is True else None,
@@ -891,7 +893,12 @@ class AssistantComposite:
         if not record.get("duplicate"):
             self._advance_summary(record["event"])
         if not record.get("duplicate") and self.broadcast is not None:
-            await self.broadcast({"type": "chat.event", "event": (await self.enrich_events([record["event"]]))[0]})
+            try:
+                await self.broadcast({"type": "chat.event", "event": (await self.enrich_events([record["event"]]))[0]})
+            except Exception:
+                from ingest import report_broadcast_failure
+                await report_broadcast_failure(self.broadcast, [record["event"]], "assistant_input")
+                raise
         if not record.get("duplicate"):
             if explicit_target is not None:
                 question_id = _optional_id(msg.get("reply_to_question_id"))
@@ -1722,7 +1729,7 @@ class AssistantComposite:
         publish_fields = {
             "type", "request_id", "composite_stream_id", "dispatch_id",
             "reply_to_message_id", "reply_to_question_id", "publish_kind", "message",
-            "attachment_ids", "evidence_refs", "response_state", "reply_to_message_ids",
+            "attachment_ids", "dashboard_link", "evidence_refs", "response_state", "reply_to_message_ids",
             "note_type", "ref", "note_reason",
             "owes", "owes_due", "owes_spec", "owes_lane", "closes",
         }
@@ -1828,6 +1835,14 @@ class AssistantComposite:
             attachments = await self.publication_attachments(attachment_ids, scope)
             for attachment in attachments:
                 attachment["publisher"] = {"stream_id": actor_stream_id, "generation": actor_generation}
+        dashboard_link = None
+        if "dashboard_link" in msg:
+            from design_links import require_design_png, validate_design_link
+
+            if not proactive:
+                raise ValueError("assistant_publish_payload_invalid")
+            dashboard_link = validate_design_link(msg["dashboard_link"])
+            require_design_png(attachments)
         canonical_payload = {
             "composite_stream_id": self.config.stream_id,
             "dispatch_id": dispatch_id,
@@ -1868,6 +1883,9 @@ class AssistantComposite:
                 "evidence_refs": evidence_refs,
             },
         }
+        if dashboard_link is not None:
+            canonical_payload["dashboard_link"] = dashboard_link
+            event["raw"]["dashboard_link"] = dashboard_link
         if response_state is not None:
             event["raw"]["response_state"] = response_state
         if reply_to_message_ids is not None:
@@ -2115,6 +2133,9 @@ class AssistantComposite:
                 else None
             ),
         )
+        if operation == "lane.bind" and self.work_lanes_changed is not None:
+            # A new backend can lose or regain the lane's lead with no seat change.
+            await self.work_lanes_changed()
         if operation == "route.resolve":
             # The transaction changed deferred -> resolved/intent before this
             # detached action exists.  If we crash here, startup recovery marks
@@ -2171,7 +2192,12 @@ class AssistantComposite:
             if published is not None:
                 self._advance_summary(published)
             if published is not None and self.broadcast is not None:
-                await self.broadcast({"type": "chat.event", "event": published})
+                try:
+                    await self.broadcast({"type": "chat.event", "event": published})
+                except Exception:
+                    from ingest import report_broadcast_failure
+                    await report_broadcast_failure(self.broadcast, [published], "work_lane")
+                    raise
             if self.work_lanes_changed is not None:
                 await self.work_lanes_changed()
         return {"type": "assistant.operation.ok", "operation": "work_lane." + operation,
@@ -2283,6 +2309,8 @@ class AssistantComposite:
                 actor_stream_id=source, actor_generation=generation, report_id=report_id,
                 authority_wake_recipient=self.config.astra_stream_id or None,
             )
+            if completed is not None and self.work_lanes_changed is not None:
+                await self.work_lanes_changed()
             await self.refresh_activity()
             return completed
         return None

@@ -48,16 +48,18 @@ import logging
 import os
 import re
 import time
-import uuid
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
 
 from usage_admission import iso_ms
 from store_usage import is_store_contention
 
-from ingest import _identity_key, broadcast_assistant_mirror, codex_source_pane_pid, validate_event_payload
+from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane_pid, mirror_fates_for,
+                    report_broadcast_failure, validate_event_payload)
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
 from store import ENTRY_DROPPED
+from tell_proof import is_native_input_event
 
 log = logging.getLogger("chat_streamd_v2.event_push")
 
@@ -74,14 +76,8 @@ WIRE_VERSION = 2
 #: cap keeps it well under this; a batch over the cap is rejected, not truncated.
 MAX_BATCH = 2000
 
-#: Minimum seconds between repeated alerts for one host.
-STALE_ALERT_MIN_INTERVAL_S = 300.0
-
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
-_HOST_PROOF_FIELDS = frozenset({"type", "request_id", "push_secret", "satellite_sha", "satellite_pid", "wire_version", "host", "events", "usage", "usage_provenance", "high_water", "inventory", "frozen_streams", "source_host_proof",
-                                "usage_unfenced", "usage_unfenced_losses", "satellite_now", "clock",
-                                "satellite_incarnation"})
 _USAGE_REQUIRED_FIELDS = frozenset({
     "stream_id", "provider", "session_generation", "source_pane_pid",
     "native_session_id", "source_file_identity_digest", "records",
@@ -92,6 +88,24 @@ _USAGE_FORBIDDEN_KEYS = frozenset({
 })
 
 Broadcast = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class EventPushHooks:
+    """Facts the sink just established; `main.attach_event_push_reactions` attaches
+    the reactions. Each runs at its stage with the sink's await and handling."""
+    on_activity_admitted: Callable[..., None] = _ignore  # (stream_id, *, generation, now_ms)
+    on_event_appended: Callable[[dict[str, Any]], Awaitable[None]] = _ignore_async
+    on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # lifecycle-proven stream ids
+    on_pin_verdict: Callable[[str | None, str | None, bool], Awaitable[None]] = _ignore_async
 
 
 class EventPush:
@@ -134,8 +148,7 @@ class EventPush:
         }
         #: `usage_provenance.ProvenanceSink`; metadata only, never token admission.
         self.provenance = provenance
-        self._last_alert: dict[tuple[str, str], float] = {}
-        self._pin_drift_lock = asyncio.Lock()
+        self.hooks = EventPushHooks()
         # A rejected tail cannot offer an event proving that its row opened
         # again.  Keep its observed lifecycle only until that transition, then
         # return the stream in an ack for the satellite to unfreeze.  This is
@@ -672,7 +685,9 @@ class EventPush:
         try:
             expanded = []
             for entry in entries:
-                segments = await self.store.prepare_native_input_events([entry["event"]])
+                segments = [entry["event"]]
+                if is_native_input_event(entry["event"]):
+                    segments = await self.store.prepare_native_input_events(segments)
                 expanded.extend({**entry, "event": segment, "identity": _identity_key(segment)} for segment in segments)
             entries = expanded
             for entry in entries:
@@ -687,9 +702,10 @@ class EventPush:
         # admitted append.  A close/reopen or pane replacement is that one
         # entry's verdict; a storage fault still rolls the complete batch back
         # before anything can broadcast.
+        fates: list = []
         try:
             sequences = await self.store.append_session_events_lifecycle_cas(
-                entries, limit=self.recent_limit,
+                entries, limit=self.recent_limit, mirror_fates=fates,
             )
         except Exception as exc:  # noqa: BLE001 - fail closed before broadcast
             log.warning("event.push durable batch failed host=%s: %s", host, exc)
@@ -702,14 +718,15 @@ class EventPush:
         # ingesting; reporting it as a drop instead stops just that stream's
         # tail (the behaviour admission drops already established) and lets the
         # host's other streams land.
-        admitted: list[tuple[dict[str, Any], int | None]] = []
-        for entry, seq in zip(entries, sequences):
+        admitted: list[tuple[dict[str, Any], int | None, Any]] = []
+        for entry, seq, fate in zip(entries, sequences, mirror_fates_for(fates, sequences)):
             if seq is ENTRY_DROPPED:
                 drop(entry["stream_id"], "lifecycle_changed")
                 continue
-            admitted.append((entry, seq))
-        entries = [entry for entry, _ in admitted]
-        sequences = [seq for _, seq in admitted]
+            admitted.append((entry, seq, fate))
+        entries = [entry for entry, _, _ in admitted]
+        sequences = [seq for _, seq, _ in admitted]
+        fates = [fate for _, _, fate in admitted]
 
         # A new event that passed the durable lifecycle CAS is genuine session
         # activity. Rejected, pre-admission, lifecycle-raced, and replayed
@@ -730,7 +747,7 @@ class EventPush:
             if lifecycle is None:
                 continue
             if self.presence is not None:
-                self.presence.record_admitted_activity(
+                self.hooks.on_activity_admitted(
                     entry["stream_id"],
                     generation=lifecycle["generation"],
                     now_ms=admitted_at_ms,
@@ -742,29 +759,24 @@ class EventPush:
                 self.sessions.apply_live(entry["stream_id"], last_activity=last_activity)
 
         for entry in entries:
-            if self.routing_integrity is not None:
-                try:
-                    await self.routing_integrity.observe_claude_event(entry["event"])
-                except Exception as exc:  # noqa: BLE001 - existing best-effort observer
-                    log.warning("routing-integrity remote observation failed sid=%s: %s", entry["stream_id"], exc)
-
-        if self.sessions is not None:
-            from store_capacity_retry import refresh_projection
-            for sid in snapshots:
-                await refresh_projection(self.store, self.sessions, sid)
+            try:
+                await self.hooks.on_event_appended(entry["event"])
+            except Exception as exc:  # noqa: BLE001 - existing best-effort observer
+                log.warning("routing-integrity remote observation failed sid=%s: %s", entry["stream_id"], exc)
 
         # Broadcast only after every submitted append has committed.  A replay
         # remains durable but has a None sequence and therefore never replays a
         # live frame.
+        inserted_events = [
+            {**entry["event"], "daemon_seq": seq}
+            for entry, seq in zip(entries, sequences)
+            if seq is not None
+        ]
+        inserted_fates = [fate for fate, seq in zip(fates, sequences) if seq is not None]
+        projected_index, mirror_failed = 0, []
         try:
-            inserted_events = [
-                {**entry["event"], "daemon_seq": seq}
-                for entry, seq in zip(entries, sequences)
-                if seq is not None
-            ]
             projected = await self.store.project_session_events(inserted_events)
-            projected_index = 0
-            for entry, seq in zip(entries, sequences):
+            for entry, seq, fate in zip(entries, sequences, fates):
                 if seq is not None:
                     if self.sessions is not None:
                         lifecycle = entry["lifecycle"]
@@ -776,11 +788,15 @@ class EventPush:
                         "type": "chat.event",
                         "event": projected[projected_index],
                     })
-                    await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions)
+                    await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
+                                                     failed=mirror_failed, fate=fate)
                     projected_index += 1
         except Exception as exc:  # noqa: BLE001 - never acknowledge a failed push
             log.warning("event.push broadcast failed host=%s: %s", host, exc)
+            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:] + mirror_failed, "event_push",
+                                           self.store, inserted_fates[projected_index:] + [None] * len(mirror_failed))
             return err("ingest_failed")
+        await self.hooks.on_batch_broadcast(list(snapshots))
         inserted = sum(seq is not None for seq in sequences)
         if inserted and self.inventory_emitter is not None:
             try:
@@ -1024,48 +1040,11 @@ class EventPush:
         target = await self._target_sha()
         mismatch = bool(target and satellite_sha != target)
         if host and _FULL_GIT_SHA.fullmatch(self.daemon_sha):
-            await self._record_pin_drift(host, target, mismatch)
+            await self.hooks.on_pin_verdict(host, target, mismatch)
         return {"status": "update_required" if mismatch else "ok", "target_sha": target}
-
-    async def _record_pin_drift(self, host: str | None, target: str | None, mismatch: bool) -> None:
-        if self.alerts is None:
-            return
-        prefix = "pin_drift:" + (hashlib.sha256(host.encode()).hexdigest()[:16] + ":" if host else "")
-        sink = getattr(self.alerts, "sink", None)
-        async with self._pin_drift_lock:
-            rows = await sink._error_rows() if sink is not None else []
-            active = [row["error_context"] for row in rows
-                      if row["error_context"]["family"] == "integrity"
-                      and row["error_context"]["code"] == "pin_drift"
-                      and row["error_context"]["condition"] == "active"
-                      and row["error_context"]["principal"] == "daemon:" + str(sink.server.local_host)
-                      and row["error_context"]["episode_id"].startswith(prefix)]
-            fields = {"pinned_sha": target, "daemon_sha": self.daemon_sha}
-            if mismatch:
-                identity = hashlib.sha256(f"{target}\0{self.daemon_sha}".encode()).hexdigest()[:40]
-                episode = active[0]["episode_id"] if active else prefix + identity + ":" + uuid.uuid4().hex
-                await self._maybe_alert("pin_drift", host, episode_id=episode, **fields)
-            else:
-                for ctx in active:
-                    # Equality clears a changed pin, not a still-rejected peer at that pin.
-                    if host is None and ":" + hashlib.sha256(f"{target}\0{self.daemon_sha}".encode()).hexdigest()[:40] + ":" in ctx["episode_id"]:
-                        continue
-                    await self.alerts.record("pin_drift", host=host or "daemon", condition="recovered",
-                                             episode_id=ctx["episode_id"], **fields)
-                    self._last_alert.pop(("pin_drift", ctx["episode_id"]), None)
 
     async def check_pin_drift(self) -> bool:
         """Separate daemon/satellite releases are expected; clear on pin convergence."""
         if _FULL_GIT_SHA.fullmatch(self.daemon_sha) and await self._target_sha() == self.daemon_sha:
-            await self._record_pin_drift(None, self.daemon_sha, False)
+            await self.hooks.on_pin_verdict(None, self.daemon_sha, False)
         return False
-
-    async def _maybe_alert(self, kind: str, host: str, **fields: object) -> None:
-        now = time.time()
-        key = (kind, str(fields.get("episode_id") or host or "?"))
-        last = self._last_alert.get(key, 0.0)
-        if now - last < STALE_ALERT_MIN_INTERVAL_S:
-            return
-        self._last_alert[key] = now
-        if self.alerts is not None:
-            await self.alerts.record(kind, host=host, **fields)

@@ -20,6 +20,7 @@ import time
 import uuid
 
 UNANSWERED_AFTER_SECONDS = 300
+IDLE_CHECK_SECONDS = 15.0
 from pathlib import Path
 from typing import Any
 
@@ -223,6 +224,7 @@ class AssistantLaneRulings:
         self.server = server
         self.store = server.store
         self._worker: asyncio.Task[None] | None = None
+        self._wake = asyncio.Event()
         self._release_locks: dict[str, asyncio.Lock] = {}
         self._authority_lock = asyncio.Lock()
         from advisor_sessions import AdvisorSessions
@@ -566,9 +568,15 @@ class AssistantLaneRulings:
     async def _known_covered(self, key: str, auth: dict[str, Any]) -> bool:
         if not auth.get("token_verified"):
             return False
-        row = await self.store.submit(lambda conn: conn.execute(
+        return await self.store.submit(lambda conn: self._covered_conn(conn, key, auth))
+
+    @staticmethod
+    def _covered_conn(conn, key: str, auth: dict[str, Any]) -> bool:
+        if not auth.get("token_verified"):
+            return False
+        row = conn.execute(
             "SELECT requester_stream_id,requester_generation,covered FROM v2_assistant_lane_rulings WHERE request_key=?",
-            (key,)).fetchone())
+            (key,)).fetchone()
         return bool(row and row["covered"] and (row["requester_stream_id"], row["requester_generation"]) ==
                     (auth.get("stream_id"), auth.get("session_generation")))
 
@@ -584,7 +592,7 @@ class AssistantLaneRulings:
         prior = await self.store.submit(lambda c: c.execute(
             "SELECT work_item FROM v2_assistant_lane_rulings WHERE request_key=?", (key,)).fetchone())
         item, error = (({"spec_id": prior[0]}, None) if prior else
-                       (None, None) if spec == "none" else _work_item(spec))
+                       (None, None) if spec == "none" else await asyncio.to_thread(_work_item, spec))
         if not spec or error:
             raise ValueError(error or "assistant_advice_work_item_required")
         body = msg.get("body")
@@ -644,6 +652,8 @@ class AssistantLaneRulings:
                 return False
         async with self._authority_lock:
             duplicate = await self.store.submit(op)
+        if not duplicate:
+            self._wake.set()
         return {"type": "assistant.answer.ok", "ruling_request_id": rid,
                 "state": "answered", "duplicate": duplicate}
 
@@ -690,7 +700,7 @@ class AssistantLaneRulings:
             original = json.loads(known["intent_json"])["envelope"]
             frozen = {**frozen, "envelope": {**frozen["envelope"], "spec_id": original.get("spec_id")}}
         spec = str(frozen["envelope"].get("spec_id") or "")
-        item, error = _work_item(spec) if spec else (None, "no_spec")
+        item, error = await asyncio.to_thread(_work_item, spec) if spec else (None, "no_spec")
         if item is not None:
             item["lane_ids"] = [lane["lane_id"] for lane in await self.store.open_lanes_for_spec(spec)]
         questions = await self.server.notify._db.call("list_agent_questions", producer_stream_id=producer)
@@ -846,7 +856,7 @@ class AssistantLaneRulings:
             if message.get("assignment_exempt"):
                 spec_id = ""
             if spec_id:
-                item, item_error = _work_item(spec_id)
+                item, item_error = await asyncio.to_thread(_work_item, spec_id)
                 if item_error:
                     correction(item_error, "spec_id", "Restore readable canonical spec content before resubmitting."
                                if item_error == "spec_unavailable" else "Supply a uniquely resolvable canonical --spec-id.")
@@ -887,12 +897,18 @@ class AssistantLaneRulings:
         composite = self._composite()
         auth = msg.get("_auth_context") or {}
         host, _, name = target.partition(":")
-        seat = await self.store.fetch_session(host, name)
+        def read(conn):
+            # The seat and its covered ruling on one submission; the key needs the seat's generation.
+            from store_specs import session_row_conn
+            seat = session_row_conn(conn, host, name)
+            if not seat:
+                return None, None, False
+            key = f"send:{target}:{seat.get('session_generation') or ''}:{msg.get('msg_id', 0)}"
+            return seat, key, self._covered_conn(conn, key, auth)
+        seat, key, known = await self.store.submit(read)
         if not seat:
             return None
         generation = str(seat.get("session_generation") or "")
-        key = f"send:{target}:{generation}:{msg.get('msg_id', 0)}"
-        known = await self._known_covered(key, auth)
         policy = getattr(self.server.sessions, "assistant", None)
         if not known and (composite is None or not composite.enabled or not composite.config.direct_primary
                 or auth.get("ruled_release") or msg.get("qa_spec_id") is not None
@@ -921,7 +937,7 @@ class AssistantLaneRulings:
         intent = {"to_stream_id": target, "target_generation": generation, "msg_id": msg.get("msg_id", 0),
                   "body": body, "inbox": msg.get("inbox"), "attachments": attachments,
                   "from_stream_id": str(msg.get("from_stream_id") or auth["stream_id"])}
-        item, error = _work_item(str(spec_id)) if spec_id else (None, None)
+        item, error = await asyncio.to_thread(_work_item, str(spec_id)) if spec_id else (None, None)
         if item is not None:
             item["lane_ids"] = [lane["lane_id"] for lane in await self.store.open_lanes_for_spec(spec_id)]
         request = await self._create(action="send", key=key,
@@ -1222,6 +1238,8 @@ class AssistantLaneRulings:
             if covered and binding["state"] in {"unconfigured", "same_primary"}:
                 binding = {**binding, "stream_id": "", "generation": ""}
             request = await self.store.submit(op)
+            if request["ruling_request_id"] == request_id:
+                self._wake.set()
             request["_binding_state"] = binding["state"]
             return request
 
@@ -1397,6 +1415,8 @@ class AssistantLaneRulings:
         except ValueError as exc:
             await self._audit(rid, "refused", actor_stream_id, actor_generation, str(exc))
             raise
+        if not request.get("duplicate"):
+            self._wake.set()
         if request["state"] == "approved":
             await self._release(request)
         elif request["state"] in {"revised", "denied"} and not request.get("duplicate"):
@@ -1964,11 +1984,17 @@ class AssistantLaneRulings:
         for event in await self.store.submit(write):
             composite._advance_summary(event)
             if self.server.broadcast is not None:
-                await self.server.broadcast({"type": "chat.event", "event": event})
+                try:
+                    await self.server.broadcast({"type": "chat.event", "event": event})
+                except Exception:
+                    from ingest import report_broadcast_failure
+                    await report_broadcast_failure(self.server.broadcast, [event], "unanswered")
+                    raise
 
-    async def tick(self) -> None:
+    async def tick(self) -> bool:
+        advisor_pending = False
         try:
-            await self.advisor_sessions.tick()
+            advisor_pending = await self.advisor_sessions.tick()
         except Exception:
             log.exception("assistant advisor-session check failed; will retry")
         try:
@@ -2017,6 +2043,7 @@ class AssistantLaneRulings:
                 await self._release(row)
                 if row["action"] != "question" and row["ruling"] is None and row["reason"] in _UNRULED_REASONS:
                     await self._notify_unruled(row)
+        return advisor_pending or bool(rows)
 
     def _ensure_worker(self) -> None:
         if self._worker is None or self._worker.done():
@@ -2036,9 +2063,16 @@ class AssistantLaneRulings:
         await self.advisor_sessions.stop()
 
     async def _run(self) -> None:
+        pending = True
         while True:
-            await asyncio.sleep(1.0)
             try:
-                await self.tick()
+                async with asyncio.timeout(1.0 if pending else IDLE_CHECK_SECONDS):
+                    await self._wake.wait()
+            except TimeoutError:
+                pass
+            self._wake.clear()
+            try:
+                pending = await self.tick()
             except Exception:
+                pending = True
                 log.exception("assistant lane ruling reconciliation failed; will retry")

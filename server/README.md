@@ -87,7 +87,7 @@ on this web host's loopback interface. See [mic authentication and migration](..
 |---|---|
 | `/` | `renderer/dist/web/web.html` with the computed config injected as `window.__PENTACLE_CONFIG__` |
 | `/api/config` | the same computed config as JSON — byte-identical to what `window.cc.getConfig()` returns |
-| `/api/health` | `{ ok, connections }` |
+| `/api/health` | connection count plus the frozen served build SHA/id and daemon schema/protocol compatibility identity |
 | `/login` | GET the token form, POST the token to mint the auth cookie — present only in token auth; `404` under `--auth tailscale` |
 | `/dashboards/private/<catalog_version>/<path>` | a private dashboard file listed in `<dashboards.catalogRoot>/<catalog_version>/catalog.json`, served after auth only if beneath that version directory and matching its sha256; otherwise `404` (`server/private_dashboards.js`, [Dashboards view](../docs/dashboards_view.md#runtime-catalog)) |
 | everything else | a file under `renderer/dist/web/`; paths cannot escape it |
@@ -470,3 +470,23 @@ and allowlisted `/design-media/` routes. Media supports HEAD and byte ranges;
 original exports are not executable public files. See
 [design library](../docs/design-library.md) for the drop format, offline sandbox,
 agent edit/publish/rollback procedure, dependency pins and sync verification.
+
+### Forge read binding
+
+Forge starts closed. To enable it, use `--auth tailscale` with exactly one
+parsed `--allow-login` entry and a matching, case-sensitive
+`--operator-login <login>`. Repeating the same allow-list entry is still two
+entries. Point `PENTACLE_MODEL_LIBRARY_ROOT` at the verified model library. Keep the library outside the public web
+directory. Startup refuses roots inside it, even through a path alias or
+with Forge access disabled.
+These values stay server-side. The proxy must overwrite supplied identity and
+forwarded headers and exclusively control access to the loopback identity
+listener. Neither a token cookie nor anonymous loopback grants Forge access.
+
+**The process guard is not host isolation.** Every admitted login can reach
+the full `/cc` bridge, including host terminals. The operator must be the
+sole admitted login on **any** Pentacle instance or other execution path on the
+web host while Forge is enabled. The startup check only sees its own process
+configuration. Otherwise, leave the binding unset and Forge closed. General
+logins, including Design viewers, need per-viewer host-capability gating or
+host isolation before deployment. See [Model library](../docs/model-library.md).

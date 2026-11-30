@@ -52,6 +52,7 @@ import store_lifecycle_authority as lifecycle_authority
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import dataclass
 import tmux_transport
 import spawn_creation
 import hashlib
@@ -70,7 +71,7 @@ from boot_ready import (
     codex_reset_interstitial_visible,
     codex_tui_readiness,
 )
-from prockill import canonical_start, process_records, process_tree
+from prockill import ProcessTableUnavailable, canonical_start, process_records, process_tree
 from session_names import is_ephemeral_probe_session
 from sessions import VerbError
 from seat_token_telemetry import SeatTokenTelemetry
@@ -121,6 +122,50 @@ RESUME_PRESERVED_FIELDS = (
     "self_close_on_completion", "no_watch", "title", "objective",
     "objective_source", "harness_run_id", "claude_session_lineage",
 )
+
+class _DeliveredCodexResume(Exception):
+    """Return a delivered operation from target resolution without starting admission."""
+
+    def __init__(self, reply: dict[str, Any]):
+        super().__init__()
+        self.reply = reply
+
+
+# The target host owns both the rollout and its device/inode namespace.
+_CODEX_RESUME_PROBE = r"""
+import json, os, stat, sys
+from pathlib import Path
+
+root, path = map(Path, sys.argv[1:3])
+expected, device, inode = sys.argv[3:]
+def probe():
+    if not (root.is_absolute() and root == root.resolve() and path.is_relative_to(root)
+            and path == path.resolve() and path.name.endswith("-" + expected + ".jsonl")):
+        return "foreign", ""
+    if not path.is_file():
+        return "missing", ""
+    candidates = root.glob("*/*/*/rollout-*-" + expected + ".jsonl")
+    if list(candidates) != [path]:
+        return "foreign", ""
+    with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (str(info.st_dev), str(info.st_ino)) != (device, inode):
+            return "foreign", ""
+        header = json.loads(handle.readline(1024 * 1024))
+    meta = header.get("payload", {})
+    if header.get("type") != "session_meta" or (meta.get("id") or meta.get("session_id")) != expected:
+        return "foreign", ""
+    cwd = meta.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        return "invalid", ""
+    return "ok", cwd
+
+try:
+    print(json.dumps(probe()))
+except (OSError, ValueError, TypeError, AttributeError):
+    sys.exit(1)
+"""
+
 
 _REMOTE_RESUME_PROBE = r"""
 import glob, json, os, sys
@@ -181,6 +226,19 @@ class BootReadyOutcome(NamedTuple):
     reason: str | None = None
 
 
+class TranscriptInconclusive(Exception):
+    """The adoption expiry observation could not enumerate the provider
+    transcript (ps or lsof failed before its allowance ran out): no evidence
+    either way, so the observation is an error, never "no transcript"."""
+
+
+def _enumeration_ran(tool: str, rc: int, stderr: str) -> bool:
+    """The allowlist: an enumeration provably ran only on exit 0, or on lsof's
+    documented no-match exit 1 with no diagnostic. Anything else (127, ssh
+    255, any other exit, stderr diagnostics) could not enumerate."""
+    return rc == 0 or (tool == "lsof" and rc == 1 and not stderr.strip())
+
+
 class SpawnQueueTimeout(VerbError):
     """A Codex boot permit did not become available within its fixed budget."""
 
@@ -222,10 +280,12 @@ RESUBMIT_GRACE_S = 2.0
 #: pane that never creates a session log inside this window is `agent_never_started`.
 ADOPTION_BOOT_DEADLINE_S = 20.0
 NATIVE_TRUST_POLL_S = 2.0
-# Reserve part of the remaining adoption budget for the authoritative Store
-# read that follows the advisory transcript probe.  The slice is capped by the
-# remote event-read bound and shrinks with short deterministic test deadlines.
-ADOPTION_FINAL_EVENT_LOOKUP_FRACTION = 0.10
+#: The least time any adoption Store lookup is offered. A shorter grant would
+#: time out a healthy read and look like an unreachable Store.
+ADOPTION_MIN_EVENT_LOOKUP_S = 0.25
+#: Stuck-detector allowance for the one transcript observation taken at boot
+#: expiry, matching the per-command bound of the remote transcript probe.
+ADOPTION_EXPIRY_TRANSCRIPT_OBSERVATION_S = 3.0
 #: The creation-nonce environment variable injected into every spawned pane
 #: (spec §D1). Readable off the live pane's process environment from the instant
 #: the pane exists — the identity signal that survives the F1 crash window.
@@ -302,6 +362,24 @@ class _SpecBinding(dict):
     small_read = None
 
 
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class SpawnCtlHooks:
+    """Facts spawn control just recorded; `main.attach_spawnctl_reactions` attaches
+    the reactions. Each runs at its stage with the caller's await and handling."""
+    on_spawn_refused: Callable[..., Awaitable[None]] = _ignore_async  # (exc, msg, host, name, role)
+    on_token_staged: Callable[..., None] = _ignore  # (stream_id=, operation=)
+    on_native_delivery_failed: Callable[..., Awaitable[None]] = _ignore_async
+    on_authority_carried: Callable[..., Awaitable[None]] = _ignore_async  # (moved, successor, scheduled)
+
+
 class SpawnCtl:
     """spawn / await_spawn + receipt-confirmed brief delivery."""
 
@@ -345,6 +423,7 @@ class SpawnCtl:
         #: specs subsystem.
         self.specs = specs
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
+        self.hooks = SpawnCtlHooks()
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
         # sharing a key on this controller.
@@ -364,6 +443,8 @@ class SpawnCtl:
         # identity. Different idempotency keys must not race into two v2 rows
         # that both run `claude --resume` against the same transcript.
         self._resume_locks: dict[str, asyncio.Lock] = {}
+        # Launch and the durable prompt receipt share the same server-owned generation.
+        self._codex_resume_generations: dict[asyncio.Task[Any], str] = {}
         #: The existing SpawnCtl is the sole intent owner. This lock serializes
         #: startup, recurring, and test-triggered passes inside one daemon; the
         #: reservation owner CAS below fences an overlapping process.
@@ -502,8 +583,16 @@ class SpawnCtl:
             )
         # The whole-tree walk runs once, off the event loop; every id below
         # resolves from that one snapshot.
+        source_bindings = normalize_spec_binding_provenance(
+            source_row.get("spec_binding_provenance"), spec_ids=source_row.get("spec_ids"),
+        ) if inherited else ()
         try:
-            view = await spec_resolution_view(self.specs)
+            if qa_dispatch.classified(msg, msg):
+                ids = (*explicit, *(binding["spec_id"] for binding in source_bindings),
+                       effective_assignment(source_row) if inherited else None)
+                view = await spec_resolution_view(self.specs, ids=ids, admission=True)
+            else:
+                view = await spec_resolution_view(self.specs)
         except SpecResolutionUnavailable:
             raise VerbError("spec_unavailable", "fresh spec identity is unavailable") from None
         if source_row:
@@ -566,11 +655,6 @@ class SpawnCtl:
 
         granted_at = iso_now()
         if inherited:
-            source_bindings = normalize_spec_binding_provenance(
-                source_row.get("spec_binding_provenance"),
-                spec_ids=source_row.get("spec_ids"),
-            )
-
             def source_identity(value: str | None) -> str | None:
                 if not callable(canonicalizer):
                     return None
@@ -690,16 +774,19 @@ class SpawnCtl:
             view = getattr(binding, "spec_view", None)
             root = getattr(self.specs, "memory_root", None)
             def read():
-                try:
-                    if callable(getattr(view, "read_spec_text", None)):
-                        return {identity: small_tag(view.read_spec_text(identity)) for identity in ids}
-                    if root is None:
-                        raise ValueError("spec_root_unavailable")
-                    reader = SpecReader(root, identity_only=True)
-                    return {identity: small_tag(reader.read(identity)[3]) for identity in ids}
-                except (ValueError, OSError, UnicodeError, YAMLError):
-                    raise VerbError("spec_unavailable", "Restore readable canonical spec content before resubmitting.") from None
-            small = await asyncio.to_thread(read) if ids else {}
+                if callable(getattr(view, "read_spec_text", None)):
+                    return {identity: small_tag(view.read_spec_text(identity)) for identity in ids}
+                if root is None:
+                    raise ValueError("spec_root_unavailable")
+                reader = SpecReader(root, identity_only=True)
+                return {identity: small_tag(reader.read(identity)[3]) for identity in ids}
+            try:
+                if ids and qa and getattr(view, "admission_seal", None) is not None:
+                    small = await spec_resolution_view(self.specs, admission=True, tag_view=view, read_tags=read)
+                else:
+                    small = await asyncio.to_thread(read) if ids else {}
+            except (ValueError, OSError, UnicodeError, YAMLError):
+                raise VerbError("spec_unavailable", "Restore readable canonical spec content before resubmitting.") from None
             if isinstance(binding, _SpecBinding):
                 binding.small_read = (ids, small)
         if qa and any(small.values()):
@@ -761,6 +848,27 @@ class SpawnCtl:
             if outcome:
                 log.warning("Admitting commission for %s: %s", spec_id, outcome)
         return None
+
+    @staticmethod
+    def _refusal_qa_row(msg, role):
+        """The QA-relevant open-row fields at selection: role and phase.
+
+        Equivalent for classification to ``open_flds`` in ``_spawn_impl``, whose
+        spec binding carries only spec fields and whose overrides add only role
+        among the classified keys (pinned by a test).
+        """
+        return {**tmux_transport.open_fields(msg), "role": role}
+
+    def _provisioning_form(self, msg, role):
+        """The request form ``_lane_admission`` provisions: a promptless,
+        commandless lead. Its ``provision`` line is frozen, so this mirrors it;
+        a test pins the two equal."""
+        return (role in {"lead", "nexus"} and not self._prompt_requested(msg)
+                and not str(msg.get("command") or "").strip())
+
+    def _provisioning_applies(self, msg, binding, role):
+        """``_lane_admission`` decides provisioning only for an assigned binding."""
+        return bool(effective_assignment(binding)) and self._provisioning_form(msg, role)
 
     async def _lane_admission(self, msg, binding, role):
         """The same guard covers new work, supporting work, resume and scheduled fire."""
@@ -919,16 +1027,100 @@ class SpawnCtl:
             )
         return path, resume_cwd
 
+    async def _codex_resume_target(
+        self, msg: dict[str, Any], host: str, tmux: "tmux_transport.Tmux", session_id: str,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        # Host reachability and the public resume request shape were checked by
+        # the caller. An exact delivered retry can finish here before live-seat admission.
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if key:
+            recorded = await self.store.spawn_record_for_key(host, key)
+            if recorded and recorded["kind"] == "terminal" and recorded["row"].get("state") == "delivered":
+                row = recorded["row"]
+                if row.get("request_payload_hash") != self._spawn_payload_hash(msg):
+                    raise VerbError("idempotency_key_conflict", "key belongs to a different spawn request")
+                generation = (row.get("delivery_receipt") or {}).get("resume_generation")
+                request_id = str(row.get("request_id") or key)
+                replay = await self._reply_from_replay(host, request_id, "terminal", row, key)
+                if not generation or (replay.get("session") or {}).get("session_generation") != generation:
+                    raise VerbError("replayed_stream_dead", "the delivered Codex generation is no longer open")
+                raise _DeliveredCodexResume(replay)
+
+        def bound_transcript(row):
+            binding = (row or {}).get("observer_binding")
+            transcript = binding.get("transcript") if isinstance(binding, dict) else None
+            return transcript if isinstance(transcript, dict) else {}
+
+        matches = []
+        for row in await self.store.list_sessions(status=None):
+            if row.get("provider") != "codex":
+                continue
+            if bound_transcript(row).get("session_id") == session_id:
+                matches.append((row["host"], row["session_name"]))
+                if len(matches) == 2:
+                    break
+        if not matches:
+            raise VerbError("resume_transcript_not_found", "no retained Codex seat for this session")
+        if len(matches) != 1:
+            raise VerbError("resume_foreign_target", "multiple seats claim the Codex session")
+        matched_host, name = matches[0]
+        if matched_host != host:
+            raise VerbError("resume_target_host_mismatch", "retained Codex seat belongs to another host")
+        prior = await self.store.fetch_session(host, name)
+        transcript = bound_transcript(prior)
+        if not prior or prior.get("provider") != "codex" or transcript.get("session_id") != session_id:
+            raise VerbError("resume_foreign_target", "retained Codex session identity changed")
+        account = prior.get("account_binding") or {}
+        if (not account.get("alias") or account.get("provider") != "codex" or account.get("host") != host
+                or msg.get("account", account["alias"]) != account["alias"]):
+            raise VerbError("account_resume_cross_home_forbidden", "resume requires the retained Codex account")
+        if prior.get("status") != "closed":
+            raise VerbError("resume_session_already_live", "Codex seat must be closed before resume")
+        state = await tmux.session_state(name)
+        if state == "alive":
+            raise VerbError("resume_session_already_live", "Codex seat still has a live pane")
+        if state != "gone":
+            raise VerbError("resume_target_probe_failed", "could not confirm Codex pane absence")
+
+        file_id = transcript.get("file_id")
+        if (prior["observer_binding"].get("generation") != prior["session_generation"] or transcript.get("provider") != "codex"
+                or not isinstance(file_id, list) or len(file_id) != 2):
+            raise VerbError("resume_foreign_target", "Codex transcript has no matching observer proof")
+        path = transcript.get("path")
+        root = account.get("transcript_root")
+        if (not isinstance(root, str) or not os.path.isabs(root) or not isinstance(path, str)
+                or not Path(path).is_relative_to(root)):
+            raise VerbError("account_resume_cross_home_forbidden", "rollout is outside the retained account")
+
+        args = ("-c", _CODEX_RESUME_PROBE, root, path, session_id, *map(str, file_id))
+        if self.hosts is None:
+            rc, output = await tmux_transport._exec(sys.executable, *args, timeout=15)
+        else:
+            rc, output = await self.hosts.run_command(host, "python3", *args, timeout=15)
+        if rc == 0:
+            try:
+                state, cwd = json.loads(output)
+            except (ValueError, TypeError):
+                state, cwd = "invalid", ""
+            if state == "ok" and isinstance(cwd, str) and os.path.isabs(cwd):
+                return name, path, cwd, prior
+            if state == "missing":
+                raise VerbError("resume_transcript_not_found", "retained Codex rollout is missing")
+            if state == "foreign":
+                raise VerbError("resume_foreign_target", "Codex rollout conflicts with retained identity")
+        raise VerbError("resume_target_probe_failed", "target-host Codex rollout could not be verified")
+
     async def _resolve_resume_target(
         self, msg: dict[str, Any], host: str, tmux: "tmux_transport.Tmux",
     ) -> tuple[str, str, str, dict[str, Any] | None]:
         session_id = self._canonical_resume_id(msg.get("resume_session_id"))
-        if str(msg.get("provider") or "").strip() != "claude":
-            raise VerbError("resume_unsupported_provider", "only Claude sessions can resume")
+        provider = str(msg.get("provider") or "").strip()
+        if provider not in {"claude", "codex"}:
+            raise VerbError("resume_unsupported_provider", "only Claude and Codex sessions can resume")
         if str(msg.get("command") or "").strip():
             raise VerbError(
                 "resume_requires_native_launch",
-                "resume cannot override the supported native Claude launcher",
+                "resume cannot override the supported native launcher",
             )
         if any(
             msg.get(field)
@@ -943,6 +1135,9 @@ class SpawnCtl:
                 "resume_conflicts_with_identity",
                 "resume resolves its lifecycle row; session_name cannot be supplied",
             )
+
+        if provider == "codex":
+            return await self._codex_resume_target(msg, host, tmux, session_id)
 
         matches = await self.store.sessions_for_claude_session_id(session_id)
         local_matches = [row for row in matches if str(row.get("host") or "") == host]
@@ -1076,8 +1271,10 @@ class SpawnCtl:
         native_initial_prompt: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         """Stage a native Codex prompt or bound the legacy paste wire text."""
+        generation = self._codex_resume_generations.get(asyncio.current_task())
+        resume_fields = {"resume_generation": generation} if generation else {}
         if not text:
-            return "", {"state": "not_requested"}
+            return "", {"state": "not_requested", **resume_fields}
         from claude_jsonl_norm import strip_peer_delivery_envelope
         payload = strip_peer_delivery_envelope(text)
         header = text[:len(text) - len(payload)]
@@ -1086,6 +1283,7 @@ class SpawnCtl:
         if size < tmux_transport.INITIAL_PROMPT_STAGE_THRESHOLD_BYTES:
             if not native_initial_prompt:
                 receipt = {
+                    **resume_fields,
                     "transport": "direct",
                     "prompt_sha256": hashlib.sha256(data).hexdigest(),
                     "prompt_size_bytes": size,
@@ -1098,6 +1296,7 @@ class SpawnCtl:
         )
         receipt = delivery_receipt
         receipt.update({
+            **resume_fields,
             "transport": "native_argv" if native_initial_prompt else "staged",
             "stage_host": stage_host,
             "stage_path": str(path),
@@ -1179,10 +1378,7 @@ class SpawnCtl:
             await stager(plan.stream_token_file, plan.stream_token.encode("utf-8"))
         except Exception as exc:  # never expose transport/token/command bytes
             raise VerbError("token_stage_failed", "private stream token could not be staged") from exc
-        self.token_telemetry.record_issuance(
-            stream_id=f"{host}:{name}",
-            operation=f"spawn:{provider}",
-        )
+        self.hooks.on_token_staged(stream_id=f"{host}:{name}", operation=f"spawn:{provider}")
 
     async def _raw_command_launch(self, msg, host, name, command, machine):
         machine = machine or launch.local_machine(host)
@@ -1390,6 +1586,7 @@ class SpawnCtl:
         self, name: str, marker: str, timeout: float, *, since: str | None = None,
         tmux: tmux_transport.Tmux | None = None, reset_guard: bool = False,
         absolute_deadline: float | None = None,
+        observation: list[str] | None = None,
     ) -> bool:
         """Poll a boot or receipt marker; `since` excludes an old matching echo."""
         tmux = tmux or self.tmux
@@ -1409,6 +1606,8 @@ class SpawnCtl:
             except VerbError as exc:
                 if exc.code != "tmux_timeout":
                     raise
+            if observation is not None:
+                observation[:] = [raw_capture]
             if reset_guard and raw_capture and codex_reset_interstitial_visible(raw_capture):
                 raise VerbError(
                     CODEX_RESET_BLOCKED,
@@ -1575,28 +1774,11 @@ class SpawnCtl:
 
     async def _notice_native_delivery_failure(self, host, name, request_id, parent_id, code, pane):
         from boot_ready import codex_trust_dialog_visible
-        from message_envelopes import build_notice_body
         classification = ("reset_interstitial" if codex_reset_interstitial_visible(pane)
                           else "trust_dialog" if codex_trust_dialog_visible(pane) else "silent")
         log.warning("native_initial_prompt_delivery_failed stream=%s key=%s failure_code=%s pane=%s",
                     f"{host}:{name}", request_id, code, classification)
-        if not parent_id or ":" not in parent_id:
-            return
-        notice_id = "spawn-delivery-failed:" + hashlib.sha256(
-            json.dumps([host, name, request_id]).encode()).hexdigest()
-        try:
-            parent = await self.store.fetch_session(*self.sessions.split(parent_id))
-            await self.store.enqueue_outbound_notice(
-                notice_id=notice_id, tell_id=notice_id, kind="spawn_delivery_failed", dedupe_key=notice_id,
-                recipient_stream_id=parent_id, source_stream_id=f"{host}:{name}",
-                body=build_notice_body(notice_id,
-                    f"Native spawn delivery failed for {host}:{name}; key={request_id}; "
-                    f"failure_code={code}; pane_classification={classification}. "
-                    "Inspect the existing spawn handle before recovery; do not spawn a duplicate."),
-                metadata={"failure_code": code, "pane_classification": classification,
-                          "parent_generation": (parent or {}).get("session_generation")})
-        except Exception:
-            log.exception("native failure parent notice persistence failed stream=%s", f"{host}:{name}")
+        await self.hooks.on_native_delivery_failed(host, name, request_id, parent_id, code, classification)
 
     # -- spawn -------------------------------------------------------------
 
@@ -1798,6 +1980,9 @@ class SpawnCtl:
             context = actor_context.set((auth.get('stream_id'), auth.get('session_generation')))
         try:
             task = asyncio.create_task(self._spawn_effect_guarded(msg, local_host, admission=admission))
+            # Only this external request's own effect task may spend its decision.
+            from account_runtime import transfer_ingress
+            transfer_ingress("spawn", task)
         finally:
             if context is not None:
                 actor_context.reset(context)
@@ -1898,7 +2083,7 @@ class SpawnCtl:
         *,
         admission: asyncio.Future[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Serialize one native Claude identity through complete admission.
+        """Serialize one native session identity through complete admission.
 
         The ordinary stream-name reservation cannot protect a purged-row resume:
         two requests could otherwise mint different v2 names for one transcript.
@@ -1913,7 +2098,17 @@ class SpawnCtl:
         host = str(msg.get("host") or local_host).strip()
         lock = self._resume_locks.setdefault(f"{host}:{session_id}", asyncio.Lock())
         async with lock:
-            return await self._spawn_impl(msg, local_host, admission=admission)
+            if str(msg.get("provider") or "").strip() != "codex":
+                return await self._spawn_impl(msg, local_host, admission=admission)
+            generation = assistant_restore.service_session_generation(msg) or uuid.uuid4().hex
+            task = asyncio.current_task()
+            self._codex_resume_generations[task] = generation
+            try:
+                return await self._spawn_impl(msg, local_host, admission=admission)
+            except _DeliveredCodexResume as delivered:
+                return delivered.reply
+            finally:
+                self._codex_resume_generations.pop(task)
 
     async def admit_schedule(
         self, msg: dict[str, Any], local_host: str, *, admission_name: str
@@ -2383,42 +2578,49 @@ class SpawnCtl:
         # Reserve the stream and its creation identity before any pane exists.
         # The existing atomic claim still decides concurrent NEW same-key fires.
         nonce = uuid.uuid4().hex
-        if idempotency_key:
-            # Atomic check+claim: exactly one concurrent same-key caller wins
-            # `claimed`; the rest `replay` the winner's session (no second pane).
-            claim = await self.store.atomic_claim_or_replay(
-                host, name, idempotency_key=idempotency_key,
-                request_payload_hash=payload_hash, ttl_s=RESERVATION_TTL_S,
-                request_id=request_id, nonce=nonce, owner_instance_id=self.instance_id,
-                refuse_if_held=True,
-                **({"qualification_message": qualification} if qualification is not None else {}),
-            )
-            status = claim["status"]
-            if status == "replay":
-                return await self._reply_from_replay(
-                    host, request_id, claim["kind"], claim["row"], idempotency_key
+        # A claim interrupted after its commit and before it returns may hold
+        # this fresh nonce's row. The settle matches that nonce, so a refused or
+        # replayed claim, which wrote no row with it, is never touched.
+        try:
+            if idempotency_key:
+                # Atomic check+claim: exactly one concurrent same-key caller wins
+                # `claimed`; the rest `replay` the winner's session (no second pane).
+                claim = await self.store.atomic_claim_or_replay(
+                    host, name, idempotency_key=idempotency_key,
+                    request_payload_hash=payload_hash, ttl_s=RESERVATION_TTL_S,
+                    request_id=request_id, nonce=nonce, owner_instance_id=self.instance_id,
+                    refuse_if_held=True,
+                    **({"qualification_message": qualification} if qualification is not None else {}),
                 )
-            if status == "conflict":
-                raise VerbError(
-                    "idempotency_key_conflict",
-                    f"idempotency_key already bound to a different spawn payload on {host}",
-                )
-            # The hold is enforced INSIDE the atomic claim (QA cycle-3 astra-[3]),
-            # so a freeze set after the pre-check above cannot slip a new seat in.
-            if status == "frozen":
-                raise VerbError("spawn_frozen", self._frozen_reason(host, hold))
-            if status != "claimed":
+                status = claim["status"]
+                if status == "replay":
+                    return await self._reply_from_replay(
+                        host, request_id, claim["kind"], claim["row"], idempotency_key
+                    )
+                if status == "conflict":
+                    raise VerbError(
+                        "idempotency_key_conflict",
+                        f"idempotency_key already bound to a different spawn payload on {host}",
+                    )
+                # The hold is enforced INSIDE the atomic claim (QA cycle-3 astra-[3]),
+                # so a freeze set after the pre-check above cannot slip a new seat in.
+                if status == "frozen":
+                    raise VerbError("spawn_frozen", self._frozen_reason(host, hold))
+                if status != "claimed":
+                    raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
+                await self._record_protected_handoff(msg, host, name, idempotency_key)
+            elif not await self.store.reserve_stream_id(
+                host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
+                nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
+            ):
+                # Keyless NEW admission: the reservation is refused in-txn if held; a
+                # sticky hold re-read only picks the error (spawn_frozen vs unavailable).
+                if await self.store.get_spawn_admission_hold(host) is not None:
+                    raise VerbError("spawn_frozen", self._frozen_reason(host, None))
                 raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
-            await self._record_protected_handoff(msg, host, name, idempotency_key)
-        elif not await self.store.reserve_stream_id(
-            host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
-            nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
-        ):
-            # Keyless NEW admission: the reservation is refused in-txn if held; a
-            # sticky hold re-read only picks the error (spawn_frozen vs unavailable).
-            if await self.store.get_spawn_admission_hold(host) is not None:
-                raise VerbError("spawn_frozen", self._frozen_reason(host, None))
-            raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
+        except BaseException:
+            await self._settle_unresolved_spawn(host, name, request_id, nonce)
+            raise
 
         # A reservation does not prove tmux ownership; never kill an ambiguous pane.
         # The persisted open-row columns: v1's base fields, then the resolved
@@ -2451,6 +2653,12 @@ class SpawnCtl:
         boot_semaphore: asyncio.Semaphore | None = None
         keep_reservation = False
         intent_recorded = False
+        # An exit without a confirmed disposition: the in-memory flag may lag a
+        # committed intent, so teardown settles through the Store instead.
+        unresolved = False
+        # Set on entry to the ordinary confirmed-failure write: an escape from
+        # there on keeps the base teardown, so a committed failure frees the name.
+        failure_recording = False
         # Preserve prompt intent across failures before `_prepare_brief`.
         delivery_receipt: dict[str, Any] = {
             "state": "requested" if self._prompt_requested(msg) else "not_requested"
@@ -2676,297 +2884,308 @@ class SpawnCtl:
                 return reply
             raise RuntimeError("prompt spawn retry loop exhausted without an outcome")
         except Exception as exc:
-            # Daemon settlement is scoped below to this intent/request and its
-            # created generation. A retired initiator cannot disable rollback.
-            from store_host_transfer import actor_context
-            actor_context.set(None)
-            if isinstance(exc, SpecInputsUnavailable):
-                exc = VerbError("spec_source_changed", "source lifecycle or spec binding changed")
-            reason = getattr(exc, "code", None) or "spawn_failed"
-            if await self.store.spawn_cancelled(host, name, request_id):
-                keep_reservation = intent_recorded
-                if not created[0] and not creation_uncertain[0]:
-                    for res in await self.store.reservations(include_expired=True):
-                        if (res["host"], res["session_name"], res.get("request_id")) == (host, name, request_id):
-                            await self._cleanup_cancelled_spawn(res)
-                return {
-                    "type": "spawn.cancelled", "ok": False, "state": "cancelled",
-                    "stream_id": f"{host}:{name}", "request_id": request_id,
-                }
-            if (delivery_receipt.get("transport") == "native_argv"
-                    and reason in {"native_initial_prompt_delivery_failed", CODEX_RESET_BLOCKED}):
-                pane = str(getattr(exc, "extra", {}).get("pane_capture") or "")
-                if not pane:
-                    try:
-                        pane = await tmux.capture(name)
-                    except Exception:
-                        pane = ""
-                await self._notice_native_delivery_failure(host, name, request_id,
-                    str(open_flds.get("parent_stream_id") or ""), reason, pane)
-            account = open_flds.get("account_binding")
-            if isinstance(exc, VerbError) and isinstance(account, dict):
-                exc.extra.update(host=host, provider=account["provider"], account=account["alias"])
-            outcome_fields: dict[str, Any] = {}
-            if reason == CODEX_RESET_BLOCKED:
-                # The provider pane is intentionally left OPEN and alive.  The
-                # operator must resolve the interstitial directly; this daemon
-                # records the block but never pastes, presses Enter, retries,
-                # reconciles, adopts, or kills this pane on that signal.
-                keep_reservation = True
-                blocked_receipt = {
-                    **delivery_receipt,
-                    "state": "blocked",
-                    "delivery_status": "blocked",
-                    "failure_code": CODEX_RESET_BLOCKED,
-                    "readiness_reason": CODEX_RESET_BLOCKED,
-                    "bootstrap_state": CODEX_RESET_BLOCKED,
-                    "submission_confirmed": False,
-                }
-                try:
-                    blocked_receipt = await self._persist_reset_blocked_spawn(
-                        host,
-                        name,
-                        request_id,
-                        open_flds,
-                        brief,
-                        delivery_receipt,
-                        spawn_generation=spawn_generation,
-                        idempotency_key=idempotency_key,
-                        payload_hash=payload_hash,
-                        operator_initiated_top_level=(
-                            not open_flds.get("parent_stream_id")
-                            and not open_flds.get("handoff_from_stream_id")
-                            and bool((msg.get("_auth_context") or {}).get("operator_authenticated"))
-                        ),
-                    )
-                except Exception:  # noqa: BLE001 - never authorize cleanup on a write failure
-                    log.exception("could not persist reset-blocked spawn for %s:%s", host, name)
-                if isinstance(exc, VerbError):
-                    exc.extra.update({
-                        "readiness_reason": CODEX_RESET_BLOCKED,
-                        "reset_blocked": True,
-                        "retryable": False,
-                        "nonretryable": True,
-                        "pane_preserved": True,
-                        "stream_id": f"{host}:{name}",
-                        "initial_prompt_delivery": blocked_receipt,
-                    })
-                raise
-            if creation_uncertain[0] and not created[0]:
-                # `tmux new-session` timed out and its follow-up liveness probe
-                # remained inconclusive.  We cannot prove a pane exists, and so
-                # cannot kill it; equally, we must not release the only durable
-                # handle if recording its pane evidence fails.  The intent was
-                # written before the launch attempt and is enough for the
-                # existing reconciler to settle it later. The requester gets a
-                # typed pre-admission error, never an unowned success handle.
-                keep_reservation = True
-                try:
-                    await self.store.mark_tmux_created(host, name, request_id=request_id)
-                except Exception:  # noqa: BLE001 - retain the already-durable intent
-                    log.exception("could not mark creation-uncertain pane %s:%s", host, name)
-                raise VerbError(
-                    "spawn_launch_unconfirmed",
-                    f"{reason}: creation unconfirmed before durable admission",
-                )
-            # DATA-only (rpc_delivery_determinism lane, outcome-matrix ownership):
-            # attach a truthful failed receipt on ANY prompt-requested failure,
-            # including one raised BEFORE staging (no transport yet) — not only the
-            # direct/staged paths. This closes the missing-receipt gap where a
-            # prompt-bearing spawn that hit the live-pane collision recorded no
-            # receipt at all. It does NOT change kill/confirm SEMANTICS:
-            # `_rollback_kill`, `mark_closed` conditions, and confirm timeouts below
-            # are untouched (lane 2 surface).
-            prompt_involved = (
-                delivery_receipt.get("transport") in {"direct", "staged", "native_argv"}
-                or delivery_receipt.get("state") not in (None, "not_requested")
-            )
-            if prompt_involved:
-                if delivery_receipt.get("state") != "delivered":
-                    delivery_receipt = {
+            try:
+                # Daemon settlement is scoped below to this intent/request and its
+                # created generation. A retired initiator cannot disable rollback.
+                from store_host_transfer import actor_context
+                actor_context.set(None)
+                if isinstance(exc, SpecInputsUnavailable):
+                    exc = VerbError("spec_source_changed", "source lifecycle or spec binding changed")
+                reason = getattr(exc, "code", None) or "spawn_failed"
+                if await self.store.spawn_cancelled(host, name, request_id):
+                    keep_reservation = intent_recorded
+                    if not created[0] and not creation_uncertain[0]:
+                        for res in await self.store.reservations(include_expired=True):
+                            if (res["host"], res["session_name"], res.get("request_id")) == (host, name, request_id):
+                                await self._cleanup_cancelled_spawn(res)
+                    return {
+                        "type": "spawn.cancelled", "ok": False, "state": "cancelled",
+                        "stream_id": f"{host}:{name}", "request_id": request_id,
+                    }
+                if (delivery_receipt.get("transport") == "native_argv"
+                        and reason in {"native_initial_prompt_delivery_failed", CODEX_RESET_BLOCKED}):
+                    pane = str(getattr(exc, "extra", {}).get("pane_capture") or "")
+                    if not pane:
+                        try:
+                            pane = await tmux.capture(name)
+                        except Exception:
+                            pane = ""
+                    await self._notice_native_delivery_failure(host, name, request_id,
+                        str(open_flds.get("parent_stream_id") or ""), reason, pane)
+                account = open_flds.get("account_binding")
+                if isinstance(exc, VerbError) and isinstance(account, dict):
+                    exc.extra.update(host=host, provider=account["provider"], account=account["alias"])
+                outcome_fields: dict[str, Any] = {}
+                if reason == CODEX_RESET_BLOCKED:
+                    # The provider pane is intentionally left OPEN and alive.  The
+                    # operator must resolve the interstitial directly; this daemon
+                    # records the block but never pastes, presses Enter, retries,
+                    # reconciles, adopts, or kills this pane on that signal.
+                    keep_reservation = True
+                    blocked_receipt = {
                         **delivery_receipt,
-                        "state": "failed",
-                        "delivery_status": "failed",
-                        "failure_code": reason,
-                        "failure_reason": str(exc),
-                        "delivery_failed_at": iso_now(),
+                        "state": "blocked",
+                        "delivery_status": "blocked",
+                        "failure_code": CODEX_RESET_BLOCKED,
+                        "readiness_reason": CODEX_RESET_BLOCKED,
+                        "bootstrap_state": CODEX_RESET_BLOCKED,
+                        "submission_confirmed": False,
                     }
-                outcome_fields = {
-                    "delivery_evidence": "failed",
-                    "delivery_receipt": delivery_receipt,
-                }
-            # Admission owns the pane, but a missing proof is not proof that it
-            # failed. Preserve its handle until a definitive observation arrives.
-            proof_preserved = False
-            proof_preservation_basis = "identity-matched pane remains alive"
-            if reason in {
-                "prompt_delivery_failed",
-                "native_initial_prompt_delivery_failed",
-                "boot_binding_indeterminate",
-            } and created[0]:
-                if str(open_flds.get("provider") or "") == "codex":
-                    # A Codex pane that is alive OR of ambiguous liveness keeps
-                    # its handle: rolling one back on an inconclusive probe kills
-                    # real work. This is the retained ownership rule, previously
-                    # keyed on attestation presence only because the manifest was
-                    # mandatory and therefore always present for Codex.
-                    pane_state = await self._session_state_for_wait(name, tmux)
-                    proof_preserved = pane_state != "gone"
-                    proof_preservation_basis = (
-                        "codex pane remains alive or liveness is ambiguous"
-                    )
-                else:
-                    proof_preserved = await self._current_spawn_pane_verified_alive(
-                        host, name, tmux, expected_generation=spawn_generation,
-                    )
-            if proof_preserved:
-                keep_reservation = True
-                proof_pending_reason = (
-                    str(exc)
-                    if reason in {
-                        "boot_binding_indeterminate",
-                        "native_initial_prompt_delivery_failed",
-                    }
-                    else str(
-                        delivery_receipt.get("proof_watermark_reason")
-                        or self._submission_proof_failures.pop(f"{host}:{name}", "")
-                        or "prompt_delivery_unproven"
-                    )
-                )
-                delivery_receipt = {
-                    **delivery_receipt,
-                    "state": "indeterminate",
-                    "delivery_status": "indeterminate",
-                    "bootstrap_state": "starting",
-                    "proof_state": (
-                        "unreachable"
-                        if delivery_receipt.get("proof_watermark_state") == "unreachable"
-                        else "pending"
-                    ),
-                    "proof_watermark": delivery_receipt.get("proof_watermark"),
-                    "proof_watermark_state": delivery_receipt.get("proof_watermark_state"),
-                    "proof_watermark_reason": delivery_receipt.get("proof_watermark_reason"),
-                    "failure_code": reason,
-                    "failure_reason": str(exc),
-                    "delivery_failed_at": iso_now(),
-                }
-                async with self.sessions._lifecycle_lock(host, name):
-                    current_row = await self.store.fetch_session(host, name)
-                    current_created_at = ""
-                    if (
-                        isinstance(current_row, dict)
-                        and str(current_row.get("session_generation") or "") == spawn_generation
-                    ):
-                        current_created_at = str(current_row.get("created_at") or "")
-                    row = await self.store.update_session(
-                        host, name,
-                        expected_generation=current_created_at,
-                        bootstrap_state="starting",
-                    )
-                if row is None:
-                    return self._starting_spawn_reply(
-                        host, name, request_id,
-                        "prompt_delivery_failed: lifecycle advanced",
-                        delivery_receipt,
-                    )
-                failure_reason = f"{proof_pending_reason}: {proof_preservation_basis}"
-                await self.store.set_spawn_outcome(
-                    host, name, "indeterminate", request_id=request_id,
-                    reason=failure_reason,
-                    delivery_evidence="live_pane_unproven",
-                    delivery_receipt=delivery_receipt,
-                    effective_model=open_flds.get("effective_model"),
-                    effective_effort=open_flds.get("effective_effort"),
-                    idempotency_key=idempotency_key or None,
-                    request_payload_hash=payload_hash or None,
-                )
-                await self._publish_spawn_state(host, name, "starting")
-                return self._starting_spawn_reply(
-                    host, name, request_id, proof_pending_reason, delivery_receipt,
-                )
-            # Cleanup is scoped to the pane THIS spawn created — tracked
-            # explicitly, never inferred from the name. Best-effort: a remote
-            # kill that itself times out must not mask the original failure nor
-            # skip recording the outcome (SessionReconciler re-collects a stray pane).
-            row = None
-            if created[0]:
-                rolled_back = await self._rollback_kill(
-                    host, name, tmux, expected_generation=spawn_generation,
-                )
-                if not rolled_back:
+                    try:
+                        blocked_receipt = await self._persist_reset_blocked_spawn(
+                            host,
+                            name,
+                            request_id,
+                            open_flds,
+                            brief,
+                            delivery_receipt,
+                            spawn_generation=spawn_generation,
+                            idempotency_key=idempotency_key,
+                            payload_hash=payload_hash,
+                            operator_initiated_top_level=(
+                                not open_flds.get("parent_stream_id")
+                                and not open_flds.get("handoff_from_stream_id")
+                                and bool((msg.get("_auth_context") or {}).get("operator_authenticated"))
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001 - never authorize cleanup on a write failure
+                        log.exception("could not persist reset-blocked spawn for %s:%s", host, name)
+                    if isinstance(exc, VerbError):
+                        exc.extra.update({
+                            "readiness_reason": CODEX_RESET_BLOCKED,
+                            "reset_blocked": True,
+                            "retryable": False,
+                            "nonretryable": True,
+                            "pane_preserved": True,
+                            "stream_id": f"{host}:{name}",
+                            "initial_prompt_delivery": blocked_receipt,
+                        })
+                    raise
+                if creation_uncertain[0] and not created[0]:
+                    # `tmux new-session` timed out and its follow-up liveness probe
+                    # remained inconclusive.  We cannot prove a pane exists, and so
+                    # cannot kill it; equally, we must not release the only durable
+                    # handle if recording its pane evidence fails.  The intent was
+                    # written before the launch attempt and is enough for the
+                    # existing reconciler to settle it later. The requester gets a
+                    # typed pre-admission error, never an unowned success handle.
                     keep_reservation = True
                     try:
                         await self.store.mark_tmux_created(host, name, request_id=request_id)
                     except Exception:  # noqa: BLE001 - retain the already-durable intent
-                        log.exception("could not mark rollback-unconfirmed pane %s:%s", host, name)
-                    return self._starting_spawn_reply(
-                        host, name, request_id, f"{reason}: rollback unconfirmed", delivery_receipt
+                        log.exception("could not mark creation-uncertain pane %s:%s", host, name)
+                    raise VerbError(
+                        "spawn_launch_unconfirmed",
+                        f"{reason}: creation unconfirmed before durable admission",
                     )
-                # Admission now precedes readiness and delivery, so every
-                # confirmed rollback can have an OPEN row to settle. Close it,
-                # but ONLY on a CONFIRMED death: the tri-state `session_state`
-                # tells "gone" (tmux exit 1) apart from "unreachable" (a dropped
-                # ssh reads as no-pane), so a remote kill racing an ssh blip never
-                # marks a row closed over a live remote pane (the
-                # `row_closed_tree_alive` cascade the close ladder forbids).
-                pane_gone = await tmux.session_state(name) == "gone"
-            elif admission is not None and admission.done():
-                row = await self.store.fetch_session(host, name)
-            # Key the FAILED outcome (DATA-only) so a same-key retry finds this
-            # terminal failure after the reservation is released and replays it
-            # truthfully (Outcome Matrix class B) instead of minting a new pane.
-            failure_reason = f"{reason}: {exc}"
-            await self.store.set_spawn_outcome(
-                host, name, "failed", request_id=request_id, reason=failure_reason,
-                idempotency_key=idempotency_key or None,
-                request_payload_hash=payload_hash or None,
-                # Defect 2 (spawn_outcomes coverage/semantics spec): `boot_not_ready`
-                # is the bounded readiness poll timing out, not a boot verdict --
-                # admission already happened. Flag it so a consumer can tell this
-                # apart from a genuine boot/registration failure without parsing
-                # `reason` prose (AC3).
-                readiness_timed_out=(reason == "boot_not_ready"),
-                **outcome_fields,
-            )
-            await self._publish_spawn_state(
-                host, name, "failed", reason=failure_reason,
-            )
-            if created[0] and pane_gone and await self.store.fetch_session(host, name):
-                # Rollback has only confirmed the tmux pane is gone. It has
-                # not captured the process/boot identity needed to prove an
-                # empty tree, so leave a durable unknown for the closed
-                # survivor reconciler instead of silently recording reaped.
-                await self.sessions.mark_closed(
-                    host, name, reason=failure_reason,
-                    reap_status="unknown", survivors=[],
-                    expected_generation=spawn_generation,
-                    close_kind="spawn_rollback",
+                # DATA-only (rpc_delivery_determinism lane, outcome-matrix ownership):
+                # attach a truthful failed receipt on ANY prompt-requested failure,
+                # including one raised BEFORE staging (no transport yet) — not only the
+                # direct/staged paths. This closes the missing-receipt gap where a
+                # prompt-bearing spawn that hit the live-pane collision recorded no
+                # receipt at all. It does NOT change kill/confirm SEMANTICS:
+                # `_rollback_kill`, `mark_closed` conditions, and confirm timeouts below
+                # are untouched (lane 2 surface).
+                prompt_involved = (
+                    delivery_receipt.get("transport") in {"direct", "staged", "native_argv"}
+                    or delivery_receipt.get("state") not in (None, "not_requested")
                 )
-            elif (
-                isinstance(row, dict)
-                and str(row.get("session_generation") or "") == spawn_generation
-            ):
-                await self.sessions.mark_closed(
-                    host, name, reason=failure_reason,
-                    expected_generation=spawn_generation,
-                    close_kind="spawn_rollback",
+                if prompt_involved:
+                    if delivery_receipt.get("state") != "delivered":
+                        delivery_receipt = {
+                            **delivery_receipt,
+                            "state": "failed",
+                            "delivery_status": "failed",
+                            "failure_code": reason,
+                            "failure_reason": str(exc),
+                            "delivery_failed_at": iso_now(),
+                        }
+                    outcome_fields = {
+                        "delivery_evidence": "failed",
+                        "delivery_receipt": delivery_receipt,
+                    }
+                # Admission owns the pane, but a missing proof is not proof that it
+                # failed. Preserve its handle until a definitive observation arrives.
+                proof_preserved = False
+                proof_preservation_basis = "identity-matched pane remains alive"
+                if reason in {
+                    "prompt_delivery_failed",
+                    "native_initial_prompt_delivery_failed",
+                    "boot_binding_indeterminate",
+                } and created[0]:
+                    if str(open_flds.get("provider") or "") == "codex":
+                        # A Codex pane that is alive OR of ambiguous liveness keeps
+                        # its handle: rolling one back on an inconclusive probe kills
+                        # real work. This is the retained ownership rule, previously
+                        # keyed on attestation presence only because the manifest was
+                        # mandatory and therefore always present for Codex.
+                        pane_state = await self._session_state_for_wait(name, tmux)
+                        proof_preserved = pane_state != "gone"
+                        proof_preservation_basis = (
+                            "codex pane remains alive or liveness is ambiguous"
+                        )
+                    else:
+                        proof_preserved = await self._current_spawn_pane_verified_alive(
+                            host, name, tmux, expected_generation=spawn_generation,
+                        )
+                if proof_preserved:
+                    keep_reservation = True
+                    proof_pending_reason = (
+                        str(exc)
+                        if reason in {
+                            "boot_binding_indeterminate",
+                            "native_initial_prompt_delivery_failed",
+                        }
+                        else str(
+                            delivery_receipt.get("proof_watermark_reason")
+                            or self._submission_proof_failures.pop(f"{host}:{name}", "")
+                            or "prompt_delivery_unproven"
+                        )
+                    )
+                    delivery_receipt = {
+                        **delivery_receipt,
+                        "state": "indeterminate",
+                        "delivery_status": "indeterminate",
+                        "bootstrap_state": "starting",
+                        "proof_state": (
+                            "unreachable"
+                            if delivery_receipt.get("proof_watermark_state") == "unreachable"
+                            else "pending"
+                        ),
+                        "proof_watermark": delivery_receipt.get("proof_watermark"),
+                        "proof_watermark_state": delivery_receipt.get("proof_watermark_state"),
+                        "proof_watermark_reason": delivery_receipt.get("proof_watermark_reason"),
+                        "failure_code": reason,
+                        "failure_reason": str(exc),
+                        "delivery_failed_at": iso_now(),
+                    }
+                    async with self.sessions._lifecycle_lock(host, name):
+                        current_row = await self.store.fetch_session(host, name)
+                        current_created_at = ""
+                        if (
+                            isinstance(current_row, dict)
+                            and str(current_row.get("session_generation") or "") == spawn_generation
+                        ):
+                            current_created_at = str(current_row.get("created_at") or "")
+                        row = await self.store.update_session(
+                            host, name,
+                            expected_generation=current_created_at,
+                            bootstrap_state="starting",
+                        )
+                    if row is None:
+                        return self._starting_spawn_reply(
+                            host, name, request_id,
+                            "prompt_delivery_failed: lifecycle advanced",
+                            delivery_receipt,
+                        )
+                    failure_reason = f"{proof_pending_reason}: {proof_preservation_basis}"
+                    await self.store.set_spawn_outcome(
+                        host, name, "indeterminate", request_id=request_id,
+                        reason=failure_reason,
+                        delivery_evidence="live_pane_unproven",
+                        delivery_receipt=delivery_receipt,
+                        effective_model=open_flds.get("effective_model"),
+                        effective_effort=open_flds.get("effective_effort"),
+                        idempotency_key=idempotency_key or None,
+                        request_payload_hash=payload_hash or None,
+                    )
+                    await self._publish_spawn_state(host, name, "starting")
+                    return self._starting_spawn_reply(
+                        host, name, request_id, proof_pending_reason, delivery_receipt,
+                    )
+                # Cleanup is scoped to the pane THIS spawn created — tracked
+                # explicitly, never inferred from the name. Best-effort: a remote
+                # kill that itself times out must not mask the original failure nor
+                # skip recording the outcome (SessionReconciler re-collects a stray pane).
+                row = None
+                pane_gone = False
+                if created[0]:
+                    rolled_back = await self._rollback_kill(
+                        host, name, tmux, expected_generation=spawn_generation,
+                    )
+                    if not rolled_back:
+                        keep_reservation = True
+                        try:
+                            await self.store.mark_tmux_created(host, name, request_id=request_id)
+                        except Exception:  # noqa: BLE001 - retain the already-durable intent
+                            log.exception("could not mark rollback-unconfirmed pane %s:%s", host, name)
+                        return self._starting_spawn_reply(
+                            host, name, request_id, f"{reason}: rollback unconfirmed", delivery_receipt
+                        )
+                    # Admission now precedes readiness and delivery, so every
+                    # confirmed rollback can have an OPEN row to settle. Close it,
+                    # but ONLY on a CONFIRMED death: the tri-state `session_state`
+                    # tells "gone" (tmux exit 1) apart from "unreachable" (a dropped
+                    # ssh reads as no-pane), so a remote kill racing an ssh blip never
+                    # marks a row closed over a live remote pane (the
+                    # `row_closed_tree_alive` cascade the close ladder forbids).
+                    pane_gone = await tmux.session_state(name) == "gone"
+                elif admission is not None and admission.done():
+                    row = await self.store.fetch_session(host, name)
+                # Key the FAILED outcome (DATA-only) so a same-key retry finds this
+                # terminal failure after the reservation is released and replays it
+                # truthfully (Outcome Matrix class B) instead of minting a new pane.
+                failure_reason = f"{reason}: {exc}"
+                failure_recording = True
+                await self.store.set_spawn_outcome(
+                    host, name, "failed", request_id=request_id, reason=failure_reason,
+                    idempotency_key=idempotency_key or None,
+                    request_payload_hash=payload_hash or None,
+                    # Defect 2 (spawn_outcomes coverage/semantics spec): `boot_not_ready`
+                    # is the bounded readiness poll timing out, not a boot verdict --
+                    # admission already happened. Flag it so a consumer can tell this
+                    # apart from a genuine boot/registration failure without parsing
+                    # `reason` prose (AC3).
+                    readiness_timed_out=(reason == "boot_not_ready"),
+                    **outcome_fields,
                 )
-                if emit_if_changed := getattr(
-                    getattr(self.sessions, "_inventory_emitter", None), "emit_if_changed", None,
+                await self._publish_spawn_state(
+                    host, name, "failed", reason=failure_reason,
+                )
+                if created[0] and pane_gone and await self.store.fetch_session(host, name):
+                    # Rollback has only confirmed the tmux pane is gone. It has
+                    # not captured the process/boot identity needed to prove an
+                    # empty tree, so leave a durable unknown for the closed
+                    # survivor reconciler instead of silently recording reaped.
+                    await self.sessions.mark_closed(
+                        host, name, reason=failure_reason,
+                        reap_status="unknown", survivors=[],
+                        expected_generation=spawn_generation,
+                        close_kind="spawn_rollback",
+                    )
+                elif (
+                    isinstance(row, dict)
+                    and str(row.get("session_generation") or "") == spawn_generation
                 ):
-                    await emit_if_changed(immediate=True)
-            if (
-                isinstance(exc, VerbError)
-                and exc.code == AUTH_CONTEXT_FAILURE_MARKER.removesuffix(":")
-                and isinstance(outcome_fields.get("delivery_receipt"), dict)
-            ):
-                # `Server._dispatch` exposes VerbError extras in `spawn.error`.
-                # Preserve the prompt-bearing receipt in the same public
-                # envelope where the terminal outcome records it.
-                exc.extra.setdefault(
-                    "initial_prompt_delivery", outcome_fields["delivery_receipt"]
-                )
-            raise exc
+                    await self.sessions.mark_closed(
+                        host, name, reason=failure_reason,
+                        expected_generation=spawn_generation,
+                        close_kind="spawn_rollback",
+                    )
+                    if emit_if_changed := getattr(
+                        getattr(self.sessions, "_inventory_emitter", None), "emit_if_changed", None,
+                    ):
+                        await emit_if_changed(immediate=True)
+                if (
+                    isinstance(exc, VerbError)
+                    and exc.code == AUTH_CONTEXT_FAILURE_MARKER.removesuffix(":")
+                    and isinstance(outcome_fields.get("delivery_receipt"), dict)
+                ):
+                    # `Server._dispatch` exposes VerbError extras in `spawn.error`.
+                    # Preserve the prompt-bearing receipt in the same public
+                    # envelope where the terminal outcome records it.
+                    exc.extra.setdefault(
+                        "initial_prompt_delivery", outcome_fields["delivery_receipt"]
+                    )
+                raise exc
+            except BaseException as escaped:
+                # A cancel or Store failure inside this cleanup leaves the
+                # disposition unconfirmed; only its own deliberate raises are.
+                if not failure_recording and escaped is not exc and not (
+                    isinstance(escaped, VerbError) and escaped.code == "spawn_launch_unconfirmed"
+                ):
+                    unresolved = True
+                raise
         except BaseException:
             # INV-3: `asyncio.CancelledError` (and any other `BaseException`) is
             # NOT a confirmed terminal outcome — it bypasses the `except
@@ -2976,6 +3195,8 @@ class SpawnCtl:
             # addressable record is this reservation. Never blind-release it.
             if intent_recorded:
                 keep_reservation = True
+            # A false `intent_recorded` does not prove the write did not commit.
+            unresolved = True
             # Defect 1 (spawn_outcomes coverage/semantics spec): a bare
             # BaseException (asyncio.CancelledError, etc.) skips the `except
             # Exception` outcome write above entirely. If admission already
@@ -3011,8 +3232,14 @@ class SpawnCtl:
             # authoritative, on a confirmed failure the id becomes reusable at
             # once, and on an indeterminate remote outcome (or a mid-spawn
             # cancellation) the reservation is retained as the durable
-            # reconciliation handle.
-            if not keep_reservation:
+            # reconciliation handle. Without a confirmed disposition the Store
+            # settles this spawn's own claim from the committed row.
+            if unresolved:
+                await self._settle_unresolved_spawn(
+                    host, name, request_id, nonce,
+                    hand_off_cancelled=keep_reservation and intent_recorded and bool(self.instance_id),
+                )
+            elif not keep_reservation:
                 await self._release_spawn_reservation(host, name, request_id)
             elif intent_recorded and self.instance_id:
                 # Durable-only adoptability: once this in-process obligation
@@ -3703,7 +3930,7 @@ class SpawnCtl:
                 raise VerbError("cursor_named_accounts_unsupported", "Cursor uses the local sign-in")
         if provider == "gemini" and ("account" in msg or msg.get("_account_resume_binding")):
             raise VerbError("gemini_named_accounts_unsupported", "Gemini uses the local sign-in")
-        if "account" in msg and account_runtime is None:
+        if account_runtime is None and ("account" in msg or (provider == "codex" and msg.get("_account_resume_binding"))):
             raise VerbError("account_feature_off", "named accounts are unavailable")
         if account_runtime is not None and provider != "cursor":
             from provider_accounts import AccountError
@@ -3711,6 +3938,7 @@ class SpawnCtl:
                 account_binding = await account_runtime.choose_launch(host=host, provider=provider, model=model,
                     effort=effort, message=msg)
             except AccountError as exc:
+                await self.hooks.on_spawn_refused(exc, msg, host, name, resolved.get("role", msg.get("role")))
                 raise VerbError(str(exc), str(exc), **exc.context) from None
         if account_binding is not None and handoff and not self._prompt_requested(msg):
             raise VerbError("account_handoff_checkpoint_required", "Prepare the conversation checkpoint before the requested handoff")
@@ -3817,6 +4045,9 @@ class SpawnCtl:
             overrides["account_binding"] = account_binding.public()
             resolution["account_binding"] = account_binding.public()
             overrides["observer_binding"]["executable"] = account_binding.observer
+        resume_generation = self._codex_resume_generations.get(asyncio.current_task())
+        if resume_generation:
+            overrides["session_generation"] = resume_generation
         if session_id:
             overrides["claude_session_id"] = session_id
         if jsonl_path:
@@ -4012,12 +4243,8 @@ class SpawnCtl:
                             moved = await self.store.lifecycle_authority_carry_on_handoff(
                                 handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
                                 str(successor.get("session_generation") or ""), policy.role)
-                            if moved and notify is not None:
-                                await notify.notification({"type": "notification.create", "producer": "lifecycle.continuity",
-                                    "title": "Lifecycle manager continued",
-                                    "body": f"Lifecycle manager continued to {successor_stream_id} ({'scheduled' if scheduled else 'live'})",
-                                    "severity": "info", "actions": [],
-                                    "dedup_key": f"lifecycle-carry:{moved['revision']}"})
+                            if moved:
+                                await self.hooks.on_authority_carried(moved, successor_stream_id, scheduled)
         except Exception as exc:
             if getattr(exc, "code", "") == "stale_owner_generation":
                 raise
@@ -4063,15 +4290,22 @@ class SpawnCtl:
         A cancelled, missing, or replaced reservation cannot admit the pane."""
         pane_pid = ""
         started_at = ""
+        birth = None
         try:
             pane_pid = await tmux.pane_pid(name)
-            if pane_pid:
+            if pane_pid and host != self.sessions.local_host and self.hosts is not None:
                 started_at = await self._pane_started_at(pane_pid, host=host)
+            elif pane_pid:
+                from prockill import process_record
+                if record := await process_record(pane_pid):
+                    started_at = record["start_id"]
+                    birth = record.get("birth")
         except Exception:  # noqa: BLE001 - identity is best-effort corroboration
             pass
         return await self.store.commit_tmux_created_fenced(
             host, name, request_id=request_id, nonce=nonce,
             pane_pid=pane_pid, pane_started_at=started_at,
+            **({"pane_birth": birth} if birth is not None else {}),
         )
 
     async def _kill_uncommitted_pane(
@@ -4231,6 +4465,25 @@ class SpawnCtl:
         self, host: str, name: str, request_id: str,
     ) -> bool:
         return await self.store.release_stream_id_fenced(host, name, request_id)
+
+    async def _settle_unresolved_spawn(
+        self, host: str, name: str, request_id: str, nonce: str, *,
+        hand_off_cancelled: bool = False,
+    ) -> None:
+        """Settle an interrupted spawn's own claim; never fall back.
+
+        `hand_off_cancelled` says this teardown would have handed off its
+        retained intent, which then holds even under a tombstone.
+        If the settle fails or is itself cancelled, its outcome is unknown: no
+        delete, pane action or outcome is invented, the original interruption
+        propagates, and a distinct instance reconciles the surviving row."""
+        try:
+            await self.store.settle_spawn_claim(
+                host, name, request_id=request_id, nonce=nonce,
+                owner_instance_id=self.instance_id, hand_off_cancelled=hand_off_cancelled,
+            )
+        except Exception:  # noqa: BLE001 - never mask the original interruption
+            log.exception("could not settle interrupted spawn claim %s:%s", host, name)
 
     async def reconcile_spawn_intents(
         self, *, limit: int | None = None, recurring: bool = False,
@@ -4412,6 +4665,12 @@ class SpawnCtl:
         outcome_identity = self._reconcile_outcome_identity(res)
         intent = tmux_transport._intent(res.get("payload"))
         queued_outcome = await self.store.get_spawn_outcome(host, name)
+        if (queued_outcome and queued_outcome.get("request_id") == request_id
+                and (queued_outcome.get("delivery_receipt") or {}).get("failure_code")
+                # Outcomes recorded before S2 removed the approval-prompt refusal.
+                == "provider_prompt_waiting"):
+            await self.store.release_stream_id_fenced(host, name, request_id)
+            return "released"
         if str((queued_outcome or {}).get("state") or "") == "queued":
             # The runtime FIFO is intentionally not replayed after a daemon
             # restart. No pane has been created, so fail the durable handle and
@@ -4815,6 +5074,28 @@ class SpawnCtl:
         )
         return "adopted"
 
+    def _adoption_receipt_watermark(
+        self, stream_id: str, delivery_receipt: dict[str, Any] | None,
+    ) -> EventWatermark | None:
+        """The adoption proof boundary a receipt supports, or None when the
+        receipt is transcript-only."""
+        if not isinstance(delivery_receipt, dict):
+            return None
+        watermark_state = str(delivery_receipt.get("proof_watermark_state") or "")
+        if watermark_state not in {"reachable", "unreachable"}:
+            return None
+        try:
+            watermark = EventWatermark(
+                stream_id,
+                int(delivery_receipt.get("proof_watermark")),
+                watermark_state,
+                str(delivery_receipt.get("proof_watermark_reason") or ""),
+            )
+        except (TypeError, ValueError):
+            return None
+        # A pre-paste read that failed leaves the spawn's own fence as boundary.
+        return self._spawn_fenced_watermark(watermark)
+
     async def _adoption_event_proof(
         self,
         stream_id: str,
@@ -4833,22 +5114,9 @@ class SpawnCtl:
         Old test doubles may expose only ``watermark()``; those remain
         transcript-only and fail closed when lsof cannot find a file.
         """
-        if not isinstance(delivery_receipt, dict):
+        watermark = self._adoption_receipt_watermark(stream_id, delivery_receipt)
+        if watermark is None:
             return None
-        watermark_state = str(delivery_receipt.get("proof_watermark_state") or "")
-        if watermark_state not in {"reachable", "unreachable"}:
-            return None
-        try:
-            watermark = EventWatermark(
-                stream_id,
-                int(delivery_receipt.get("proof_watermark")),
-                watermark_state,
-                str(delivery_receipt.get("proof_watermark_reason") or ""),
-            )
-        except (TypeError, ValueError):
-            return None
-        # A pre-paste read that failed leaves the spawn's own fence as boundary.
-        watermark = self._spawn_fenced_watermark(watermark)
         lookup = getattr(self.submission_proof, "lookup", None)
         if not callable(lookup):
             return EventProof(
@@ -4891,31 +5159,146 @@ class SpawnCtl:
 
     async def _bounded_adoption_transcript_status(
         self, name: str, needle: str, *, host: str | None, tmux: tmux_transport.Tmux,
-        deadline: float,
+        deadline: float | None = None, allowance_s: float | None = None,
     ) -> str:
         """Run the advisory transcript probe inside the adoption deadline.
 
-        The fallback invocation preserves injected transcript doubles that
-        predate the absolute-deadline keyword.  The outer wait still bounds
-        those doubles to the same deadline.
-        """
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return "no_transcript"
-        try:
-            try:
-                probe = self._transcript_status(
-                    name, needle, host=host, tmux=tmux,
-                    absolute_deadline=deadline,
-                )
-            except TypeError as exc:
-                if "absolute_deadline" not in str(exc):
-                    raise
-                probe = self._transcript_status(name, needle, host=host, tmux=tmux)
-            return await asyncio.wait_for(probe, timeout=remaining)
-        except asyncio.TimeoutError:
-            return "no_transcript"
+        With ``allowance_s`` the probe gets that full allowance measured from
+        this invocation and its source is always invoked; an observation that
+        did not finish inside that allowance, or an enumeration that did not
+        provably run, raises TranscriptInconclusive. Otherwise it runs
+        to the absolute ``deadline``; a deadline already spent returns
+        ``unobserved`` without invoking the source.
 
+        The fallback invocation preserves injected transcript doubles that
+        predate the absolute-deadline and inconclusive keywords.  The outer
+        wait still bounds those doubles to the same deadline.
+        """
+        allowance: asyncio.Timeout | None = None
+        if allowance_s is not None:
+            remaining = float(allowance_s)
+            deadline = time.monotonic() + remaining
+        else:
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0:
+                return "unobserved"
+        keywords: dict[str, Any] = {"absolute_deadline": deadline}
+        if allowance_s is not None:
+            keywords["inconclusive_raises"] = True
+        try:
+            while True:
+                try:
+                    probe = self._transcript_status(name, needle, host=host, tmux=tmux, **keywords)
+                    break
+                except TypeError as exc:
+                    rejected = next((key for key in keywords if key in str(exc)), None)
+                    if rejected is None:
+                        raise
+                    del keywords[rejected]
+            async with asyncio.timeout(remaining) as allowance:
+                return await probe
+        except TimeoutError:
+            # Only this wrapper's own allowance elapsing means no transcript;
+            # a TimeoutError raised by the source is the source's error. An
+            # expiry observation that did not finish never ran to completion.
+            if allowance is not None and allowance.expired():
+                if allowance_s is not None:
+                    raise TranscriptInconclusive("the expiry observation did not finish inside its allowance")
+                return "no_transcript"
+            raise
+
+    _ADOPTION_DELIVERED_EVENT = (
+        "delivered",
+        "event_store",
+        "adopted_after_restart: exact post-watermark USER event present in generation-fenced Store",
+    )
+
+    # Terminal results of the post-paste loop, by decision code.
+    _ADOPTION_RESULTS = {
+        "D_EVENT": _ADOPTION_DELIVERED_EVENT,
+        "D_TRANSCRIPT": ("delivered", "transcript", "adopted_after_restart: brief present in provider transcript"),
+        "F_ABSENT": ("failed", "transcript_absent",
+                     "adopted_after_restart: transcript located without brief; daemon does not re-paste"),
+        "F_DIED_DELIVERY": ("failed", "pane_died_during_boot", "adopted pane died before delivery was proved"),
+        "F_DIED_TRANSCRIPT": ("failed", "pane_died_during_boot", "adopted pane died before its transcript appeared"),
+        "F_NEVER": ("failed", "agent_never_started", "boot deadline expired with no provider transcript ever created"),
+        "I_SDU": ("indeterminate", "live_pane_unproven",
+                  "spawn_delivery_unknown: saved pre-paste watermark; no affirmative prompt delivery proof"),
+        "I_LIVENESS": ("indeterminate", "live_pane_unproven",
+                       "pane_liveness_unknown: adoption reconciliation deferred"),
+    }
+
+    @staticmethod
+    def _saved_prepaste_watermark(receipt: dict[str, Any] | None) -> bool:
+        """A direct/staged receipt whose pre-paste watermark was saved: the
+        paste may have happened, so missing proof is never a failure."""
+        return bool(
+            isinstance(receipt, dict)
+            and receipt.get("transport") in {"direct", "staged"}
+            and receipt.get("proof_watermark_state") == "reachable"
+        )
+
+    @staticmethod
+    def _decide_adoption(transcript: str, pane: str, store: str, saved_watermark: bool,
+                         expiry_pass: bool) -> str:
+        """One proof-capable adoption pass, decided from its observations alone.
+
+        ``transcript`` is found/absent/none/error, ``pane`` alive/gone/unknown,
+        ``store`` (the gate sample) proven/pending/unavailable. Returns a
+        result code, ``RAISE`` or ``CONTINUE``; the rules are amendment D's
+        table, first match wins. Pure: no I/O, clock or logging."""
+        if store == "proven":
+            return "D_EVENT"
+        if transcript == "found":
+            return "D_TRANSCRIPT"
+        if transcript == "error":
+            return "RAISE"
+        if saved_watermark:
+            if store == "unavailable":
+                return "I_SDU"
+            if transcript == "absent" or expiry_pass:
+                return "F_DIED_DELIVERY" if pane == "gone" else "I_SDU"
+            return "F_DIED_TRANSCRIPT" if pane == "gone" else "CONTINUE"
+        if store == "unavailable":
+            return "I_STORE"
+        if pane == "unknown":
+            return "I_LIVENESS" if expiry_pass else "CONTINUE"
+        if transcript == "absent":
+            return "F_ABSENT"
+        if pane == "gone":
+            return "F_DIED_TRANSCRIPT"
+        return "F_NEVER" if expiry_pass else "CONTINUE"
+
+    @staticmethod
+    def _decide_transcript_only_adoption(transcript: str, pane: str, saved_watermark: bool,
+                                         expired_before_pane: bool, expired_after_pane: bool) -> str:
+        """One transcript-only adoption pass, as on the pre-gate loop: the
+        saved-watermark guard reads the clock before the liveness read, the
+        boot deadline after it. Pure, like ``_decide_adoption``."""
+        if transcript == "found":
+            return "D_TRANSCRIPT"
+        if transcript == "error":
+            return "RAISE"
+        if saved_watermark:
+            if transcript == "absent" or expired_before_pane:
+                return "F_DIED_DELIVERY" if pane == "gone" else "I_SDU"
+            if pane == "gone":
+                return "F_DIED_TRANSCRIPT"
+            return "I_SDU" if expired_after_pane else "CONTINUE"
+        if transcript == "absent":
+            return "F_ABSENT"
+        if pane == "gone":
+            return "F_DIED_TRANSCRIPT"
+        if expired_after_pane:
+            return "F_NEVER" if pane == "alive" else "I_LIVENESS"
+        return "CONTINUE"
+
+    async def _adoption_pane_state(self, name: str, tmux: tmux_transport.Tmux) -> str:
+        """Tri-state pane liveness for adoption: any error is unknown."""
+        try:
+            return await self._session_state_for_wait(name, tmux)
+        except Exception:  # noqa: BLE001 - an unreadable pane is neither alive nor dead
+            return "unknown"
 
     async def _settle_adoption(
         self, host: str, name: str, brief: str, tmux: tmux_transport.Tmux,
@@ -5007,12 +5390,7 @@ class SpawnCtl:
                 "native_initial_prompt_delivery_failed: "
                 f"{observed.reason or observed.state}",
             )
-        watermark_unknown = bool(
-            isinstance(delivery_receipt, dict)
-            and delivery_receipt.get("transport") in {"direct", "staged"}
-            and delivery_receipt.get("proof_watermark_state") == "reachable"
-        )
-        if provider == "codex" and not watermark_unknown:
+        if provider == "codex" and not self._saved_prepaste_watermark(delivery_receipt):
             # Existing staged Codex intents predate the native route. They may
             # never be re-pasted or Enter-recovered after a restart.
             return (
@@ -5035,92 +5413,91 @@ class SpawnCtl:
             # adoption (post-watermark USER event, else the transcript needle).
         needle = tmux_transport.receipt_needle(brief)
         deadline = time.monotonic() + ADOPTION_BOOT_DEADLINE_S
-        event_proof: EventProof | None = None
+        transcript_host = host if host != self.sessions.local_host else None
+        # Classify from the receipt that enters the loop, after any recovery paste.
+        saved_watermark = self._saved_prepaste_watermark(delivery_receipt)
+        proof_capable = self._adoption_receipt_watermark(stream_id, delivery_receipt) is not None
+        # Affirmative transcript evidence from a window pass that crossed expiry.
+        crossed: str | None = None
+        crossed_error: Exception | None = None
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                event_proof = await self._adoption_event_proof(
+            # Each pass observes in a fixed order, then decides once from what
+            # it saw. Only a proven early lookup or a crossing leaves early.
+            now = time.monotonic()
+            expiry_pass = proof_capable and now >= deadline
+            if proof_capable and not expiry_pass and deadline - now >= ADOPTION_MIN_EVENT_LOOKUP_S:
+                # The fast positive path, for a proof-capable receipt only:
+                # any other answer is discarded.
+                early = await self._adoption_event_proof(
                     stream_id, brief, delivery_receipt,
-                    timeout_s=min(REMOTE_EVENT_LOOKUP_BOUND_S, remaining),
+                    timeout_s=min(REMOTE_EVENT_LOOKUP_BOUND_S, deadline - now),
                 )
-            if event_proof is not None and event_proof.proven:
-                return (
-                    "delivered",
-                    "event_store",
-                    "adopted_after_restart: exact post-watermark USER event present in generation-fenced Store",
+                if early is not None and early.proven:
+                    return self._ADOPTION_DELIVERED_EVENT
+            transcript_error: Exception | None = None
+            try:
+                if expiry_pass:
+                    # One real observation with its own allowance from invocation.
+                    status = await self._bounded_adoption_transcript_status(
+                        name, needle, host=transcript_host, tmux=tmux,
+                        allowance_s=ADOPTION_EXPIRY_TRANSCRIPT_OBSERVATION_S,
+                    )
+                else:
+                    # The provider probe is advisory and runs through expiry.
+                    status = await self._bounded_adoption_transcript_status(
+                        name, needle, host=transcript_host, tmux=tmux, deadline=deadline,
+                    )
+                transcript = status if status in {"found", "absent"} else "none"
+            except Exception as exc:  # noqa: BLE001 - decided below, after the Store gate
+                transcript_error, transcript = exc, "error"
+            if expiry_pass and crossed is not None:
+                # The crossed observation still counts: found wins, then the
+                # first captured error.
+                if transcript != "found" and crossed == "found":
+                    transcript = "found"
+                elif transcript != "found" and crossed == "error":
+                    transcript, transcript_error = "error", crossed_error
+            expired_before_pane = time.monotonic() >= deadline
+            pane = await self._adoption_pane_state(name, tmux)
+            sample: EventProof | None = None
+            if not proof_capable:
+                decision = self._decide_transcript_only_adoption(
+                    transcript, pane, saved_watermark, expired_before_pane, time.monotonic() >= deadline,
                 )
-            final_store_budget = min(
-                REMOTE_EVENT_LOOKUP_BOUND_S,
-                remaining * ADOPTION_FINAL_EVENT_LOOKUP_FRACTION,
-            ) if remaining > 0 and event_proof is not None else 0.0
-            status = await self._bounded_adoption_transcript_status(
-                name, needle,
-                host=host if host != self.sessions.local_host else None,
-                tmux=tmux,
-                deadline=deadline - final_store_budget,
-            )
-            # The provider probe is advisory and may consume the remainder of
-            # the boot budget. Always give the authoritative Store one literal
-            # final chance after that probe before classifying the pane. Keep
-            # the reservation as a duration, rather than recomputing it from
-            # the wall clock: an event-loop wakeup can arrive just after the
-            # advisory probe deadline, and dropping the pre-reserved read then
-            # turns a real durable USER event into agent_never_started.
-            final_proof = (
-                await self._adoption_event_proof(
-                    stream_id, brief, delivery_receipt,
-                    timeout_s=final_store_budget,
-                )
-                if final_store_budget > 0 else None
-            )
-            if final_proof is not None and final_proof.proven:
-                return (
-                    "delivered",
-                    "event_store",
-                    "adopted_after_restart: exact post-watermark USER event present in generation-fenced Store",
-                )
-            if final_proof is not None:
-                event_proof = final_proof
-            if status == "found":
-                return "delivered", "transcript", "adopted_after_restart: brief present in provider transcript"
-            if watermark_unknown and (status == "absent" or time.monotonic() >= deadline
-                                      or (event_proof is not None and event_proof.state != "pending")):
-                if not await tmux.has_session(name):
-                    return "failed", "pane_died_during_boot", "adopted pane died before delivery was proved"
-                return (
-                    "indeterminate", "live_pane_unproven",
-                    "spawn_delivery_unknown: saved pre-paste watermark; no affirmative prompt delivery proof",
-                )
-            if event_proof is not None and event_proof.state != "pending":
-                if not await tmux.has_session(name):
-                    return "failed", "pane_died_during_boot", "adopted pane died before its transcript appeared"
+            else:
+                # The terminal gate: one sample with its own full grant, after
+                # this pass's transcript and pane observations. A window pass
+                # takes it only while its clock read is before the deadline.
+                if expiry_pass or time.monotonic() < deadline:
+                    sample = await self._adoption_event_proof(
+                        stream_id, brief, delivery_receipt, timeout_s=ADOPTION_MIN_EVENT_LOOKUP_S,
+                    )
+                store = ("proven" if sample is not None and sample.proven
+                         else "pending" if sample is not None and sample.state == "pending"
+                         else "unavailable")
+                if not expiry_pass and store != "proven" and time.monotonic() >= deadline:
+                    # This pass crossed expiry, before or during its sample:
+                    # decide nothing from it. The expiry pass observes again;
+                    # only this pass's transcript evidence is carried over.
+                    if transcript in {"found", "error"}:
+                        crossed, crossed_error = transcript, transcript_error
+                    continue
+                decision = self._decide_adoption(transcript, pane, store, saved_watermark, expiry_pass)
+            if decision == "CONTINUE":
+                await asyncio.sleep(min(tmux_transport.POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+                continue
+            if decision == "RAISE" and transcript_error is not None:
+                raise transcript_error
+            if decision == "F_NEVER":
+                log.warning("adoption: %s never created a provider transcript; agent_never_started", name)
+            if decision == "I_STORE":
                 return (
                     "indeterminate",
                     "live_pane_unproven",
-                    f"{event_proof.reason or 'event_store_unreachable'}: adoption reconciliation deferred",
+                    f"{(sample.reason if sample is not None else '') or 'event_store_unreachable'}: "
+                    "adoption reconciliation deferred",
                 )
-            if status == "absent":
-                return (
-                    "failed",
-                    "transcript_absent",
-                    "adopted_after_restart: transcript located without brief; daemon does not re-paste",
-                )
-            # no_transcript: the provider has not created its session log yet.
-            # NEVER re-paste blind here — wait out the boot window instead.
-            if not await tmux.has_session(name):
-                return "failed", "pane_died_during_boot", "adopted pane died before its transcript appeared"
-            if time.monotonic() >= deadline:
-                # The awaited liveness read can carry us past the deadline after
-                # the saved-watermark guard above evaluated false; that
-                # watermark still means the paste may have happened.
-                if watermark_unknown:
-                    return (
-                        "indeterminate", "live_pane_unproven",
-                        "spawn_delivery_unknown: saved pre-paste watermark; no affirmative prompt delivery proof",
-                    )
-                log.warning("adoption: %s never created a provider transcript; agent_never_started", name)
-                return "failed", "agent_never_started", "boot deadline expired with no provider transcript ever created"
-            await asyncio.sleep(min(tmux_transport.POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+            return self._ADOPTION_RESULTS[decision]
 
     @staticmethod
     def _brief_never_pasted(receipt: dict[str, Any] | None) -> bool:
@@ -5181,6 +5558,7 @@ class SpawnCtl:
     async def _transcript_status(
         self, name: str, needle: str, *, host: str | None = None,
         tmux: tmux_transport.Tmux | None = None, absolute_deadline: float | None = None,
+        inconclusive_raises: bool = False,
     ) -> str:
         """Where the brief stands in the provider's durable session log:
 
@@ -5193,7 +5571,10 @@ class SpawnCtl:
 
         pane pid -> process tree (the agent CLI descends from the pane shell) ->
         the open `.jsonl` (lsof) -> a worker-thread tail read. Every step degrades
-        to `no_transcript` rather than raising (QA #16 ruling)."""
+        to `no_transcript` rather than raising (QA #16 ruling). With
+        `inconclusive_raises` (the adoption expiry observation only), a ps or
+        lsof enumeration that did not provably run (`_enumeration_ran`) before
+        `absolute_deadline` raises TranscriptInconclusive instead."""
         if not needle:
             return "no_transcript"
         target_tmux = tmux or self.tmux
@@ -5203,8 +5584,16 @@ class SpawnCtl:
         if host and host != self.sessions.local_host:
             return await self._remote_transcript_status(
                 host, pane_pid, needle, absolute_deadline=absolute_deadline,
+                inconclusive_raises=inconclusive_raises,
             )
-        paths = await self._open_transcripts(await process_tree(pane_pid))
+        if inconclusive_raises:
+            try:
+                pids = await process_tree(pane_pid, strict=True)
+            except ProcessTableUnavailable as exc:
+                raise TranscriptInconclusive("ps could not enumerate the pane's process tree") from exc
+            paths = await self._open_transcripts(pids, strict=True)
+        else:
+            paths = await self._open_transcripts(await process_tree(pane_pid))
         if not paths:
             return "no_transcript"
         loop = asyncio.get_running_loop()
@@ -5213,13 +5602,18 @@ class SpawnCtl:
 
     async def _remote_transcript_status(
         self, host: str, pane_pid: str, needle: str, *,
-        absolute_deadline: float | None = None,
+        absolute_deadline: float | None = None, inconclusive_raises: bool = False,
     ) -> str:
         """Read remote provider transcript evidence through the Hosts seam."""
         if self.hosts is None:
             return "no_transcript"
 
-        async def run_bounded(*args: str) -> tuple[int, str] | None:
+        def not_enumerated(step: str) -> str:
+            if inconclusive_raises:
+                raise TranscriptInconclusive(f"remote {step} did not enumerate to completion")
+            return "no_transcript"
+
+        async def run_bounded(*args: str) -> tuple[int, str, str] | None:
             remaining = (
                 absolute_deadline - time.monotonic()
                 if absolute_deadline is not None else REMOTE_EVENT_LOOKUP_BOUND_S
@@ -5227,20 +5621,21 @@ class SpawnCtl:
             if remaining <= 0:
                 return None
             timeout = min(REMOTE_EVENT_LOOKUP_BOUND_S, remaining)
+            checked = {"checked": True} if inconclusive_raises else {}
             try:
-                return await asyncio.wait_for(
-                    self.hosts.run_command(host, *args, timeout=timeout),
+                result = await asyncio.wait_for(
+                    self.hosts.run_command(host, *args, timeout=timeout, **checked),
                     timeout=timeout,
                 )
             except Exception:  # noqa: BLE001 - remote evidence is fail-closed
                 return None
+            # (rc, output) folds stderr away; checked runs add it.
+            return (result[0], result[1], result[2] if len(result) > 2 else "")
 
         result = await run_bounded("ps", "-eo", "pid=,ppid=")
-        if result is None:
-            return "no_transcript"
-        rc, ps_out = result
-        if rc != 0:
-            return "no_transcript"
+        if result is None or result[0] != 0:
+            return not_enumerated("ps")
+        _rc, ps_out, _err = result
         children: dict[str, list[str]] = {}
         for line in ps_out.splitlines():
             fields = line.split()
@@ -5255,9 +5650,9 @@ class SpawnCtl:
             pids.append(pid)
             pending.extend(children.get(pid, []))
         result = await run_bounded("lsof", "-p", ",".join(pids), "-Fn")
-        if result is None:
-            return "no_transcript"
-        _lsof_rc, lsof_out = result
+        if result is None or (inconclusive_raises and not _enumeration_ran("lsof", result[0], result[2])):
+            return not_enumerated("lsof")
+        _lsof_rc, lsof_out, _err = result
         paths = sorted({
             line[1:] for line in lsof_out.splitlines()
             if line.startswith("n") and line[1:].endswith(".jsonl")
@@ -5268,19 +5663,30 @@ class SpawnCtl:
         result = await run_bounded("tail", "-c", str(tmux_transport.MAX_TRANSCRIPT_BYTES), *paths)
         if result is None:
             return "no_transcript"
-        tail_rc, tail_out = result
+        tail_rc, tail_out, _err = result
         if tail_rc != 0 and not tail_out:
             return "no_transcript"
         return "found" if needle in tmux_transport.collapse_ws(tail_out) else "absent"
 
     @staticmethod
-    async def _open_transcripts(pids: list[str]) -> list[str]:
+    async def _open_transcripts(pids: list[str], *, strict: bool = False) -> list[str]:
         """The provider `.jsonl` logs those pids hold open, per lsof. `-Fn`
         prints one `n<path>` field per open file; keep the transcript ones.
-        lsof exits non-zero when some pid has no files — parse stdout anyway."""
+        lsof exits non-zero when some pid has no files — parse stdout anyway.
+        With `strict`, an lsof that did not provably run (`_enumeration_ran`)
+        raises TranscriptInconclusive instead."""
         if not pids:
             return []
-        _rc, out = await tmux_transport._exec("lsof", "-p", ",".join(pids), "-Fn")
+        argv = ("lsof", "-p", ",".join(pids), "-Fn")
+        if not strict:
+            _rc, out = await tmux_transport._exec(*argv)
+        else:
+            try:
+                rc, out, err = await tmux_transport._exec_checked(*argv)
+            except (OSError, TimeoutError) as exc:
+                raise TranscriptInconclusive(f"lsof could not run: {type(exc).__name__}") from exc
+            if not _enumeration_ran("lsof", rc, err):
+                raise TranscriptInconclusive(f"lsof exited {rc} without enumerating")
         paths = {
             line[1:] for line in out.splitlines()
             if line.startswith("n") and line[1:].endswith(".jsonl")

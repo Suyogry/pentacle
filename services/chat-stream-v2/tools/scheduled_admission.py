@@ -15,7 +15,7 @@ import subprocess
 import time as clock
 
 RESERVE_S = 600
-ENVELOPES = {"journey": 1200, "nightly-soak": 2400}
+ENVELOPES = {"journey": 1200, "nightly-soak": 2400, "daily-main": 11400}
 
 
 def utc(value: str) -> datetime:
@@ -100,8 +100,7 @@ def fire_guard():
         executable = Path(tokens[0]).name.lower()
         if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable):
             script = tokens[2] if len(tokens) > 2 and tokens[1] in ("-u", "-B", "-I", "-s", "-S") else (tokens[1] if len(tokens) > 1 else "")
-            if (Path(script).name in ("gate_env.py", "run_gate.py", "deploy.py")
-                    or tokens[1:3] == ["-m", "deploy.deploy"]):
+            if Path(script).name in ("gate_env.py", "run_gate.py"):
                 return "BLOCKED:active_gate_or_deploy"
     return "ADMIT"
 
@@ -147,7 +146,8 @@ def bounded(command, envelope_s, receipt_path):
     deadline = started + envelope_s
     grace = min(30, envelope_s / 3)
     verify_reserve = min(5, envelope_s / 8)
-    child = subprocess.Popen(command, start_new_session=True)
+    child = subprocess.Popen(command, start_new_session=True,
+                             env={**os.environ, "PENTACLE_SCHEDULED_TERM_AT": str(deadline - grace)})
     def interrupted(signum, _frame):
         raise InterruptedError(f"bound supervisor received signal {signum}")
     prior = signal.signal(signal.SIGTERM, interrupted)

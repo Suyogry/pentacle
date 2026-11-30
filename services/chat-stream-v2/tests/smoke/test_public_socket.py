@@ -5,11 +5,12 @@ import websockets
 from server import Server
 from _shared.operator_auth import OperatorCredentialRegistry
 from _shared.operator_client import operator_hello
+from main import assemble_server
 
 
 def test_loopback_hello_snapshot_and_unknown_command_error(tmp_path):
     async def run():
-        server = Server(host="127.0.0.1", port=0)
+        server = assemble_server(host="127.0.0.1", port=0)
         directory = tmp_path / "auth"
         directory.mkdir(mode=0o700)
         server.operator_credential_registry = OperatorCredentialRegistry(directory / "registry.json")

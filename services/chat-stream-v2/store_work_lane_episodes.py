@@ -83,27 +83,29 @@ class LaneEpisodeSink(Protocol):
         ...
 
 
-def resolved_route_dispatch_map(conn) -> dict[tuple[str, str], set[str]]:
-    """``(stream_id, lane_id) -> {dispatch_id}`` for every resolved route, in two
-    table scans for the whole pass instead of one correlated scan per lane.
+def resolved_route_dispatch_map(conn, lane_ids) -> dict[tuple[str, str], set[str]]:
+    """``(stream_id, lane_id) -> {dispatch_id}`` for the resolved routes of the
+    named lanes, in two indexed lookups for the whole pass instead of one
+    correlated scan per lane.
 
     Identical association to ``lead_reported_done_conn``'s per-lane predicate:
-    a resolved route whose ``route_json`` names the lane, or whose dispatch is
-    bound to the lane by a ``lane.admit`` receipt. Verified to produce equal
-    dispatch-id sets for every lane against the per-lane statement (prototype
-    db/scripts/plans2.py, ``current == proto`` for all sampled lanes)."""
+    a resolved route whose ``route_json`` names the lane (the partial index
+    ``idx_v2_assistant_composite_routes_lane``), or whose dispatch is bound to
+    the lane by a ``lane.admit`` receipt. A malformed ``route_json`` names no lane."""
+    ids = list(dict.fromkeys(lane_ids))
+    marks = ",".join("?" for _ in ids)
     once: dict[tuple[str, str], set[str]] = {}
     for row in conn.execute(
         "SELECT r.stream_id, r.dispatch_id, "
         "json_extract(COALESCE(NULLIF(r.route_json,''),'{}'),'$.lane_id') AS lane_id "
-        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved'"):
-        if row["lane_id"] is not None:
-            once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
+        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved' AND json_valid(r.route_json, 2) "
+        f"AND json_extract(COALESCE(NULLIF(r.route_json,''),'{{}}'),'$.lane_id') IN ({marks})", ids):
+        once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
     for row in conn.execute(
         "SELECT o.stream_id, o.dispatch_id, o.lane_id FROM v2_assistant_composite_operations AS o "
         "JOIN v2_assistant_composite_routes AS r ON r.stream_id=o.stream_id "
         "AND r.dispatch_id=o.dispatch_id AND r.routing_state='resolved' "
-        "WHERE o.operation='lane.admit'"):
+        f"WHERE o.operation='lane.admit' AND o.lane_id IN ({marks})", ids):
         once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
     return once
 
@@ -161,8 +163,9 @@ class WorkLaneEpisodesStoreMixin:
                 # clear unless it already has an uncleared episode, so skip the
                 # episode checks for done lanes with none. The lead_reported_done
                 # write and the pending drain below stay unconditional.
-                open_episode_lanes = {r[0] for r in conn.execute(
-                    "SELECT DISTINCT lane_id FROM v2_work_lane_episodes WHERE cleared_at IS NULL")}
+                open_episodes = {(r["lane_id"], r["kind"]): r for r in conn.execute(
+                    "SELECT * FROM v2_work_lane_episodes WHERE cleared_at IS NULL")}
+                open_episode_lanes = {lane_id for lane_id, _ in open_episodes}
                 import work_item_tracking as tracking
                 lanes = work_lane_rows_conn(conn, include_done=True, external_config=getattr(self, "external_work_config", None))
                 per_item = tracking.activate(conn, stamp)
@@ -178,12 +181,12 @@ class WorkLaneEpisodesStoreMixin:
                                             ("estimate_missing", lane_estimate_missing(lane)),
                                             ("lead_lost", lane_lead_lost(lane)),
                                             ("status_behind", False if per_item else lane_status_behind(lane, stamp))):
-                        current = conn.execute("SELECT * FROM v2_work_lane_episodes "
-                                               "WHERE lane_id=? AND kind=? AND cleared_at IS NULL",
-                                               (lane["lane_id"], kind)).fetchone()
+                        key = (lane["lane_id"], kind)
+                        current = open_episodes.get(key)
                         if condition is False and current is not None:
                             conn.execute("UPDATE v2_work_lane_episodes SET cleared_at=? WHERE episode_id=?",
                                          (stamp, current["episode_id"]))
+                            del open_episodes[key]
                         elif condition is True and current is None:
                             sequence = conn.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM v2_work_lane_episodes "
                                                     "WHERE lane_id=? AND kind=?", (lane["lane_id"], kind)).fetchone()[0]
@@ -200,6 +203,7 @@ class WorkLaneEpisodesStoreMixin:
                                          "VALUES (?,?,?,?,?,NULL,?)",
                                          (episode_id, lane["lane_id"], kind, sequence, stamp,
                                           json.dumps(fact_data, sort_keys=True, separators=(",", ":"))))
+                            open_episodes[key] = {"episode_id": episode_id}
                 # A clear is silent but does not discard an unhanded opening.
                 pending = [dict(r) for r in conn.execute("SELECT episode_id,fact_json FROM v2_work_lane_episodes "
                            "WHERE emitted_ref IS NULL AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (per_item,))]

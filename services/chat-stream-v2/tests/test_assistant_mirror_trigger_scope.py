@@ -7,11 +7,12 @@ import pytest
 
 from assistant_composite import AssistantComposite
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db, mirror_fate_agreement  # noqa: F401
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config, _answer_rows, _route_for
 
 
 async def setup():
-    store = Store(':memory:')
+    store = Store(file_db())
     store.start()
     root = await store.open_session('fixture-root', 'visible', provider='codex', pane_pid='4242')
     composite = AssistantComposite(store, config=_config(root['session_generation']))
@@ -245,10 +246,12 @@ def test_proactive_rechecks_binding_in_commit_transaction(monkeypatch):
 @pytest.mark.parametrize('verified', [True, False])
 def test_server_proactive_auth_boundary(verified):
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     async def go():
         store, composite, generation = await setup()
-        server = Server(store=store, sessions=Sessions(store, tmux=None, local_host='fixture-chat'), local_host='fixture-chat')
+        server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host='fixture-chat'), local_host='fixture-chat')
         server.assistant_composite = composite
         try:
             msg = payload(generation)

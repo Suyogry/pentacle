@@ -13,6 +13,9 @@ const { execFileSync } = require('node:child_process');
 const ROOT = path.join(__dirname, '..');
 const RENDERER = path.join(ROOT, 'renderer');
 const OUT = path.join(RENDERER, 'dist', 'web');
+const DAEMON_IDENTITY = JSON.parse(fs.readFileSync(
+  path.join(ROOT, 'services', 'chat-stream-v2', 'daemon_identity.json'), 'utf8',
+));
 
 function sourceCommit() {
   try {
@@ -95,7 +98,10 @@ function buildHtml(html) {
   for (const [href, local] of Object.entries(EXTERNAL_CSS)) {
     out = out.split(`href="${href}"`).join(`href="${local}"`);
   }
-  return out.replace('</head>', '  <!--PENTACLE_CONFIG-->\n</head>');
+  // Keep asset URLs at the root and preserve document-relative navigation.
+  return out.replace(/<(?:script|link)\b[^>]*>/g, tag =>
+    tag.replace(/(\b(?:src|href)=")(?![/#?]|[a-z][a-z\d+.-]*:)([^"]+)"/gi, '$1/$2"'))
+    .replace('</head>', '  <!--PENTACLE_CONFIG-->\n</head>');
 }
 
 function buildAssetPopoutHtml(html) {
@@ -160,7 +166,10 @@ async function buildPrereqBundles() {
 const DESKTOP_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 function desktopHtml(html) {
-  return html.replace('<!--PENTACLE_CONFIG-->', '').replace('<head>', `<head>\n  <meta http-equiv="Content-Security-Policy" content="${DESKTOP_CSP}">`);
+  return html.replace(/<(?:script|link)\b[^>]*>/g, tag =>
+    tag.replace(/(\b(?:src|href)=")\/(?!\/)/gi, '$1'))
+    .replace('<!--PENTACLE_CONFIG-->', '')
+    .replace('<head>', `<head>\n  <meta http-equiv="Content-Security-Policy" content="${DESKTOP_CSP}">`);
 }
 
 async function build({ minify = false, desktop = false } = {}) {
@@ -220,9 +229,9 @@ async function build({ minify = false, desktop = false } = {}) {
   copyExternalScripts(out);
   copyStyles(html, out);
   copyIcons(html, out);
+  fs.copyFileSync(path.join(RENDERER, 'chat_popout.css'), path.join(out, 'chat_popout.css'));
 
-  // The redesign is a separate entry in the same frozen release. Its assets
-  // remain relative to /next/ so the entry can later move without rewriting.
+  // The new shell and dashboard app pages keep their assets under /next/.
   const nextSource = path.join(RENDERER, 'next');
   const nextOut = path.join(OUT, 'next');
   fs.mkdirSync(nextOut, { recursive: true });
@@ -232,7 +241,24 @@ async function build({ minify = false, desktop = false } = {}) {
     outfile: path.join(nextOut, 'bundle.js'), minify,
     plugins: [rendererResolvePlugin()], logLevel: 'info',
   });
+  for (const name of ['design', 'forge']) {
+    await esbuild.build({
+      entryPoints: [path.join(nextSource, name + '-embed-entry.js')], bundle: true,
+      format: 'iife', target: 'es2020', platform: 'browser',
+      outfile: path.join(nextOut, name + '-embed.bundle.js'), minify, logLevel: 'info',
+    });
+    fs.copyFileSync(path.join(nextSource, name + '-embed.html'), path.join(nextOut, name + '-embed.html'));
+  }
+  await esbuild.build({
+    entryPoints: [path.join(nextSource, 'model_viewer.js')], bundle: true,
+    format: 'iife', globalName: 'PentacleModelViewer', target: 'chrome134',
+    banner: { js: '/*!\n' + fs.readFileSync(path.join(ROOT, 'node_modules', 'three', 'LICENSE'), 'utf8').trimEnd() + '\n*/' },
+    outfile: path.join(nextOut, 'model-viewer.bundle.js'), minify: true, logLevel: 'info',
+  });
   fs.copyFileSync(path.join(nextSource, 'index.html'), path.join(nextOut, 'index.html'));
+  for (const file of ['melody.css', 'melody_instrument.css']) {
+    fs.copyFileSync(path.join(nextSource, file), path.join(nextOut, file));
+  }
   fs.copyFileSync(path.join(nextSource, 'style.css'), path.join(nextOut, 'style.css'));
   fs.copyFileSync(path.join(ROOT, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css'), path.join(nextOut, 'xterm.css'));
   fs.copyFileSync(path.join(RENDERER, 'dist', 'chat_core.bundle.js'), path.join(nextOut, 'chat_core.bundle.js'));
@@ -246,7 +272,14 @@ async function build({ minify = false, desktop = false } = {}) {
   }
 
   const metadata = path.join(out, 'build-commit.json');
-  fs.writeFileSync(metadata + '.tmp', JSON.stringify({ schema_version: 1, build_commit: sourceCommit() }) + '\n');
+  fs.writeFileSync(metadata + '.tmp', JSON.stringify({
+    schema_version: 1,
+    build_commit: sourceCommit(),
+    daemon_schema_version: DAEMON_IDENTITY.schema_version,
+    protocol_version: DAEMON_IDENTITY.protocol_version,
+    min_protocol_version: DAEMON_IDENTITY.min_protocol_version,
+    max_protocol_version: DAEMON_IDENTITY.max_protocol_version,
+  }) + '\n');
   fs.renameSync(metadata + '.tmp', metadata);
 
   console.log(`[build:${desktop ? 'desktop' : 'web'}] wrote ${path.relative(ROOT, out)}`);

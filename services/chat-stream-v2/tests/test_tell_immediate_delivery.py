@@ -19,6 +19,7 @@ import pytest
 import boot_ready  # noqa: E402
 from comms import Comms  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -186,7 +187,7 @@ class SerialLineSpawn:
 def _comms(tmux) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
     return comms, store, sessions
 
@@ -318,50 +319,10 @@ def test_urgent_tell_escapes_then_delivers() -> None:
     assert tmux.pastes == ["urgent business"]
 
 
-def test_codex_row_6048_enter_only_recovery_is_truthful_and_single_paste(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import comms as comms_module
-
-    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
-
-    async def go() -> tuple[dict, dict, ScriptedCodex, Store]:
-        tmux = ScriptedCodex(submit_on_retry=True)
-        comms, store, sessions = _comms(tmux)
-        try:
-            # _comms opens a Claude-oriented fixture; replace the session row's
-            # provider while retaining the normal Comms routing seam.
-            await sessions.open(HOST, NAME, provider="codex")
-            first = await comms.tell({
-                "stream_id": f"{HOST}:{NAME}",
-                "message": "read the current scope and report it",
-                "tell_id": "tell-6048",
-            })
-            row = await store.get_tell_delivery("tell-6048")
-            return first, row, tmux, store
-        except Exception:
-            store.stop()
-            raise
-
-    first, row, tmux, store = asyncio.run(go())
-    try:
-        assert first["delivery_status"] == "delivered"
-        assert first["submission_confirmed"] is True
-        assert first["submission_attempts"] == 2
-        assert first["delivery_ack_at"]
-        assert row is not None
-        assert row["delivery"]["delivery_status"] == "delivered"
-        assert row["delivery"]["submission_attempts"] == 2
-        assert tmux.pastes == ["read the current scope and report it"]
-        assert tmux.enter_only == 1
-    finally:
-        store.stop()
-
-
 def test_codex_unsubmitted_row_is_durable_and_replay_is_input_free(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """S2: a Codex tell gets no Enter-only retry; the unproven paste stays pending."""
     import comms as comms_module
 
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -385,23 +346,22 @@ def test_codex_unsubmitted_row_is_durable_and_replay_is_input_free(
 
     first, replay, row, tmux, store = asyncio.run(go())
     try:
-        assert first["delivery_status"] == "pasted_unsubmitted"
+        assert first["delivery_status"] == "committed_pending_proof"
         assert first["submission_confirmed"] is False
-        assert first["submission_attempts"] == 2
+        assert first["submission_attempts"] == 1
         assert first["delivery_ack_at"] is None
-        assert first["reason"] == "active_draft_present"
         assert first["action_status"] == "committed"
         assert first["confirmation_status"] == "pending"
         assert first["do_not_resubmit"] is True
         assert "DO NOT RESUBMIT" in first["retry_guidance"]
         assert row is not None
-        assert row["delivery"]["delivery_status"] == "pasted_unsubmitted"
-        assert row["delivery"]["submission_attempts"] == 2
+        assert row["delivery"]["delivery_status"] == "committed_pending_proof"
+        assert row["delivery"]["submission_attempts"] == 1
         assert row["delivery"]["delivery_ack_at"] is None
         assert replay["duplicate"] is True
-        assert replay["delivery_status"] == "pasted_unsubmitted"
+        assert replay["delivery_status"] == "committed_pending_proof"
         assert tmux.pastes == ["a body that remains editable"]
-        assert tmux.enter_only == 1
+        assert tmux.enter_only == 0
     finally:
         store.stop()
 
@@ -424,7 +384,7 @@ def test_post_paste_central_user_event_confirms_codex_submission(
         store.start()
         stream_id = f"{HOST}:{NAME}"
         tmux = StoreTailProofCodex(store, stream_id, append_on_paste=True)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
         await sessions.open(HOST, NAME, provider="codex")
         if verb == "tell":
@@ -461,7 +421,7 @@ def test_pre_paste_identical_user_event_is_not_submission_proof(
         store.start()
         stream_id = f"{HOST}:{NAME}"
         tmux = StoreTailProofCodex(store, stream_id, append_on_paste=False)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
         await sessions.open(HOST, NAME, provider="codex")
         await store.append_session_event(
@@ -589,7 +549,7 @@ def test_one_comms_pane_lock_serializes_tell_tell_and_send() -> None:
         tasks: list[asyncio.Task] = []
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await sessions.open(HOST, NAME, provider="shell")
             comms = Comms(store, sessions, spawn)
             real_lookup = comms._pane_input_lock

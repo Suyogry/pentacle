@@ -37,7 +37,7 @@ async function run() {
       '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
       '--window-size=1600,900', `--user-data-dir=${path.join(out, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'], { stdio: 'ignore' });
     page = await cdp.connect(port, { timeoutMs: 15000 });
-    await page.send('Page.navigate', { url: web.url });
+    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
     await page.waitFor(`document.querySelector('.session-item[data-stream-id="${targetId}"]')`, { timeoutMs: 15000 });
     await page.click(`.session-item[data-stream-id="${targetId}"]`);
     await page.click('#cell-0 .cell-view-toggle[data-mode="chat"]');
@@ -90,11 +90,11 @@ async function run() {
       assert.equal(reached.assistants, TURNS, 'every persisted assistant message is reachable');
       assert.ok(reached.storeEvents > 1200, `store lifted its per-stream cap for the paged chat (${reached.storeEvents})`);
       assert.deepEqual(reached.expanded, [targetId]);
-      // Daemon contract: windows of at most 500, each strictly older than the last.
+      // Host contract: windows of at most 64 events, each strictly older than the last.
       const cursors = pagedRequests().slice(1).map(r => r.before_daemon_seq);
-      assert.ok(cursors.length >= 2 && cursors.length <= 4, `bounded older-page requests: ${cursors.length}`);
+      assert.ok(cursors.length >= 21 && cursors.length <= 23, `bounded older-page requests: ${cursors.length}`);
       assert.ok(cursors.every(Number.isFinite) && cursors.every((c, i) => i === 0 || c < cursors[i - 1]), 'cursor moves strictly older');
-      assert.ok(pagedRequests().slice(1).every(r => r.limit === 500));
+      assert.ok(pagedRequests().slice(1).every(r => r.limit === 64));
       // The history start hides the control; live appends keep arriving.
       await page.waitFor("(() => { const b = document.querySelector('#cell-0 .slot-chat-load-earlier'); return !b || getComputedStyle(b).display === 'none'; })()", { timeoutMs: 8000 });
       daemon.appendTarget('Live append after paging');

@@ -37,7 +37,7 @@ import type {
   MdInline,
   ChatAttachment,
 } from 'pentacle-chat-core';
-import { formatAssistantActivity, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { buildDesignPath, formatAssistantActivity, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -56,7 +56,10 @@ export type TranscriptRenderOptions = {
   showTurnDuration?: boolean;
   streamId?: string;
   allowReplies?: boolean;
+  showDashboardLinks?: boolean;
+  pictureCards?: boolean;
   allowQueuedSendNow?: boolean;
+  allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
 };
 
@@ -264,8 +267,14 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
           const header = block.header
             .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell)}</th>`)
             .join('');
+          // A cell showing 18 characters or fewer is short: a layout may keep it on one line.
+          const cellHtml = (cell: string, idx: number) => {
+            const inner = renderMarkdownInlineHtml(cell);
+            const shown = inner.replace(/<[^>]*>/g, '').replace(/&[#\w]+;/g, '_').trim();
+            return `<td${shown.length <= 18 ? ' class="is-short"' : ''}${alignStyle(idx)}>${inner}</td>`;
+          };
           const rows = block.rows
-            .map((row) => `<tr>${row.map((cell, idx) => `<td${alignStyle(idx)}>${renderMarkdownInlineHtml(cell)}</td>`).join('')}</tr>`)
+            .map((row) => `<tr>${row.map(cellHtml).join('')}</tr>`)
             .join('');
           return `<div class="slot-chat-md-table-wrap"><table class="slot-chat-md-table"><thead><tr>${header}</tr></thead><tbody>${rows}</tbody></table></div>`;
         }
@@ -382,20 +391,22 @@ function renderChatBody(text: string, options: TranscriptRenderOptions = {}): st
 // operator's ask). Confirmed rows pass sendState undefined and render nothing.
 const ACTIONABLE_ASSISTANT_STATES = new Set(['waiting_for_operator', 'waiting_for_dependency', 'uncertain', 'failed', 'cancelled']);
 
-function renderUserSendStatus(sendState: PentacleSendState | 'sent', optimisticId?: string, streamId?: string, allowSendNow = false): string {
-  const label = sendState === 'indeterminate' ? 'Delivery uncertain' : sendState === 'sent' ? 'Sent' : sendState === 'queued'
+function renderUserSendStatus(sendState: PentacleSendState | 'sent' | 'approval-waiting', optimisticId?: string, streamId?: string, allowSendNow = false, allowDiscard = false): string {
+  const label = sendState === 'approval-waiting' ? 'Not delivered: approval prompt waiting' : sendState === 'indeterminate' ? 'sending…' : sendState === 'sent' ? 'Sent' : sendState === 'queued'
     ? 'Queued'
     : sendState === 'sending'
       ? 'sending…'
       : sendState === 'cancelled'
         ? 'Cancelled'
         : 'Failed to send';
-  const retry = (sendState === 'failed' || sendState === 'indeterminate') && optimisticId
-    ? `<button type="button" class="slot-chat-send-retry" data-optimistic-id="${escapeHtml(optimisticId)}">Retry</button>`
+  const retry = sendState === 'failed' && optimisticId
+    ? allowDiscard ? `<button type="button" class="slot-chat-send-retry" data-optimistic-id="${escapeHtml(optimisticId)}" aria-label="Retry sending"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button type="button" class="slot-chat-send-discard" data-optimistic-id="${escapeHtml(optimisticId)}" aria-label="Cancel and delete"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>` : `<button type="button" class="slot-chat-send-retry" data-optimistic-id="${escapeHtml(optimisticId)}">Retry</button>`
     : '';
+  const discardWaiting = sendState === 'approval-waiting' && allowDiscard && optimisticId
+    ? `<button type="button" class="slot-chat-send-discard" data-optimistic-id="${escapeHtml(optimisticId)}" aria-label="Cancel and delete">×</button>` : '';
   const sendNow = sendState === 'queued' && allowSendNow && optimisticId && streamId
     ? `<button type="button" class="slot-chat-send-now" data-stream-id="${escapeHtml(streamId)}" data-optimistic-id="${escapeHtml(optimisticId)}">Send now</button>` : '';
-  return `<div class="slot-chat-send-status is-${sendState}">${label}${retry}${sendNow}</div>`;
+  return `<div class="slot-chat-send-status is-${sendState}">${label}${retry}${discardWaiting}${sendNow}</div>`;
 }
 
 type RenderAttachment = ChatAttachment & {
@@ -410,10 +421,11 @@ function attachmentImageSrc(attachment: RenderAttachment): string {
   return String(attachment.uri || attachment.localUri || '');
 }
 
-function renderAttachmentHtml(attachment: RenderAttachment, index: number): string {
+function renderAttachmentHtml(attachment: RenderAttachment, index: number, pictureId?: string): string {
   const src = attachmentImageSrc(attachment);
   const key = String(attachment.key || '');
-  const alt = attachment.name || `Image attachment ${index + 1}`;
+  const name = pictureId ? String(attachment.filename || attachment.name || '').split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, '') : attachment.name;
+  const alt = name || `Image attachment ${index + 1}`;
   const mime = String(attachment.mime || '').toLowerCase();
   const fileTypes = ['application/pdf', 'application/zip', 'model/3mf', 'model/stl', 'model/step', 'application/x-openscad'];
   const fileSize = Number(attachment.size ?? attachment.bytes);
@@ -430,15 +442,16 @@ function renderAttachmentHtml(attachment: RenderAttachment, index: number): stri
   const ratioStyle = Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
     ? ` style="aspect-ratio:${width}/${height}"`
     : '';
-  return `<button type="button" class="slot-chat-media-button"${src ? ` data-viewer-src="${escapeHtml(src)}"` : ''}${key ? ` data-attachment-key="${escapeHtml(key)}"` : ''} data-attachment-mime="${escapeHtml(attachment.mime || '')}" aria-label="${escapeHtml(alt)}"${ratioStyle}>
+  return `<button type="button" class="slot-chat-media-button"${pictureId ? ` data-next-picture="${escapeHtml(pictureId)}" aria-pressed="false"` : ''}${src ? ` data-viewer-src="${escapeHtml(src)}"` : ''}${key ? ` data-attachment-key="${escapeHtml(key)}"` : ''} data-attachment-mime="${escapeHtml(attachment.mime || '')}" aria-label="${escapeHtml(alt)}"${ratioStyle}>
     <img class="slot-chat-media-img"${src ? ` src="${escapeHtml(src)}"` : ' data-needs-blob="1"'} alt="${escapeHtml(alt)}" loading="lazy">
     ${!src && key ? '<span class="slot-chat-media-loading">Loading image</span>' : ''}
   </button>`;
 }
 
-function renderAttachmentsHtml(attachments: RenderAttachment[] | undefined): string {
+function renderAttachmentsHtml(attachments: RenderAttachment[] | undefined, pictureItem?: string): string {
   if (!Array.isArray(attachments) || attachments.length === 0) return '';
-  return `<div class="slot-chat-media-grid">${attachments.map(renderAttachmentHtml).join('')}</div>`;
+  return `<div class="slot-chat-media-grid">${attachments.map((attachment, index) => renderAttachmentHtml(attachment, index,
+    pictureItem ? JSON.stringify([pictureItem, index, attachment.key || '']) : undefined)).join('')}</div>`;
 }
 
 function renderCodeBody(text: string): string {
@@ -465,13 +478,31 @@ function renderDisclosure(item: PentacleTranscriptItem, options: TranscriptRende
     : `<div class="slot-chat-disclosure">${heading}${renderCopyButton(body, 'Copy message', 'slot-chat-message-copy')}</div>`;
 }
 
+function groupMembers(el: HTMLElement): string[] {
+  try { return JSON.parse(el.dataset.groupMembers || '[]'); } catch { return []; }
+}
+
 // Keys survive same-stream HTML refreshes; a different stream has a separate namespace.
+// A group is a run of consecutive items, so it also stays open while it shares a
+// member with an open group, as items join at either end. A row opened on its own
+// that has since joined a group opens that group too, so its text stays on screen.
 export function replaceTranscriptHtml(container: HTMLElement, html: string): void {
-  const open = new Set([...container.querySelectorAll<HTMLDetailsElement>('details[open][data-disclosure-key]')].map(el => el.dataset.disclosureKey));
+  const opened = [...container.querySelectorAll<HTMLDetailsElement>('details[open][data-disclosure-key]')];
+  const open = new Set(opened.map(el => el.dataset.disclosureKey));
+  const alone = new Set(opened.filter(el => !el.parentElement?.closest('details')).map(el => el.dataset.disclosureKey));
+  const members = new Set(opened.flatMap(groupMembers));
   container.innerHTML = html;
   for (const el of container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-key]')) {
-    el.open = open.has(el.dataset.disclosureKey);
+    el.open = open.has(el.dataset.disclosureKey) || groupMembers(el).some(member => members.has(member));
   }
+  for (const el of container.querySelectorAll<HTMLDetailsElement>('details[open][data-disclosure-key]')) {
+    if (!alone.has(el.dataset.disclosureKey)) continue;
+    for (let group = el.parentElement?.closest('details'); group; group = group.parentElement?.closest('details')) group.open = true;
+  }
+}
+
+function groupMembersAttr(items: PentacleTranscriptItem[], options: TranscriptRenderOptions): string {
+  return escapeHtml(JSON.stringify(items.map(item => JSON.stringify([options.streamId || '', item.id]))));
 }
 
 const LANE_UPDATE_KIND_LABEL: Record<string, string> = {
@@ -499,6 +530,29 @@ function renderLaneUpdateCard(update: NonNullable<PentacleTranscriptItem['laneUp
 
 // Render ONE transcript item to an HTML string, mapping displayRule -> desktop
 // DOM. Returns '' for items that must not produce a row (hidden:*, draft:*).
+const designMark = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>';
+
+function renderDesignLink(item: PentacleTranscriptItem): string {
+  const link = item.dashboardLink;
+  if (!link) return '';
+  const path = buildDesignPath(link.target, 'workspace');
+  if (!path) return '';
+  const button = `type="button" data-next-design-link="${escapeHtml(path)}" aria-pressed="false"`;
+  if (!link.target) {
+    return `<button class="next-design-preview next-design-chip" ${button}>${designMark}Design</button>`;
+  }
+  const { project_id, design_id, view_id } = link.target;
+  const media = link.revision_id &&
+    `/design-media/${project_id}/${link.revision_id}/design-preview/${design_id}${view_id ? '/' + view_id : ''}`;
+  const png = item.attachments?.find(attachment => attachment.mime === 'image/png' && /^[0-9a-f]{64}$/.test(attachment.key));
+  const image = media || png
+    ? `<span class="next-design-preview-image" hidden><img alt="" data-media="${escapeHtml(media || '')}" data-png="${escapeHtml(png?.key || '')}"></span>`
+    : '';
+  const title = link.title || item.text.trim() || 'Design';
+  const subtitle = link.subtitle ? 'Design · ' + link.subtitle : 'Design';
+  return `<button class="next-design-preview" ${button}>${image}<strong>${escapeHtml(title)}</strong><span class="next-design-preview-subtitle">${designMark}${escapeHtml(subtitle)}</span></button>`;
+}
+
 function renderTranscriptItemBodyHtml(
   item: PentacleTranscriptItem,
   chrome: ViewChrome = DEFAULT_CHROME,
@@ -520,11 +574,12 @@ function renderTranscriptItemBodyHtml(
     // an ordinary bubble, exactly as before.
     const sendState = item.sendState;
     const rowClass = sendState ? ` is-${sendState}` : '';
-    const receipt = sendState === 'cancelled' || sendState === 'failed' || sendState === 'indeterminate'
+    const waiting = (item as PentacleTranscriptItem & { approvalPromptWaiting?: boolean }).approvalPromptWaiting === true;
+    const receipt = waiting ? 'approval-waiting' : sendState === 'cancelled' || sendState === 'failed' || sendState === 'indeterminate'
       ? sendState : item.providerQueued ? 'queued' : item.receiptCaption || (sendState === 'queued' ? 'sending' : sendState);
     const invalidVoiceAnswers = item.voiceAnswersInvalid === true && sendState === 'failed';
     const droppedVoiceAnswers = item.voiceAnswersStatus?.state === 'dropped';
-    const status = receipt && !invalidVoiceAnswers ? renderUserSendStatus(receipt, item.optimisticId, options.streamId, item.providerQueued === true && options.allowQueuedSendNow === true) : '';
+    const status = receipt && !invalidVoiceAnswers ? renderUserSendStatus(receipt, item.optimisticId, options.streamId, item.providerQueued === true && options.allowQueuedSendNow === true, options.allowFailedDiscard === true) : '';
     const plainVoice = invalidVoiceAnswers && item.optimisticId
       ? `<button type="button" data-question-voice-plain data-optimistic-id="${escapeHtml(item.optimisticId)}">Send as plain voice note</button>` : '';
     const voiceAnswersStatus = invalidVoiceAnswers || droppedVoiceAnswers
@@ -538,7 +593,8 @@ function renderTranscriptItemBodyHtml(
     const activityLabel = activity && ACTIONABLE_ASSISTANT_STATES.has(activity.response_state) ? formatAssistantActivity(activity) : '';
     const activityStatus = activityLabel ? `<div class="slot-chat-assistant-activity" role="status">${escapeHtml(activityLabel)}</div>` : '';
 
-    const attachments = renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments);
+    const attachments = renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments,
+      options.pictureCards ? item.id : undefined);
     const voice = validVoiceMetadata((item as PentacleTranscriptItem & { voice?: unknown }).voice);
     const seconds = voice ? Math.floor(voice.duration_s) : 0;
     const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
@@ -571,12 +627,16 @@ function renderTranscriptItemBodyHtml(
       </div>
     </div></article>`;
   }
+  if (item.dashboardLink && !options.showDashboardLinks && !item.text.trim() && !item.attachments?.length) return '';
+
   // bubble:assistant (and any unmapped fallback) -> assistant card.
   // An agent-authored image (the send_image path) rides as an assistant event
   // carrying attachments: render the same media button+img the operator's own
-  // user-attachment bubble uses (line ~468) so the shared image viewer opens
-  // identically from either side.
-  const assistantAttachments = renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments);
+  // user-attachment bubble uses so whichever entry owns the viewer can
+  // open images from either side of the chat.
+  const assistantAttachments = (options.showDashboardLinks && renderDesignLink(item)) ||
+    renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments,
+      options.pictureCards ? item.id : undefined);
   const blocks = parseAssistantBlocks(item.text);
   return `<article class="slot-chat-row" data-copy-kind="message"><div class="slot-chat-assistant-card">
     ${blocks.map((block, index) => {
@@ -644,8 +704,8 @@ function renderSubagents(items: PentacleTranscriptItem[], options: TranscriptRen
   if (items.length === 1) return renderSubagent(items[0], options);
   const blockers = items.filter(item => statusFromText(item.text || '') === 'BLOCKER').length;
   const last = items[items.length - 1];
-  const key = escapeHtml(JSON.stringify([options.streamId || '', items[0].id, last.id, 'subagent-group']));
-  return `<details class="slot-chat-v3-subagent-group" data-disclosure-key="${key}" data-transcript-key="${key}">
+  const key = escapeHtml(JSON.stringify([options.streamId || '', items[0].id, 'subagent-group']));
+  return `<details class="slot-chat-v3-subagent-group" data-disclosure-key="${key}" data-transcript-key="${key}" data-group-members="${groupMembersAttr(items, options)}">
     <summary title="${escapeHtml(last.timestamp || '')}" aria-label="Show ${items.length} subagent updates">
       <span class="slot-chat-v3-group-dots" aria-hidden="true">${items.slice(0, 3).map(item => `<i class="slot-chat-v3-dot is-${escapeHtml(statusFromText(item.text || '').toLowerCase() || 'neutral')}"></i>`).join('')}</span>
       <span>${items.length} subagent updates</span>${blockers ? `<span class="slot-chat-v3-blocker-count">${blockers} blocker${blockers === 1 ? '' : 's'}</span>` : ''}
@@ -668,8 +728,8 @@ function renderAnswers(items: PentacleTranscriptItem[], options: TranscriptRende
     const [head, ...tail] = raw.split('\n');
     return [{ item, answer: head.replace(/^Operator answered:\s*/i, '').trim() || head.trim(), note: tail.join('\n').replace(/^\s*Note:\s*/i, '').trim(), header: '' }];
   });
-  const key = escapeHtml(JSON.stringify([options.streamId || '', items[0].id, items[items.length - 1].id, 'answers']));
-  return `<details class="slot-chat-v3-answers" data-disclosure-key="${key}" data-transcript-key="${key}">
+  const key = escapeHtml(JSON.stringify([options.streamId || '', items[0].id, 'answers']));
+  return `<details class="slot-chat-v3-answers" data-disclosure-key="${key}" data-transcript-key="${key}" data-group-members="${groupMembersAttr(items, options)}">
     <summary title="${escapeHtml(items[items.length - 1].timestamp || '')}" aria-label="Show ${answers.length} answered question${answers.length === 1 ? '' : 's'}">
       <span class="slot-chat-v3-answer-check" aria-hidden="true">✓</span><span>You answered ${answers.length} question${answers.length === 1 ? '' : 's'}</span>
       <span class="slot-chat-v3-chevron" aria-hidden="true">›</span>
@@ -836,7 +896,7 @@ function gateKeyForStream(store: SubscribableStore | null, streamId: string | nu
     // status 'queued' (no content-version bump), so without it a queued→sending
     // transition would not repaint until the later dispatched status change.
     // provider_queued can land via the send bridge with no status change.
-    .map((id) => `${id}:${sends[id]?.status ?? ''}:${sends[id]?.turn_queued ? 'q' : ''}${sends[id]?.provider_queued ? 'p' : ''}`)
+    .map((id) => `${id}:${sends[id]?.status ?? ''}:${sends[id]?.turn_queued ? 'q' : ''}${sends[id]?.provider_queued ? 'p' : ''}${(sends[id] as { approval_prompt_waiting?: boolean })?.approval_prompt_waiting ? 'a' : ''}`)
     .join(',');
   return `${version}|${sig}`;
 }

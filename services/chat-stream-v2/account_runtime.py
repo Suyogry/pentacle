@@ -6,9 +6,11 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 from account_store import AccountStore
 from account_revalidation import interrupt_pending
@@ -17,6 +19,107 @@ from sessions import VerbError
 from error_adapters import ErrorFact
 
 log=logging.getLogger("chat_streamd_v2.provider_accounts")
+AUTH_HEALTH_SELF_RECOVERY_COOLDOWN_SECONDS=120
+#: Server-minted, in-process only: one fresh verified tell/send/spawn request.
+RECOVERY_INGRESS=ContextVar("account_recovery_ingress",default=None)
+
+
+class _IngressDecision:
+    """Origin of one verified external request; spendable once by its own route."""
+    __slots__=("verb","owner","state","target","transferred")
+
+    def __init__(self,verb,owner):
+        self.verb,self.owner,self.state,self.target,self.transferred=verb,owner,"fresh",None,False
+
+
+def pool_override_requested(message):
+    return "pool_override_reason" in message or "pool_authority_ref" in message
+
+
+def _current_task():
+    try: return asyncio.current_task()
+    except RuntimeError: return None
+
+
+def _owned_ingress(verb):
+    decision=RECOVERY_INGRESS.get()
+    task=_current_task()
+    if (decision is None or task is None or decision.owner is not task
+            or decision.state!="fresh" or decision.verb!=verb): return None
+    return decision
+
+
+def mint_ingress(verb):
+    """Return a reset token, or None when there is no owning task."""
+    task=_current_task()
+    if task is None: return None
+    return RECOVERY_INGRESS.set(_IngressDecision(verb,task))
+
+
+async def signal_spawn_refusal(spawnctl, exc, msg, host, name, role):
+    """At the selection owner, mark only when no replay, lane, QA, handoff
+    or pool decision is pending.
+
+    A request to which lane provisioning applies (_provisioning_applies)
+    still has its privileged provisioning decision ahead of it.
+    """
+    import qa_dispatch
+    runtime = getattr(spawnctl, "account_runtime", None)
+    if runtime is None or not runtime.refusal_eligible(exc):
+        return
+    if (msg.get("_account_admitted_replay") or msg.get("provision_only") or msg.get("handoff")
+            or pool_override_requested(msg) or qa_dispatch.classified(msg, spawnctl._refusal_qa_row(msg, role))):
+        return
+    if spawnctl._provisioning_form(msg, role):
+        if msg.get("resume_session_id") is not None:
+            return  # The retained row's assignment is resolved only in _spawn_impl.
+        try:
+            binding = await spawnctl._resolve_spec_binding(msg, host, name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return  # Unknown assignment: no signal; the refusal stands.
+        if spawnctl._provisioning_applies(msg, binding, role):
+            return
+    key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+    if key:
+        try:
+            if await spawnctl.store.spawn_record_for_key(host, key):
+                return  # A retained record is replay, never a fresh signal.
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return  # Unknown replay state: no signal; the refusal stands.
+    runtime.arm_ingress("spawn", f"{host}:{name}")
+    runtime.signal_refusal(exc, "spawn", f"{host}:{name}")
+
+
+def arm_ingress(verb,target):
+    """Bind the decision to the external route's resolved destination, once."""
+    decision=_owned_ingress(verb)
+    if decision is None: return
+    if decision.target is None: decision.target=str(target)
+    elif decision.target!=str(target): decision.state="retired"
+
+
+def take_ingress(verb,target):
+    decision=_owned_ingress(verb)
+    if decision is None or decision.target is None or decision.target!=str(target): return False
+    decision.state="used"
+    return True
+
+
+def retire_ingress():
+    decision=RECOVERY_INGRESS.get()
+    task=_current_task()
+    if decision is not None and task is not None and decision.owner is task: decision.state="retired"
+
+
+def transfer_ingress(verb,task):
+    """Hand the spawn decision to its own effect task, once."""
+    decision=_owned_ingress(verb)
+    if decision is None or decision.transferred or task is None: return
+    decision.owner,decision.transferred=task,True
 
 
 def load_policy(path=None):
@@ -61,13 +164,42 @@ class _PinInputBarrier:
                 self.writer=False;self.condition.notify_all()
 
 
+def _snapshot(a,read):
+    """Run read-only account checks on one SQLite snapshot (a read transaction)."""
+    if a.conn.in_transaction: raise AccountError("account_transaction_nested")
+    a.conn.execute("BEGIN")
+    try:
+        return read()
+    finally:
+        a.conn.commit()
+
+
+def _enrolled_conn(conn,host,provider=None):
+    return conn.execute(
+        "SELECT 1 FROM v2_account_bindings WHERE host=?" + (" AND provider=?" if provider else "") + " LIMIT 1",
+        (host,provider) if provider else (host,)).fetchone() is not None
+
+
 class AccountRuntime:
-    def __init__(self,store,sessions,*,policy=None,clock=time.time,executor=None):
+    def __init__(self,store,sessions,*,policy=None,clock=time.time,monotonic=time.monotonic,executor=None):
         self.store,self.sessions=store,sessions
-        self.policy,self.clock,self.executor={"enabled":False} if policy is None else policy,clock,executor
+        self.policy,self.clock,self.monotonic,self.executor={"enabled":False} if policy is None else policy,clock,monotonic,executor
         validate_policy_scope(self.policy)
         self.server=self.spawnctl=self.comms=None
         self._next_probe=0; self._collector_task=None; self._stopping=False
+        self._self_recovery_marks={}
+        self._self_recovery_last_dispatch={}
+        self._self_recovery_inflight=set()
+        # Last committed active enabled key per registered cell (None: none).
+        # One entry per cell, never per generation.
+        self._self_recovery_cells={}
+        # Mark and spacing keys per cell, so a commit retires only its own cell.
+        self._self_recovery_cell_keys={}
+        # Store-thread handoff of committed registrations, keyed by cell, so it
+        # is bounded by the number of cells and the latest commit wins.
+        self._cell_commits={}
+        self._cell_commits_lock=threading.Lock()
+        self.AUTH_HEALTH_SELF_RECOVERY_COOLDOWN_SECONDS=AUTH_HEALTH_SELF_RECOVERY_COOLDOWN_SECONDS
         self._health_epoch=uuid.uuid4().hex; self._health_started=False
         self.pin_lock=asyncio.Lock()
         self.pin_inputs=_PinInputBarrier()
@@ -83,15 +215,28 @@ class AccountRuntime:
         from provider_cli_maintenance import assert_input
         await self.run(lambda a:assert_input(a,row))
 
+    async def maintenance_row(self,host,name):
+        """The seat's durable row with `maintenance_input` asserted on it, in one
+        read; None (nothing asserted) when the row is absent."""
+        from provider_cli_maintenance import assert_input
+        from store_specs import session_row_conn
+        def read(a):
+            row=session_row_conn(a.conn,host,name)
+            if row is not None: assert_input(a,row)
+            return row
+        return await self.run(read)
+
     @asynccontextmanager
-    async def maintenance_guard(self,row):
+    async def maintenance_guard(self,row,*,check=True):
+        """Hold the seat home's input read; `check=False` leaves the maintenance
+        assertion to the caller's own transaction under this hold."""
         @asynccontextmanager
         async def home_read():
             if row.get("account_binding"):
                 async with self.home_inputs(Binding.from_public(row["account_binding"])).read():yield
             else:yield
         async with home_read():
-            await self.maintenance_input(row)
+            if check: await self.maintenance_input(row)
             yield
 
     def attach(self,server,spawnctl,comms):
@@ -100,8 +245,52 @@ class AccountRuntime:
         server.handlers["account"]=self.operation
 
     async def run(self,function,*,settle_on_cancel=False):
+        function=self._tracking_registrations(function)
         work=lambda conn:function(AccountStore(conn,self.policy,initialize=False))
-        return await self.store.submit(work,settle_on_cancel=True) if settle_on_cancel else await self.store.submit(work)
+        try:
+            return await self.store.submit(work,settle_on_cancel=True) if settle_on_cancel else await self.store.submit(work)
+        finally:
+            self._apply_cell_commits()
+
+    def _tracking_registrations(self,function):
+        def tracked(ledger):
+            try:
+                return function(ledger)
+            finally:
+                if ledger.registered_cells and not ledger.conn.in_transaction:
+                    self._record_cell_commits(ledger)
+        return tracked
+
+    def _record_cell_commits(self,ledger):
+        """Store thread: hand over the committed state of each touched cell."""
+        try:
+            states={cell:ledger.committed_cell(cell) for cell in ledger.registered_cells}
+        except Exception:
+            return  # Never replace the caller's own result or exception.
+        with self._cell_commits_lock:
+            self._cell_commits.update(states)
+
+    def _apply_cell_commits(self):
+        """Loop: retire marks and spacing of keys a committed registration replaced."""
+        with self._cell_commits_lock:
+            commits,self._cell_commits=self._cell_commits,{}
+        for cell,active in commits.items():
+            self._self_recovery_cells[cell]=active
+            keys=self._self_recovery_cell_keys.pop(cell,set())
+            kept={key for key in keys if key[0]==active}
+            if kept: self._self_recovery_cell_keys[cell]=kept
+            for key in keys-kept:
+                self._self_recovery_marks.pop(key,None)
+                self._self_recovery_last_dispatch.pop(key,None)
+
+    def _index_self_recovery(self,key):
+        self._self_recovery_cell_keys.setdefault(tuple(key[0].split(":")[:3]),set()).add(key)
+
+    def _self_recovery_live(self,key):
+        """False once a committed registration retired this binding key."""
+        self._apply_cell_commits()
+        cell=tuple(key.split(":")[:3])
+        return cell not in self._self_recovery_cells or self._self_recovery_cells[cell]==key
 
     async def start(self):
         # This is the owned daemon-start boundary, not a Store connection open.
@@ -135,6 +324,11 @@ class AccountRuntime:
         if self._collector_task:
             self._collector_task.cancel()
             await asyncio.gather(self._collector_task,return_exceptions=True)
+        self._self_recovery_marks.clear()
+        self._self_recovery_cells.clear()
+        self._self_recovery_cell_keys.clear()
+        self._self_recovery_last_dispatch.clear()
+        self._self_recovery_inflight.clear()
 
     async def authorize_choice(self,message):
         if "account" in message:
@@ -206,10 +400,17 @@ class AccountRuntime:
     def manages(self,host,provider=None):
         return policy_manages(self.policy,host,provider)
 
+    def _mark_auth_self_recovery(self,binding,revision):
+        """Keep one payload-free mark for this exact binding generation."""
+        key=(binding.key,binding.generation)
+        if not self._self_recovery_live(binding.key): return
+        prior=self._self_recovery_marks.get(key)
+        if prior is None or revision>=prior:
+            self._self_recovery_marks[key]=revision
+            self._index_self_recovery(key)
+
     async def enrolled(self,host,provider=None):
-        return await self.run(lambda a:a.conn.execute(
-            "SELECT 1 FROM v2_account_bindings WHERE host=?" + (" AND provider=?" if provider else "") + " LIMIT 1",
-            (host,provider) if provider else (host,)).fetchone() is not None)
+        return await self.run(lambda a:_enrolled_conn(a.conn,host,provider))
 
     async def choose_launch(self,*,host,provider,model,effort,message):
         await self.authorize_choice(message)
@@ -236,6 +437,7 @@ class AccountRuntime:
             return binding
         if message.get("resume_session_id"):
             raise AccountError("account_resume_cross_home_forbidden")
+        # A refusal keeps its private snapshot; only the spawn route publishes.
         binding=await self.run(lambda accounts:accounts.select(host=host,provider=provider,alias=message.get("account")))
         from provider_cli_pin import check
         await self.run(lambda a:check(a,binding))
@@ -272,7 +474,7 @@ class AccountRuntime:
         if message.get('_account_admitted_replay') is True: return
         if await self._advisor_restore_launch(message): return
         override=None
-        if "pool_override_reason" in message or "pool_authority_ref" in message:
+        if pool_override_requested(message):
             if any(not isinstance(message.get(k),str) or not message[k].strip()
                    for k in ("pool_override_reason","pool_authority_ref")):
                 raise AccountError("account_request_invalid")
@@ -401,65 +603,134 @@ class AccountRuntime:
         if not matched: await self._alert(account,"identity_unverified")
         return matched
 
-    async def before_input(self,row,*,verify=True):
-        await self.maintenance_input(row)
+    # Core modules reach the ingress decision through the attached runtime.
+    mint_ingress=staticmethod(mint_ingress)
+    arm_ingress=staticmethod(arm_ingress)
+
+    @staticmethod
+    def reset_ingress(token):
+        RECOVERY_INGRESS.reset(token)
+
+    @staticmethod
+    def refusal_eligible(exc):
+        """Pure: could this refusal ever publish a mark."""
+        return (str(exc)=="account_unavailable" and getattr(exc,"_health",None)=="auth_unhealthy"
+                and bool(getattr(exc,"_active",False)) and getattr(exc,"_binding",None) is not None)
+
+    def signal_refusal(self,exc,verb,target,binding=None):
+        """Publish one mark if this exact refusal is the route's first eligible one."""
+        if not self.refusal_eligible(exc): return
+        snapshot=exc._binding
+        if binding is not None and (binding.key,binding.generation)!=(snapshot.key,snapshot.generation): return
+        if take_ingress(verb,target):
+            self._mark_auth_self_recovery(snapshot,exc._health_revision)
+
+    def _input_state(self,a,row):
+        """Every input check of `before_input` on one Store read, in its order.
+
+        Returns None when input is admitted without an artifact proof, else
+        `(binding, pin, receipt)`; `receipt` is None when only verification can
+        admit. Reads only: it opens no account transaction."""
+        from provider_cli_maintenance import assert_input
+        from provider_cli_pin import check,pristine
+        assert_input(a,row)
         # Rollback can disable new launches while existing bound agents drain.
-        if not row.get("account_binding") and await self.enrolled(row.get("host"),row.get("provider")):
-            from provider_cli_pin import pristine
+        if not row.get("account_binding"):
+            if not _enrolled_conn(a.conn,row.get("host"),row.get("provider")): return None
             try:
-                if await self.run(pristine):
-                    return  # Legacy input stays usable before the first pin.
+                if pristine(a):
+                    return None  # Legacy input stays usable before the first pin.
             except AccountError:
                 pass  # Corrupt history is never pre-enforcement.
             raise AccountError("provider_cli_pin_unavailable",reason="binding_unknown")
-        if row.get("account_binding"):
-            await self.run(lambda accounts:accounts.ensure_available(self.key(row["account_binding"])))
-            from provider_cli_pin import check
-            binding=Binding.from_public(row["account_binding"])
-            pin=await self.run(lambda a:check(a,binding))
-            if pin is None: return
-            key="provider_cli.admission:"+row["stream_id"]+":"+row["session_generation"]
-            receipt=await self.run(lambda a:a.conn.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone())
-            if receipt and json.loads(receipt[0]).get("mode")=="pre_enforcement":
-                receipt=None  # Keep that historical admission; observe current bytes separately.
-            if not receipt:
-                # Pre-enforcement seats keep their historical admission unknown.
-                # A separate read-only observation proves current bytes without
-                # relabeling their original launch or restarting a compliant seat.
-                key="provider_cli.observed:"+row["stream_id"]+":"+row["session_generation"]
-                receipt=await self.run(lambda a:a.conn.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone())
-                if not receipt:
-                    if not verify: raise AccountError("provider_cli_verification_unavailable")
-                    if self.executor is None: raise AccountError("provider_cli_verification_unavailable")
-                    async with self.executor._host_locks.setdefault(binding.host,asyncio.Lock()):
-                        proof=await self.executor.verify_artifact(binding,pin)
-                    from provider_cli_pin import canonical,consumer_current
-                    def record(a):
-                        from account_store import transaction
-                        with transaction(a.conn):
-                            if check(a,binding)!=pin: raise AccountError("provider_cli_pin_mismatch")
-                            consumer_current(a,binding.host,getattr(self.sessions,"local_host",None),self.clock())
-                            data=canonical({"artifact":proof,"binding_key":binding.key})
-                            a.conn.execute("INSERT OR IGNORE INTO kv VALUES (?,?)",(key,data))
-                            a.conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",("provider_cli.verified:"+binding.key,
-                                canonical({"proof":proof,"verified_at":self.clock()})))
-                            return (data,)
-                    receipt=await self.run(record,settle_on_cancel=True)
-            artifact=json.loads(receipt[0])["artifact"]
-            if artifact.get("artifact")!=pin["providers"][binding.provider]["artifacts"].get(artifact.get("platform")):
-                raise AccountError("provider_cli_pin_mismatch",reason="resource_hash_mismatch")
+        try:
+            a.ensure_available(self.key(row["account_binding"]))
+        except AccountError as exc:
+            exc._input_unavailable=True  # the refusal that may signal self-recovery
+            raise
+        binding=Binding.from_public(row["account_binding"])
+        pin=check(a,binding)
+        if pin is None: return None
+        key="provider_cli.admission:"+row["stream_id"]+":"+row["session_generation"]
+        receipt=a.conn.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone()
+        if receipt and json.loads(receipt[0]).get("mode")=="pre_enforcement":
+            receipt=None  # Keep that historical admission; observe current bytes separately.
+        if not receipt:
+            # Pre-enforcement seats keep their historical admission unknown.
+            # A separate read-only observation proves current bytes without
+            # relabeling their original launch or restarting a compliant seat.
+            key="provider_cli.observed:"+row["stream_id"]+":"+row["session_generation"]
+            receipt=a.conn.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone()
+        return binding,pin,receipt
+
+    @staticmethod
+    def _require_receipt(state):
+        """The pure tail of an admitted state: the proven artifact is the pinned one."""
+        binding,pin,receipt=state
+        artifact=json.loads(receipt[0])["artifact"]
+        if artifact.get("artifact")!=pin["providers"][binding.provider]["artifacts"].get(artifact.get("platform")):
+            raise AccountError("provider_cli_pin_mismatch",reason="resource_hash_mismatch")
+
+    async def _checked_input(self,row,recovery_verb,function,*,settle_on_cancel=False):
+        try:
+            return await self.run(function,settle_on_cancel=settle_on_cancel)
+        except AccountError as exc:
+            if recovery_verb is not None and getattr(exc,"_input_unavailable",False):
+                self.signal_refusal(exc,recovery_verb,f"{row.get('host')}:{row.get('session_name')}",
+                    Binding.from_public(row["account_binding"]))
+            raise
+
+    async def before_input(self,row,*,verify=True,recovery_verb=None,message=None):
+        state=await self._checked_input(row,recovery_verb,lambda a:_snapshot(a,lambda:self._input_state(a,row)))
+        if state is None: return
+        binding,pin,receipt=state
+        if not receipt:
+            key="provider_cli.observed:"+row["stream_id"]+":"+row["session_generation"]
+            if not verify: raise AccountError("provider_cli_verification_unavailable")
+            if self.executor is None: raise AccountError("provider_cli_verification_unavailable")
+            async with self.executor._host_locks.setdefault(binding.host,asyncio.Lock()):
+                proof=await self.executor.verify_artifact(binding,pin)
+            from provider_cli_pin import canonical,check,consumer_current
+            def record(a):
+                from account_store import transaction
+                with transaction(a.conn):
+                    if check(a,binding)!=pin: raise AccountError("provider_cli_pin_mismatch")
+                    consumer_current(a,binding.host,getattr(self.sessions,"local_host",None),self.clock())
+                    data=canonical({"artifact":proof,"binding_key":binding.key})
+                    a.conn.execute("INSERT OR IGNORE INTO kv VALUES (?,?)",(key,data))
+                    a.conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",("provider_cli.verified:"+binding.key,
+                        canonical({"proof":proof,"verified_at":self.clock()})))
+                    return (data,)
+            receipt=await self.run(record,settle_on_cancel=True)
+        self._require_receipt((binding,pin,receipt))
 
     @asynccontextmanager
-    async def input_guard(self,row,*,message=None,phase="not_started",claim=False):
+    async def input_guard(self,row,*,message=None,phase="not_started",claim=False,recovery_verb=None):
+        recovery_verb=recovery_verb if phase=="not_started" else None
         # Remote preparation must never hold the fleet pin decision lock/barrier.
-        await self.before_input(row)
-        async with self.maintenance_guard(row):
+        await self.before_input(row,recovery_verb=recovery_verb,message=message)
+        message=message or {}
+        # A plain seat's cap decision is a read and joins the locked recheck. A
+        # pool notice keeps its async guard first, and a direct operator claim
+        # writes its cap state, so each keeps its own settled admission after.
+        joined=phase=="not_started" and self._cap_read_only(row,message,claim)
+        async with self.maintenance_guard(row,check=False):
             async with self.pin_inputs.read():
                 async with self.pin_lock:
-                    # Recheck after preparation and barrier admission; this path cannot invoke SSH.
-                    await self.before_input(row,verify=False)
-                    if phase=="not_started":
-                        await self.cap_input(row,message or {},claim=claim)
+                    # Recheck after preparation and barrier admission, on one
+                    # read that also asserts maintenance; this path cannot invoke SSH.
+                    def recheck(a):
+                        state=self._input_state(a,row)
+                        if state is not None:
+                            if not state[2]: raise AccountError("provider_cli_verification_unavailable")
+                            self._require_receipt(state)
+                        if joined: return self._cap_check(a,row,message,claim)
+                    await self._checked_input(row,recovery_verb,lambda store:_snapshot(store,lambda:recheck(store)),
+                                              settle_on_cancel=joined and claim)
+                    if phase=="not_started" and not joined:
+                        await self.cap_input(row,message,claim=claim)
+                    # The first physical input ends this request's recovery eligibility.
+                    retire_ingress()
                 yield  # The caller scopes this to one physical action, never evidence waiting.
 
     async def cap_exemptions(self):
@@ -503,12 +774,16 @@ class AccountRuntime:
                     result.add((row["stream_id"], row["generation"]))
         return result
 
+    def _cap_read_only(self,row,message,claim):
+        """True when `cap_input` would make no async call and no write."""
+        from account_pool_control import operator,NOTICE_TOKEN
+        if not row or message.get("_pool_notice_token") is NOTICE_TOKEN: return False
+        return not (claim and operator(message.get("_auth_context") or {}))
+
     async def cap_input(self,row,message,*,claim=False):
-        from account_pool_control import operator,read,write,seat_key,eligibility,NOTICE_TOKEN
+        from account_pool_control import NOTICE_TOKEN
         if not row: return
         stream=row.get("stream_id") or f"{row['host']}:{row['session_name']}"
-        generation=row.get("session_generation")
-        auth=message.get("_auth_context") or {}
         if message.get("_pool_notice_token") is NOTICE_TOKEN:
             notice={"kind":message['_pool_notice_kind'],"metadata":message['_pool_notice_metadata'],
                     "recipient_stream_id":stream,"tell_id":message.get("tell_id")}
@@ -516,53 +791,73 @@ class AccountRuntime:
             if decision:
                 raise AccountError("pool_notice_stale" if decision.action=='terminal' else "pool_notice_deferred")
         if not row.get("account_binding"): return
+        return await self.run(lambda a:self._cap_check(a,row,message,claim),settle_on_cancel=claim)
+
+    async def cap_ingress(self,host,name,message):
+        """`cap_input` (no claim) on the seat's durable row. Without a pool notice
+        nothing is awaited between the row and the decision, so both are one
+        snapshot read; a pool notice keeps its awaited guard in between."""
+        from account_pool_control import NOTICE_TOKEN
+        if message.get("_pool_notice_token") is NOTICE_TOKEN:
+            return await self.cap_input(await self.store.fetch_session(host,name) or {},message)
+        from store_specs import session_row_conn
+        def decide(a):
+            row=session_row_conn(a.conn,host,name)
+            return self._cap_check(a,row,message,False) if row else None
+        return await self.run(lambda a:_snapshot(a,lambda:decide(a)))
+
+    def _cap_check(self,a,row,message,claim):
+        """The synchronous cap decision of `cap_input`, after its notice guard."""
+        from account_pool_control import operator,read,write,seat_key,eligibility,NOTICE_TOKEN
+        if not row or not row.get("account_binding"): return None
+        stream=row.get("stream_id") or f"{row['host']}:{row['session_name']}"
+        generation=row.get("session_generation")
+        auth=message.get("_auth_context") or {}
         source=(auth.get("stream_id"),auth.get("session_generation"))
         reason=None
         if operator(auth): reason="direct_operator_order"
         elif message.get("_pool_notice_token") is NOTICE_TOKEN: reason="pool_control_notice"
-        def check(a):
-            from store_assistant_binding import _seat_conn
-            target=_seat_conn(a.conn,stream)
-            if not target or target.get("status")!="open" or target.get("session_generation")!=generation:
-                raise AccountError("account_seat_generation_stale")
-            exemptions=self._cap_exemptions_conn(a.conn)
-            if (message.get('_pool_notice_token') is NOTICE_TOKEN
-                    and message.get('_pool_notice_kind') in {'account_cap_reminder','account_cap_blocker'}):
-                metadata=message['_pool_notice_metadata']
-                source_row=_seat_conn(a.conn,metadata['stream'])
-                state=read(a,f"account.cap-seat:{metadata['stream']}:{metadata['generation']}") or {}
-                directed=state.get('operator_input') or {}
-                boundary=state.get('idle_boundary') or {}
-                source_override=read(a,seat_key(metadata['stream'],metadata['generation'])) or {}
-                if (not source_row or source_row['status']!='open' or source_row['session_generation']!=metadata['generation']
-                        or (metadata['stream'],metadata['generation']) in exemptions or source_override.get('enabled')
-                        or (directed and boundary.get('operator_id')!=directed['id'])
-                        or eligibility(a,metadata['provider'],metadata['pool_id'],now=self.clock())['code']!='account_pool_cap_reached'):
-                    raise AccountError('pool_notice_deferred')
-            assistant_reason="assistant_recipient" if (stream,generation) in exemptions else (
-                "assistant_sender" if auth.get("token_verified") is True and source in exemptions else None)
-            override=read(a,seat_key(stream,generation))
-            current_reason=reason or assistant_reason or ("seat_override" if override and override["enabled"] else None)
-            if not current_reason:
-                binding=row["account_binding"]
-                result=eligibility(a,binding["provider"],binding["pool_id"],now=self.clock())
-                if not result["eligible"]:
-                    code={"account_pool_blocked":"pool_blocked","account_pool_cap_reached":"pool_at_cap",
-                          "account_pool_meter_unavailable":"pool_usage_unknown"}[result.pop("code")]
-                    result.pop("eligible")
-                    raise AccountError(code,**result,submission_confirmed=False,delivery="not_landed",
-                        retryable=False,nonretryable=True,do_not_retry=True,queued_for_redelivery=False)
-            if claim and current_reason=="direct_operator_order":
-                from account_store import transaction
-                with transaction(a.conn):
-                    key=f"account.cap-seat:{stream}:{generation}"
-                    state=read(a,key) or {}
-                    state["operator_input"]={"id":str(message.get("tell_id") or message.get("request_id") or ""),
-                        "kind":"tell" if message.get("tell_id") else "send", "claimed_at":self.clock(),
-                        "reason":"direct_operator_order","generation":generation}
-                    write(a,key,state)
-            return current_reason
-        return await self.run(check,settle_on_cancel=claim)
+        from store_assistant_binding import _seat_conn
+        target=_seat_conn(a.conn,stream)
+        if not target or target.get("status")!="open" or target.get("session_generation")!=generation:
+            raise AccountError("account_seat_generation_stale")
+        exemptions=self._cap_exemptions_conn(a.conn)
+        if (message.get('_pool_notice_token') is NOTICE_TOKEN
+                and message.get('_pool_notice_kind') in {'account_cap_reminder','account_cap_blocker'}):
+            metadata=message['_pool_notice_metadata']
+            source_row=_seat_conn(a.conn,metadata['stream'])
+            state=read(a,f"account.cap-seat:{metadata['stream']}:{metadata['generation']}") or {}
+            directed=state.get('operator_input') or {}
+            boundary=state.get('idle_boundary') or {}
+            source_override=read(a,seat_key(metadata['stream'],metadata['generation'])) or {}
+            if (not source_row or source_row['status']!='open' or source_row['session_generation']!=metadata['generation']
+                    or (metadata['stream'],metadata['generation']) in exemptions or source_override.get('enabled')
+                    or (directed and boundary.get('operator_id')!=directed['id'])
+                    or eligibility(a,metadata['provider'],metadata['pool_id'],now=self.clock())['code']!='account_pool_cap_reached'):
+                raise AccountError('pool_notice_deferred')
+        assistant_reason="assistant_recipient" if (stream,generation) in exemptions else (
+            "assistant_sender" if auth.get("token_verified") is True and source in exemptions else None)
+        override=read(a,seat_key(stream,generation))
+        current_reason=reason or assistant_reason or ("seat_override" if override and override["enabled"] else None)
+        if not current_reason:
+            binding=row["account_binding"]
+            result=eligibility(a,binding["provider"],binding["pool_id"],now=self.clock())
+            if not result["eligible"]:
+                code={"account_pool_blocked":"pool_blocked","account_pool_cap_reached":"pool_at_cap",
+                      "account_pool_meter_unavailable":"pool_usage_unknown"}[result.pop("code")]
+                result.pop("eligible")
+                raise AccountError(code,**result,submission_confirmed=False,delivery="not_landed",
+                    retryable=False,nonretryable=True,do_not_retry=True,queued_for_redelivery=False)
+        if claim and current_reason=="direct_operator_order":
+            from account_store import transaction
+            with transaction(a.conn):
+                key=f"account.cap-seat:{stream}:{generation}"
+                state=read(a,key) or {}
+                state["operator_input"]={"id":str(message.get("tell_id") or message.get("request_id") or ""),
+                    "kind":"tell" if message.get("tell_id") else "send", "claimed_at":self.clock(),
+                    "reason":"direct_operator_order","generation":generation}
+                write(a,key,state)
+        return current_reason
 
     async def _front_desk(self,auth):
         composite=self.server.assistant_composite if self.server else None

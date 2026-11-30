@@ -18,7 +18,9 @@ class _LocalPeer:
 import launch  # noqa: E402
 from seat_token_telemetry import SeatTokenTelemetry  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server, attach_spawnctl_reactions
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from tmux_transport import Tmux
 from store import STREAM_TOKEN_HASH_VERSION, Store  # noqa: E402
@@ -180,6 +182,7 @@ def test_tuple_spawn_stages_token_and_records_issuance(tmp_path: Path) -> None:
             machine=machine,
             token_telemetry=telemetry,
         )
+        attach_spawnctl_reactions(ctl)
 
         from tmux_transport import _ACTIVE_LAUNCH_TMUX
 
@@ -214,7 +217,7 @@ def test_fresh_tuple_spawn_enrolls_only_its_staged_token() -> None:
         try:
             tmux = _TokenStageTmux()
             telemetry = SeatTokenTelemetry()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             ctl = SpawnCtl(
                 store,
                 sessions,
@@ -227,6 +230,7 @@ def test_fresh_tuple_spawn_enrolls_only_its_staged_token() -> None:
                 ),
                 token_telemetry=telemetry,
             )
+            attach_spawnctl_reactions(ctl)
             intents: list[dict] = []
             record_intent = store.record_spawn_intent
 
@@ -254,7 +258,7 @@ def test_fresh_tuple_spawn_enrolls_only_its_staged_token() -> None:
             first_row = await store.fetch_session("hosta", "fresh")
             assert tmux.staged[-1][0] in tmux.commands[-1]
             assert first_token.decode("utf-8") not in tmux.commands[-1]
-            server = Server(store=store, sessions=sessions, token_telemetry=telemetry)
+            server = assemble_server(store=store, sessions=sessions, token_telemetry=telemetry)
 
             async def auth(token: str | None) -> dict:
                 return await server._auth_context(
@@ -332,7 +336,7 @@ def test_token_verification_reason_codes_and_no_placeholder_telemetry(
     async def run() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="hosta")
+        sessions = assemble_sessions(store, local_host="hosta")
         token = "tok"
         try:
             await sessions.open("hosta", "parent", provider="claude", pane_status="pane_alive")
@@ -342,7 +346,7 @@ def test_token_verification_reason_codes_and_no_placeholder_telemetry(
                 hashlib.sha256(token.encode("utf-8")).hexdigest(),
                 STREAM_TOKEN_HASH_VERSION,
             )
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             admitted = []
 
             async def gate(msg: dict) -> dict:
@@ -392,7 +396,7 @@ def test_token_verification_reason_codes_and_no_placeholder_telemetry(
                         assert recent[-1]["reason_code"] == reason
                 assert admitted == ["verified"]
 
-                broken = Server(
+                broken = assemble_server(
                     store=_BrokenTokenStore(),
                     sessions=sessions,
                     token_telemetry=server.token_telemetry,
@@ -431,7 +435,7 @@ def test_grant_token_records_issuance_without_recording_plaintext() -> None:
     async def run() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="hosta")
+        sessions = assemble_sessions(store, local_host="hosta")
         telemetry = SeatTokenTelemetry()
         try:
             await sessions.open("hosta", "grant-seat", provider="codex", pane_status="pane_alive")

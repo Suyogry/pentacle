@@ -5,16 +5,18 @@ import json
 import logging
 import math
 import re
+import shlex
 import signal
 import threading
 import time
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import prockill
-from assistant_policy import AssistantPolicy
+from store_lifecycle_authority import AuthorityError
 from store_qa import SpecInputsUnavailable, spec_binding_source
 from mirror import _extract_live_state, _provider_from_session_name
 from v2_runtime import iso_now
@@ -196,8 +198,14 @@ def with_bootstrap_state(
     """Project whether a newly-opened seat produced any normalized event."""
     result = dict(row)
     internal_seen = bool(result.pop("_bootstrap_event_seen", False))
+    source_seq = result.get("_last_message_seq")
     for key in MESSAGE_SUMMARY_FIELDS - {"last_text", "last_kind"}:
         result.pop(key, None)
+    # The preview's own durable event, chosen by the same apply_message_summary
+    # decision; a source without a durable sequence stays absent.
+    if (isinstance(source_seq, int) and not isinstance(source_seq, bool) and source_seq > 0
+            and result.get("last_text")):
+        result["summary_source_event"] = {"daemon_seq": source_seq}
     seen = internal_seen if event_seen is None else event_seen
     if str(result.get("status") or "open") != "open":
         return result
@@ -252,6 +260,24 @@ class VerbError(Exception):
         self.extra: dict[str, Any] = extra
 
 
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class SessionsHooks:
+    """Facts the registry just recorded; `main.py` attaches the reactions.
+    Each runs at its stage with the caller's await and handling."""
+    on_condition: Callable[..., None] = _ignore
+    on_durable_condition: Callable[..., Awaitable[None]] = _ignore_async
+    on_row_rebuilt: Callable[[str, dict[str, Any]], Awaitable[None]] = _ignore_async
+    on_offline_close: Callable[[Any, dict[str, Any]], Awaitable[None]] = _ignore_async  # (caller's notify, deferred)
+
+
 class Sessions:
     """Registry + lifecycle. All persistence goes through `store.py`.
 
@@ -264,7 +290,7 @@ class Sessions:
                  alerts: Any = None, hosts: Any = None,
                  capture_timeout_s: float = DECISION_CAPTURE_TIMEOUT_S) -> None:
         self.store = store
-        self.assistant = AssistantPolicy(store, local_host)
+        self.assistant: Any = None
         self.tmux = tmux
         # Local tmux can only ever speak for THIS host. Verbs that touch panes
         # must refuse a row belonging to another host rather than read local
@@ -273,6 +299,7 @@ class Sessions:
         #: Where the close ladder's carcass/failed rungs raise an operator alert.
         #: Optional so unit tests can construct a registry without one.
         self.alerts = alerts
+        self.hooks = SessionsHooks()
         #: The probe pool + transport seam. When present, `close` of a peer row
         #: runs the kill ladder over that peer's ssh-scoped tmux; None keeps
         #: close localhost-only (a foreign host is refused by `assert_local`).
@@ -297,20 +324,22 @@ class Sessions:
         # graph. Real Store instances share their fence with ownership writes.
         self._graph_lock = getattr(store, "session_graph_lock", None) or asyncio.Lock()
         if store is not None:
-            store.lane_presence_reader = self.list_open
+            store.lane_presence_reader = self.lane_presence
         #: Ledger callback for confirmed-dead close resolution. The callback is
         #: optional so the registry remains usable in focused lifecycle tests.
         self._awaiter_resolver: Any = None
+        self._awaiter_wake: Callable[[], None] | None = None
+        self._awaiter_recovery_deadline: Callable[[], None] | None = None
 
     def _alert(self, kind: str, **fields: Any) -> None:
-        if self.alerts is not None:
-            self.alerts.emit(kind, **fields)
+        self.hooks.on_condition(kind, **fields)
 
     async def _record_alert(self, kind: str, **fields: Any) -> None:
-        if self.alerts is not None:
-            await self.alerts.record(kind, **fields)
+        await self.hooks.on_durable_condition(kind, **fields)
 
-    async def _live_children(self, parent_stream_id: str) -> list[dict[str, Any]]:
+    async def _live_children(
+        self, parent_stream_id: str, *, include_generation: bool = False,
+    ) -> list[dict[str, Any]]:
         """Read the direct open-child set from the central durable registry."""
         children = await self.store.children_of(parent_stream_id)
         result: list[dict[str, Any]] = []
@@ -328,6 +357,8 @@ class Sessions:
                 "status": str(child.get("status") or "open"),
                 "parent_stream_id": str(child.get("parent_stream_id") or parent_stream_id),
             })
+            if include_generation:
+                result[-1]["session_generation"] = self._row_generation(child)
         return sorted(result, key=lambda item: item["stream_id"])
 
     async def _pending_child_spawns(self, parent_stream_id: str) -> list[dict[str, Any]]:
@@ -342,15 +373,20 @@ class Sessions:
 
     async def _guard_child_preservation(self, parent_stream_id: str) -> None:
         """Called with the graph lock held, before any requested termination."""
-        children = await self._live_children(parent_stream_id)
+        children = await self._live_children(parent_stream_id, include_generation=True)
         pending = await self._pending_child_spawns(parent_stream_id)
         if children or pending:
             code = "close_live_children" if children else "close_pending_spawn"
+            message = "Close or explicitly reparent direct children first; settle pending child spawns"
+            for child in children:
+                stream = shlex.quote(child["stream_id"])
+                generation = shlex.quote(child.pop("session_generation"))
+                message += (f'\nagent-orch reparent {stream} --to <open-parent> --expected-generation {generation}'
+                            ' --reason "Move child before closing its parent"')
             log.info("close refused stream=%s code=%s children=%s pending=%s",
                      parent_stream_id, code, children, pending,
                      extra={"subsystem": "lifecycle", "bug_ref": "close_child_preservation_guard_2026_09"})
-            raise VerbError(code, "Close or explicitly reparent direct children first; settle pending child spawns",
-                            live_children=children, pending_spawns=pending)
+            raise VerbError(code, message, live_children=children, pending_spawns=pending)
 
     def _capture_liveness(self, stream_id: str, row: dict[str, Any] | None) -> str | None:
         """Prefer the live observer overlay over the durable session copy."""
@@ -473,12 +509,12 @@ class Sessions:
     async def _close_deferred(
         self, host: str, session_name: str, row: dict[str, Any] | None, *,
         close_kind: str = "session_close", attribution: dict[str, Any] | None = None,
+        audit_deferred: bool = True,
     ) -> dict[str, Any]:
         """Refuse a close of a working pane (the client's `defer_if_working`
         guard): the pane is NOT killed and the row stays open. Distinct from
         `_reap_fenced` so clients/agent-orch can tell an intentional deferral
-        apart from a reap refusal. The deferred intent's retry stays owned by the
-        client's own pending-close queue — no daemon-side queue is created."""
+        apart from a reap refusal. The request route owns any durable retry."""
         stream_id = f"{host}:{session_name}"
         liveness = self._capture_liveness(stream_id, row) or "unknown"
         working = bool(
@@ -486,14 +522,15 @@ class Sessions:
             or (row or {}).get("working")
         )
         reason = f"defer_if_working: capture_liveness={liveness} working={working}"
-        self._alert(
-            "close_deferred", host=host, session_name=session_name,
-            stream_id=stream_id, capture_liveness=liveness, reason=reason,
-        )
-        await self.store.record_close_audit(
-            host=host, session_name=session_name, close_kind=close_kind,
-            disposition="deferred", attribution=attribution, reason=reason,
-        )
+        if audit_deferred:
+            self._alert(
+                "close_deferred", host=host, session_name=session_name,
+                stream_id=stream_id, capture_liveness=liveness, reason=reason,
+            )
+            await self.store.record_close_audit(
+                host=host, session_name=session_name, close_kind=close_kind,
+                disposition="deferred", attribution=attribution, reason=reason,
+            )
         return {
             "already_closed": False,
             "failed": False,
@@ -523,6 +560,12 @@ class Sessions:
                 "confirmed-dead await resolution failed stream=%s",
                 row.get("stream_id"),
             )
+
+    def set_awaiter_wake(
+        self, wake: Callable[[], None], schedule_recovery: Callable[[], None],
+    ) -> None:
+        self._awaiter_wake = wake
+        self._awaiter_recovery_deadline = schedule_recovery
 
     def assert_local(self, host: str, what: str) -> None:
         if host != self.local_host:
@@ -584,18 +627,7 @@ class Sessions:
             if title is not None:
                 row["display_name"] = title
             sid = row["stream_id"]
-            episode = await self.store.routing_integrity_episode(sid)
-            if isinstance(episode, dict):
-                row.update({
-                    "requested_model": episode.get("requested_model"),
-                    "requested_effort": episode.get("requested_effort"),
-                    "effective_model": episode.get("effective_model"),
-                    "effective_effort": episode.get("effective_effort"),
-                    "routing_integrity": "mismatch",
-                    "routing_integrity_reason": episode.get("reason"),
-                    "routing_integrity_event_id": episode.get("episode_id"),
-                    "routing_integrity_updated_at": episode.get("updated_at"),
-                })
+            await self.hooks.on_row_rebuilt(sid, row)
             rebuilt[sid] = row
         return rebuilt
 
@@ -606,6 +638,11 @@ class Sessions:
             self._replace_inventory_locked(rebuilt)
         with self._inventory_context():
             return len(self._inv)
+
+    def lane_presence(self) -> list[dict[str, Any]]:
+        """Copy actual observer rows, without the wire inventory's fallbacks."""
+        with self._inventory_context():
+            return [dict(row) for row in self._inv.values()]
 
     def list_open(self) -> list[dict[str, Any]]:
         from agents_roster import project
@@ -1139,7 +1176,7 @@ class Sessions:
             or ""
         ).strip()
 
-        await self.assistant.authorize_role(target, role, auth)
+        holder, by_front_desk = await self.assistant.authorize_role(target, role, auth)
 
         if role == "nexus":
             # `operator` is the daemon-minted operator_authenticated context: a
@@ -1172,15 +1209,18 @@ class Sessions:
             updated = await self.store.update_session(
                 host, session_name, role=role, attendance_gate="role_set", attendance_available=observation_available,
                 expected_spec_source=spec_binding_source(target),
+                role_provenance=("role_set", caller or None, iso_now()),
+                authority_holder=(caller, auth.get("session_generation")) if by_front_desk else None,
             )
         except SpecInputsUnavailable:
             raise VerbError("spec_unavailable", "session binding changed during role update") from None
+        except AuthorityError:
+            raise VerbError("role_authority_denied", "front-desk authority changed before the role was written") from None
         if updated is None or str(updated.get("status") or "open") != "open":
             raise VerbError("unknown_session", f"{stream_id} is no longer open")
-        await self.store.set_session_role_source(
-            host, session_name, role_source="role_set",
-            actor=caller or None, changed_at=iso_now(),
-        )
+        if holder:
+            log.info("role set by front desk actor=%s generation=%s target=%s old=%s new=%s",
+                     caller, auth.get("session_generation"), stream_id, target.get("role"), role)
         cached = self._cache(updated)
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit_if_changed(immediate=True)
@@ -1294,6 +1334,7 @@ class Sessions:
         close_kind: str = "session_close",
         attribution: dict[str, Any] | None = None,
         request_task: asyncio.Task | None = None,
+        death_evidence: str | None = None,
     ) -> dict[str, Any] | None:
         row = await self.store.mark_closed(
             host, session_name,
@@ -1302,7 +1343,10 @@ class Sessions:
             close_kind=close_kind, reason=reason,
             attribution=attribution,
             request_task=request_task,
+            death_evidence=death_evidence,
         )
+        if row is not None and self._awaiter_wake is not None:
+            self._awaiter_wake()
         # Every close funnels through here — make the close path LOG-audible so a
         # future vanish is nameable from the append-only daemon log even if the DB
         # row is later overwritten by a same-name reopen (the VANISH class was
@@ -1387,6 +1431,8 @@ class Sessions:
                 presumed_dead_at=presumed_dead_at,
                 closed_at=closed_at,
             )
+            if row is not None and self._awaiter_wake is not None:
+                self._awaiter_wake()
             log.info(
                 "session close reconciled_dead stream=%s generation=%s closed=%s",
                 f"{host}:{session_name}", expected_generation or "(current)",
@@ -1528,6 +1574,8 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        audit_deferred: bool = True,
+        allow_absent_pane: bool = False,
         attribution: dict[str, Any] | None = None,
         admission_guard: Any = None,
         busy_override_recovery: bool = False,
@@ -1642,7 +1690,8 @@ class Sessions:
                         operator_override=operator_override,
                         operator_confirm=operator_confirm,
                         attendance_guard=check_attendance,
-                        defer_if_working=defer_if_working, attribution=attribution,
+                        defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
+                        allow_absent_pane=allow_absent_pane,
                     )
                     if warnings:
                         result["warnings"] = warnings
@@ -1679,6 +1728,8 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        audit_deferred: bool = True,
+        allow_absent_pane: bool = False,
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1711,7 +1762,8 @@ class Sessions:
                 operator_override=operator_override,
                 operator_confirm=operator_confirm,
                 attendance_guard=attendance_guard,
-                defer_if_working=defer_if_working, attribution=attribution,
+                defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
+                allow_absent_pane=allow_absent_pane,
             )
         self.assert_local(host, "close")
         sid = f"{host}:{session_name}"
@@ -1746,29 +1798,35 @@ class Sessions:
         # sweep's pre-lock recheck). Refuse, never kill.
         if requires_hidden and str((row or {}).get("visibility") or "default") != "hidden":
             return self._visibility_fenced_result(row)
-        pane_live = bool(self.tmux) and await self.tmux.has_session(session_name)
-        manager_gone = False
-        if close_kind == "manager_close" and not pane_live:
+        try:
+            pane_live = bool(self.tmux) and await self.tmux.has_session(session_name)
+        except VerbError:
+            if not allow_absent_pane:
+                raise
+            pane_live = False
+        pane_gone = pane_unconfirmed = False
+        if (close_kind == "manager_close" or allow_absent_pane) and not pane_live:
             probe = getattr(self.tmux, "session_state", None)
             try:
                 state = await probe(session_name) if callable(probe) else "unreachable"
             except Exception:  # no logical close on uncertain local transport
                 state = "unreachable"
-            if state not in {"alive", "gone"}:
+            if close_kind == "manager_close" and state not in {"alive", "gone"}:
                 return self._close_failed(row, "local_liveness_unproven")
-            pane_live, manager_gone = state == "alive", state == "gone"
+            pane_unconfirmed = allow_absent_pane and callable(probe) and state not in {"alive", "gone"}
+            pane_live, pane_gone = state == "alive", state == "gone"
         if row is None and not pane_live:
             raise VerbError("unknown_session", "Unknown session")
-        if (requires_idle or defer_if_working) and not operator_override and not manager_gone:
+        if (requires_idle or defer_if_working) and not operator_override and not pane_gone:
             await self._probe_capture_liveness(host, session_name, row)
-            if not self._capture_is_idle(sid, row):
+            if not self._capture_is_idle(sid, row) or pane_unconfirmed:
                 # The client's `defer_if_working` guard means "do not kill a busy
                 # seat" — refuse with a distinct deferred outcome. A `reap`/
                 # `requires_idle` close keeps the existing reap_fenced refusal.
                 if defer_if_working:
                     return await self._close_deferred(
                         host, session_name, row, close_kind=close_kind,
-                        attribution=attribution,
+                        attribution=attribution, audit_deferred=audit_deferred,
                     )
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
@@ -1782,9 +1840,11 @@ class Sessions:
         # unknown so descendants cannot be silently lost behind `reaped, []`.
         reap: dict[str, Any] = {"reap_status": "unknown", "survivors": []}
         if attendance_guard:
-            await attendance_guard(None if pane_live else "confirmed_death" if manager_gone else "pane_unverified")
+            await attendance_guard(None if pane_live else "confirmed_death" if pane_gone else "pane_unverified")
+        death_evidence = "absent_confirmed" if pane_gone else None
         if pane_live:
             state, pane_pid, reap = await self._terminate_pane(session_name)
+            death_evidence = "carcass" if state == "carcass" else "terminated"
             if state == "failed":
                 failure_reason = str(reap.get("reason") or "no_deliverable_signal")
                 await self._save_close_reap(
@@ -1814,12 +1874,13 @@ class Sessions:
             host,
             session_name,
             reason,
-            death_confirmed=pane_live or manager_gone,
+            death_confirmed=pane_live or pane_gone,
             reap_status=str(reap.get("reap_status") or "unknown"),
             survivors=reap.get("survivors") if isinstance(reap.get("survivors"), list) else [],
             expected_generation=expected_generation,
             close_kind=close_kind,
             attribution=attribution,
+            death_evidence=death_evidence,
         )
         if closed is None and expected_generation is not None:
             current = await self.store.fetch_session(host, session_name)
@@ -2030,6 +2091,8 @@ class Sessions:
                 request_task=request_task,
             )
             if committed is not None:
+                if self._awaiter_recovery_deadline is not None:
+                    self._awaiter_recovery_deadline()
                 with self._inventory_context():
                     self._pop_inventory_locked(sid)
             return committed
@@ -2056,20 +2119,7 @@ class Sessions:
                 "session": closed, "reap_status": "deferred_host_offline", "survivors": []}
 
     async def surface_offline_close(self, notify: Any, deferred: dict[str, Any]) -> None:
-        if notify is None:
-            return
-        sid = deferred["stream_id"]
-        audit = await self.store.latest_close_audit(sid) or {}
-        try:
-            await notify.create_internal_notification(
-                producer="session_close", title="Offline session closed",
-                body=f"{audit.get('closed_by') or 'Authorized caller'} closed {sid} on "
-                     f"{deferred['host']} at {deferred['requested_at']}. Pane cleanup is deferred "
-                     "until the host returns; process death has not been verified.",
-                dedup_key=f"operator_offline_close:{sid}:{deferred['generation']}",
-            )
-        except Exception:  # notification failure cannot undo committed intent
-            log.exception("offline close notification failed stream=%s", sid)
+        await self.hooks.on_offline_close(notify, deferred)
 
     async def reap_deferred(self, deferred: dict[str, Any]) -> None:
         """One bounded attempt on a reachable peer, serialized with open/close."""
@@ -2133,6 +2183,8 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        audit_deferred: bool = True,
+        allow_absent_pane: bool = False,
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2186,27 +2238,27 @@ class Sessions:
         if requires_hidden and str((row or {}).get("visibility") or "default") != "hidden":
             return self._visibility_fenced_result(row)
         manager_close = close_kind == "manager_close"
-        manager_gone = False
-        if manager_close:
-            if not await self.hosts.probe_once(host):
+        pane_gone = False
+        if manager_close or allow_absent_pane:
+            if manager_close and not await self.hosts.probe_once(host):
                 if attendance_guard:
                     await attendance_guard("offline_retirement")
                 return await self._close_offline_locked(row, reason, expected_generation, attribution)
             try:
                 state = await self.hosts.tmux_for(host).session_state(session_name)
             except VerbError:
+                state = "unreachable"
+            if manager_close and state not in {"alive", "gone"}:
                 return self._close_failed(row, "ssh_unreachable")
-            if state not in {"alive", "gone"}:
-                return self._close_failed(row, "ssh_unreachable")
-            manager_gone = state == "gone"
-        if (requires_idle or defer_if_working) and not operator_override and not manager_gone:
+            pane_gone = state == "gone"
+        if (requires_idle or defer_if_working) and not operator_override and not pane_gone:
             await self._probe_capture_liveness(host, session_name, row)
-            if not self._capture_is_idle(sid, row):
+            if not self._capture_is_idle(sid, row) or (allow_absent_pane and state != "alive"):
                 # Same guard as the local arm: defer a busy seat, fence a reap.
                 if defer_if_working:
                     return await self._close_deferred(
                         host, session_name, row, close_kind=close_kind,
-                        attribution=attribution,
+                        attribution=attribution, audit_deferred=audit_deferred,
                     )
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
@@ -2218,7 +2270,7 @@ class Sessions:
         # Fast path: one bounded probe fails an offline host in ~probe_timeout
         # rather than waiting out the per-call tmux timeout. `session_state`
         # below is still the correctness guard for a host that drops mid-close.
-        if not manager_close and not await self.hosts.probe_once(host):
+        if not manager_close and not pane_gone and not await self.hosts.probe_once(host):
             if operator_confirm and row is not None:
                 if attendance_guard:
                     await attendance_guard("offline_retirement")
@@ -2227,9 +2279,9 @@ class Sessions:
         tmux = self.hosts.tmux_for(host)
         identity_reader = getattr(tmux, "pane_identity", None)
         pane_lease: dict[str, Any] | None = None
-        confirmed_gone = manager_gone
+        confirmed_gone = pane_gone
         attempted_kill = False
-        for attempt in range(0 if manager_gone else REMOTE_CLOSE_RETRY_ATTEMPTS):
+        for attempt in range(0 if pane_gone else REMOTE_CLOSE_RETRY_ATTEMPTS):
             try:
                 state = await tmux.session_state(session_name)
                 if state == "unreachable":
@@ -2300,6 +2352,7 @@ class Sessions:
             expected_generation=expected_generation,
             close_kind=close_kind,
             attribution=attribution,
+            death_evidence="remote_absent",
         )
         if closed is None and expected_generation is not None:
             current = await self.store.fetch_session(host, session_name)

@@ -19,6 +19,7 @@ import {
   renderStreamTranscript,
   renderTranscriptTimelineHtml,
   renderTranscriptItemHtml,
+  replaceTranscriptHtml,
   mountSlotTranscript,
   type ViewChrome,
 } from '../renderer/src/shared_transcript_view';
@@ -208,7 +209,7 @@ test('P6: only the exact invalid-and-failed combination changes the existing sen
   for (const sendState of [undefined, 'sending', 'queued', 'cancelled', 'indeterminate']) {
     container.innerHTML = renderTranscriptItemHtml(userItem({ sendState, voiceAnswersInvalid: true }), CHROME);
     assert.equal(container.querySelector('[data-question-voice-plain], [data-voice-answers-status]'), null, String(sendState));
-    assert.equal(!!container.querySelector('.slot-chat-send-retry'), sendState === 'indeterminate');
+    assert.equal(!!container.querySelector('.slot-chat-send-retry'), false);
   }
 });
 
@@ -480,6 +481,52 @@ test('consecutive subagents and answers group with accessible expandable bodies'
   assert.ok(answers);
   assert.match(answers!.querySelector('summary')!.getAttribute('aria-label') || '', /2 answered questions/);
   assert.match(answers!.textContent || '', /Keep this note/);
+});
+
+test('an opened group of agent reports or answers stays open as the group grows', () => {
+  const agent = (n: number) => assistantItem({ id: `agent-${n}`, timestamp: `2026-09-26T10:00:0${n}Z`, tone: 'agent', displayRule: 'bubble:agent', label: `v2-${n}`, text: `GATE — step ${n}` });
+  const answer = (n: number) => userItem({ id: `answer-${n}`, timestamp: `2026-09-26T10:01:0${n}Z`, eventCase: 'agent-question-answer', text: `Operator answered: ${n}` });
+  const html = (agents: number, answers: number) => renderTranscriptTimelineHtml({ streamId: STREAM, transcriptItems: [
+    ...Array.from({ length: agents }, (_, i) => agent(i + 1)), ...Array.from({ length: answers }, (_, i) => answer(i + 1)),
+  ] } as never, CHROME);
+  const { container } = newDom();
+  replaceTranscriptHtml(container, html(2, 2));
+  container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!.open = true;
+  container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-answers')!.open = true;
+  replaceTranscriptHtml(container, html(3, 3));
+  const group = container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!;
+  assert.match(group.querySelector('summary')!.getAttribute('aria-label') || '', /3 subagent updates/);
+  assert.equal(group.open, true, 'a third agent report does not close the group');
+  assert.equal(container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-answers')!.open, true, 'a third answer does not close the answers');
+  replaceTranscriptHtml(container, renderTranscriptTimelineHtml({ streamId: 'other:stream', transcriptItems: [agent(1), agent(2), agent(3)] } as never, CHROME));
+  assert.equal(container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!.open, false, 'another chat starts closed');
+});
+
+test('an opened agent row stays readable when it becomes a group, and an open group survives older rows joining it', () => {
+  const agent = (n: number) => assistantItem({ id: `agent-${n}`, timestamp: `2026-09-26T10:00:0${n}Z`, tone: 'agent', displayRule: 'bubble:agent', label: `v2-${n}`, text: `GATE — step ${n}` });
+  const answer = (n: number) => userItem({ id: `answer-${n}`, timestamp: `2026-09-26T10:01:0${n}Z`, eventCase: 'agent-question-answer', text: `Operator answered: ${n}` });
+  const paint = (container: HTMLElement, items: unknown[], streamId = STREAM) =>
+    replaceTranscriptHtml(container, renderTranscriptTimelineHtml({ streamId, transcriptItems: items } as never, CHROME));
+  const shownText = (el: Element) => { for (let d = el.closest('details'); d; d = d.parentElement!.closest('details')) if (!(d as HTMLDetailsElement).open) return false; return true; };
+  const { container } = newDom();
+  paint(container, [agent(2)]);
+  container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent')!.open = true;
+  paint(container, [agent(2), agent(3)]);
+  const child = container.querySelector('details.slot-chat-v3-subagent-group details.slot-chat-v3-subagent pre')!;
+  assert.match(child.textContent || '', /step 2/);
+  assert.equal(shownText(child), true, 'the opened report is still on screen inside its new group');
+  paint(container, [agent(2), agent(3), answer(2), answer(3)]);
+  for (const el of container.querySelectorAll<HTMLDetailsElement>('details.slot-chat-v3-subagent-group, details.slot-chat-v3-answers')) el.open = true;
+  paint(container, [agent(1), agent(2), agent(3), answer(1), answer(2), answer(3)]);
+  assert.equal(container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!.open, true, 'older reports joining at the top keep the group open');
+  assert.equal(container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-answers')!.open, true, 'older answers joining at the top keep them open');
+  const group = container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!;
+  group.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent')!.open = true;
+  group.open = false;
+  paint(container, [agent(1), agent(2), agent(3), agent(4)]);
+  assert.equal(container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!.open, false, 'a group its reader closed stays closed');
+  paint(container, [agent(1), agent(2), agent(3)], 'other:stream');
+  assert.equal(container.querySelector<HTMLDetailsElement>('details.slot-chat-v3-subagent-group')!.open, false, 'another chat starts closed');
 });
 
 test('bubble:assistant renders an assistant card with escaped text', () => {
@@ -877,8 +924,24 @@ test('markdown: GFM table renders as escaped table DOM with per-column alignment
   assert.ok(html.includes('<th style="text-align:left">Name</th>'), html);
   assert.ok(html.includes('<th style="text-align:right">Score</th>'), html);
   assert.ok(html.includes('<th style="text-align:center">Note</th>'), html);
-  assert.ok(html.includes('<td style="text-align:left"><strong>Ada</strong></td>'), html);
-  assert.ok(html.includes('<td style="text-align:center"><code class="slot-chat-md-icode">&lt;ok&gt;</code></td>'), html);
+  assert.ok(html.includes('<td class="is-short" style="text-align:left"><strong>Ada</strong></td>'), html);
+  assert.ok(html.includes('<td class="is-short" style="text-align:center"><code class="slot-chat-md-icode">&lt;ok&gt;</code></td>'), html);
+});
+
+test('markdown: table cells whose shown text is 18 characters or fewer are marked short', () => {
+  const html = assistantHtml([
+    '| Stage | Owner | Note |',
+    '|---|---|---|',
+    '| **First switch** | [lead](https://example.invalid/a/very/long/path) | Today, late morning |',
+    '| 0 | `x < y` | eighteen chars ok |',
+  ].join('\n'));
+  assert.ok(html.includes('<td class="is-short"><strong>First switch</strong></td>'), 'markup does not count');
+  assert.match(html, /<td class="is-short"><a [^>]*>lead<\/a><\/td>/, 'a link counts its label, not its address');
+  assert.ok(html.includes('<td>Today, late morning</td>'), '19 characters is not short');
+  assert.ok(html.includes('<td class="is-short">0</td>'), html);
+  assert.ok(html.includes('<td class="is-short"><code class="slot-chat-md-icode">x &lt; y</code></td>'), 'an entity is one character');
+  assert.ok(html.includes('<td class="is-short">eighteen chars ok</td>'), html);
+  assert.ok(html.includes('<th>Stage</th>'), 'headers carry no mark; they never wrap in the Next Web');
 });
 
 test('markdown escape-first: HTML payload is escaped, never injected', () => {
@@ -966,4 +1029,53 @@ test('tagged multiline notification answer keeps every line in the answer elemen
   assert.equal(entry.querySelector('div')?.textContent, answer);
   assert.equal(entry.querySelector('p'), null, 'answer continuation is not a note');
   assert.equal(entry.querySelector('script'), null, 'answer remains escaped plain text');
+});
+
+test('Next uses typed Design previews while legacy and malformed links keep their attachments', () => {
+  const png = { key: 'a'.repeat(64), mime: 'image/png', bytes: 67 };
+  const meta = {
+    dashboard: 'design', target: { project_id: 'sample', design_id: 'orders', view_id: 'phone' },
+    title: 'Phone & detail', subtitle: 'Orders', revision_id: 'b'.repeat(64),
+  };
+  const cases = [
+    makeEvent({ daemon_seq: 1, text: 'Look here', attachments: [png], raw: { dashboard_link: meta } }),
+    makeEvent({ daemon_seq: 2, text: '', raw: { dashboard_link: { dashboard: 'design' } } }),
+    makeEvent({ daemon_seq: 3, text: 'Ordinary attachment', attachments: [png], raw: { dashboard_link: { ...meta, target: null } } }),
+    makeEvent({ daemon_seq: 4, text: 'Text preview', raw: { dashboard_link: { dashboard: 'design', target: meta.target, revision_id: 'invalid' } } }),
+  ];
+  const controller = controllerWithEvents(cases);
+  const detail = controller.selectSessionDetail(STREAM, { visibleCount: 120 });
+  const { dom, container } = newDom();
+  try {
+    container.innerHTML = renderTranscriptTimelineHtml(detail, CHROME, { showDashboardLinks: true });
+    const buttons = [...container.querySelectorAll('[data-next-design-link]')];
+    assert.equal(buttons.length, 3);
+    assert.equal(buttons[0].getAttribute('data-next-design-link'), '/next/design/sample/orders/phone');
+    assert.equal(buttons[0].querySelector('strong')?.textContent, 'Phone & detail');
+    assert.equal(buttons[0].querySelector('img')?.getAttribute('data-media'),
+      '/design-media/sample/' + meta.revision_id + '/design-preview/orders/phone');
+    assert.equal(buttons[0].querySelector('img')?.getAttribute('data-png'), png.key);
+    assert.match(buttons[0].closest('article')?.textContent || '', /Look here/);
+    assert.equal(buttons[1].getAttribute('data-next-design-link'), '/next/design');
+    assert.equal(buttons[1].textContent, 'Design');
+    assert.equal(buttons[2].querySelector('strong')?.textContent, 'Text preview');
+    assert.equal(buttons[2].querySelector('img'), null);
+    assert.equal(container.querySelectorAll('.slot-chat-media-button').length, 1);
+
+    container.innerHTML = renderTranscriptTimelineHtml(detail, CHROME);
+    assert.equal(container.querySelector('[data-next-design-link]'), null);
+    assert.equal(container.querySelectorAll('.slot-chat-media-button').length, 2);
+    assert.match(container.textContent || '', /Look here/);
+
+    for (const type of ['snapshot', 'stream_events']) {
+      const restored = controllerWithEvents([]);
+      restored.applyFrame({ type, stream_id: STREAM, sessions: [makeSession()], events: [cases[1]] });
+      const saved = restored.selectSessionDetail(STREAM, { visibleCount: 120 });
+      container.innerHTML = renderTranscriptTimelineHtml(saved, CHROME, { showDashboardLinks: true });
+      assert.equal(container.querySelector('.next-design-chip')?.textContent, 'Design', type);
+      assert.equal(renderTranscriptTimelineHtml(saved, CHROME), '', type);
+    }
+  } finally {
+    dom.window.close();
+  }
 });

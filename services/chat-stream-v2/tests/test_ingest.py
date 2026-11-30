@@ -11,10 +11,16 @@ Each assertion covers a stable part of the public ingest contract.
 from __future__ import annotations
 
 import asyncio
+import itertools
+import json
+import logging
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import ingest as ingest_module
 import pytest
+import store as store_module
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 
@@ -22,6 +28,7 @@ from claude_jsonl_norm import normalize_claude_jsonl_records  # noqa: E402
 from ingest import Ingest, _StreamIngest, _identity_key, _jsonl_event_identity  # noqa: E402
 from inventory import InventoryEmitter  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions, attach_ingest_reactions
 from store import Store  # noqa: E402
 
 
@@ -29,6 +36,170 @@ def _open_store() -> Store:
     store = Store(":memory:")
     store.start()
     return store
+
+
+@pytest.mark.parametrize("cap", [1000, 1], ids=["all_ops", "one_op"])
+@pytest.mark.parametrize("slow", [True, False], ids=["slow", "fast"])
+def test_ingest_slow_pass_accounts_for_real_replay(tmp_path, monkeypatch, caplog, slow, cap):
+    """Component evidence for the local ingest, writer and slow-pass log."""
+    ticks = itertools.count()
+    delay_s = 0
+
+    def clock():
+        return next(ticks) / 1000 + delay_s
+
+    read_bound_span = ingest_module._read_bound_span
+
+    def read_with_simulated_delay(path, *args):
+        nonlocal delay_s
+        if slow:
+            delay_s += int(Path(path).stem[-1])
+        return read_bound_span(path, *args)
+
+    monkeypatch.setattr(ingest_module, "monotonic", clock)
+    store_clock = SimpleNamespace(**vars(time))
+    store_clock.monotonic = clock
+    monkeypatch.setattr(store_module, "time", store_clock)
+    monkeypatch.setattr(ingest_module, "_read_bound_span", read_with_simulated_delay)
+    monkeypatch.setattr(ingest_module, "WRITER_OPS_LOGGED", cap, raising=False)
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.ingest")
+    message = "private fixture message"
+    transcript = (json.dumps({"type": "user", "uuid": "one", "sessionId": "native",
+                              "message": {"role": "user", "content": message}}) + "\n").encode()
+
+    async def go():
+        store = _open_store()
+        sessions = assemble_sessions(store, tmux=None, local_host="h")
+
+        async def broadcast(_frame):
+            pass
+
+        pump = Ingest(store, sessions, None, broadcast, local_host="h", recent_limit=500)
+        try:
+            for index in range(1, 7):
+                name = f"seat{index}"
+                path = tmp_path / f"{name}.jsonl"
+                path.write_bytes(transcript)
+                await sessions.open("h", name, provider="claude", jsonl_path=str(path),
+                                    pane_pid="4321", claude_session_id="native")
+            assert await pump.run_pass() == 6
+        finally:
+            for state in pump._streams.values():
+                ingest_module._close_stream(state)
+            store.stop()
+
+    asyncio.run(go())
+    lines = [rec.getMessage() for rec in caplog.records
+             if rec.getMessage().startswith("ingest_slow_pass ")]
+    if not slow:
+        assert lines == []
+        return
+    assert len(lines) == 1, lines
+    (line,) = lines
+    assert message not in line
+    assert str(tmp_path) not in line
+    metrics = json.loads(line.removeprefix("ingest_slow_pass "))
+    assert metrics["seats"] == 6
+    visits = metrics["slowest"]
+    assert [visit["stream_id"] for visit in visits] == [f"h:seat{i}" for i in range(6, 1, -1)]
+    for stats, seats in [(metrics["totals"], 6), *((visit, 1) for visit in visits)]:
+        assert stats["replay_bytes"] == seats * len(transcript)
+        assert stats["records_accepted"] == stats["events_appended"] == seats
+        timed_fields = ("proof_ms", "store_queue_ms", "store_execution_ms",
+                        "store_resume_ms", "residual_ms")
+        assert stats["wall_ms"] == pytest.approx(sum(stats[field] for field in timed_fields), abs=0.005)
+        assert stats["store_calls"] > 0
+        for field in timed_fields[1:]:
+            assert stats[field] > 0, field
+    assert metrics["replay_bytes_by_seat"] == {f"h:seat{i}": len(transcript) for i in range(1, 7)}
+    # Every writer callback in the pass, grouped by exact operation.
+    ops = metrics["writer_ops"]
+    names = [op["name"] for op in ops]
+    if cap == 1:
+        # The line names one operation; the total still covers every operation.
+        assert len(ops) == 1
+        assert metrics["writer_total"]["calls"] > ops[0]["calls"]
+        assert metrics["writer_total"]["execution_ms"] > ops[0]["execution_ms"]
+        assert abs(metrics["writer_total"]["calls"] - metrics["totals"]["store_calls"]) <= 1
+        return
+    assert len(names) == len(set(names))
+    [append] = [op for op in ops if op["name"] == "Store.append_session_events_lifecycle_cas.locals._op"]
+    assert append["calls"] > 0 and append["execution_ms"] > 0, names
+    assert [op["execution_ms"] for op in ops] == sorted((op["execution_ms"] for op in ops), reverse=True)
+    for key in ("calls", "queue_ms", "execution_ms"):
+        assert metrics["writer_total"][key] == pytest.approx(sum(op[key] for op in ops), abs=0.01)
+    # The worker records a call just after handing back its result, so one call
+    # at each pass boundary may be counted in the neighbouring pass.
+    assert abs(metrics["writer_total"]["calls"] - metrics["totals"]["store_calls"]) <= 1
+
+
+def test_ingest_slow_pass_counts_segments_and_commits_before_publication_failure(tmp_path, monkeypatch, caplog):
+    from test_native_input_lookup import WIRE_A, proof
+
+    delay_s = 0
+    monkeypatch.setattr(ingest_module, "monotonic", lambda: time.monotonic() + delay_s)
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.ingest")
+    publications_failed = set()
+
+    def claude_user(text):
+        return {"type": "user", "uuid": "input", "sessionId": "native",
+                "message": {"role": "user", "content": text}}
+
+    codex = [{"type": "session_meta", "payload": {"id": "native"}}]
+    for index in range(2):
+        codex.append({"type": "response_item",
+                      "payload": {"type": "message", "id": f"output-{index}", "role": "assistant",
+                                  "content": [{"type": "output_text", "text": f"output {index}"}]}})
+    transcripts = [
+        ("segmented", "claude", [claude_user(f"before\n{WIRE_A}\nafter")]),
+        ("claude-error", "claude", [claude_user("plain input")]),
+        ("codex-error", "codex", codex),
+    ]
+
+    async def go():
+        store = _open_store()
+        sessions = assemble_sessions(store, tmux=None, local_host="h")
+
+        async def broadcast(frame):
+            nonlocal delay_s
+            stream_id = frame["event"]["stream_id"]
+            if stream_id != "h:segmented":
+                delay_s += 6
+                publications_failed.add(stream_id)
+                raise OSError("fixture publication failure")
+
+        pump = Ingest(store, sessions, None, broadcast, local_host="h", recent_limit=500)
+        try:
+            for name, provider, records in transcripts:
+                path = tmp_path / f"{name}.jsonl"
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+                row = await sessions.open("h", name, provider=provider, jsonl_path=str(path),
+                                          pane_pid="4321", claude_session_id="native",
+                                          session_generation="generation")
+                if name == "segmented":
+                    def seed(conn):
+                        proof(conn, WIRE_A, "a", target=row["stream_id"], birth=row["created_at"])
+                        conn.commit()
+                    await store.submit(seed)
+            assert await pump.run_pass() == 1
+            durable = {}
+            for name, _, _ in transcripts:
+                stream_id = f"h:{name}"
+                durable[stream_id] = len(await store.fetch_session_event_tail(stream_id, limit=500))
+            return durable
+        finally:
+            for state in pump._streams.values():
+                ingest_module._close_stream(state)
+            store.stop()
+
+    durable = asyncio.run(go())
+    assert publications_failed == {"h:claude-error", "h:codex-error"}
+    assert durable == {"h:segmented": 3, "h:claude-error": 1, "h:codex-error": 2}
+    (line,) = [rec.getMessage() for rec in caplog.records
+               if rec.getMessage().startswith("ingest_slow_pass ")]
+    metrics = json.loads(line.removeprefix("ingest_slow_pass "))
+    assert {visit["stream_id"]: visit["events_appended"] for visit in metrics["slowest"]} == durable
+    assert metrics["totals"]["events_appended"] == sum(durable.values())
 
 
 async def _count_user_and_tell(store: Store, stream_id: str) -> int:
@@ -253,10 +424,10 @@ class _StubSessions:
 
 
 def _codex_ingest(store: Store, broadcast=None) -> "Ingest":
-    return Ingest(
+    return attach_ingest_reactions(Ingest(
         store, _StubSessions(), None, broadcast or (lambda _msg: asyncio.sleep(0)),
         local_host="h", recent_limit=500,
-    )
+    ))
 
 
 
@@ -319,7 +490,7 @@ def test_ingest_advances_summary_only_from_persisted_turn_event() -> None:
 
         try:
             await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123", created_at="2024-12-31T00:00:00Z")
-            sessions = Sessions(store, local_host="h")
+            sessions = assemble_sessions(store, local_host="h")
             await sessions.refresh()
             ingest = Ingest(
                 store,
@@ -431,7 +602,7 @@ def test_codex_lifecycle_cas_loss_rejects_the_local_batch_without_broadcast() ->
         try:
             await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123")
 
-            async def cas_loss(_entries, *, limit):
+            async def cas_loss(_entries, *, limit, **_kwargs):
                 return None
 
             store.append_session_events_lifecycle_cas = cas_loss  # type: ignore[method-assign]
@@ -467,12 +638,12 @@ def test_codex_per_entry_drop_leaves_the_local_stream_unadvanced() -> None:
             assert lifecycle is not None
             original_append = store.append_session_events_lifecycle_cas
 
-            async def close_after_admission(entries, *, limit):
+            async def close_after_admission(entries, *, limit, **kwargs):
                 assert await store.mark_closed(
                     "h", "v2-codex", closed_at="2026-09-02T12:00:00Z",
                     pane_status="pane_dead", expected_generation=lifecycle["generation"],
                 ) is not None
-                return await original_append(entries, limit=limit)
+                return await original_append(entries, limit=limit, **kwargs)
 
             store.append_session_events_lifecycle_cas = close_after_admission  # type: ignore[method-assign]
             ingest = _codex_ingest(store, broadcast)
@@ -501,7 +672,7 @@ def test_codex_storage_failure_rejects_the_local_batch_without_broadcast() -> No
         try:
             await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123")
 
-            async def storage_failure(_entries, *, limit):
+            async def storage_failure(_entries, *, limit, **_kwargs):
                 raise OSError("forced lifecycle-CAS storage failure")
 
             store.append_session_events_lifecycle_cas = storage_failure  # type: ignore[method-assign]

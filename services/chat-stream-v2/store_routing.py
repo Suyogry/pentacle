@@ -8,6 +8,7 @@ Store.submit worker boundary through the composed façade.
 from __future__ import annotations
 
 from retention import history_query, next_receipt_rowid
+from _shared.advisor_rule import OPERATOR_ORIGIN
 
 import asyncio
 import hashlib
@@ -15,7 +16,7 @@ import json
 import math
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Callable
 
 from store_specs import _row, _session_row
 from send_metadata import normalize_send_meta
@@ -53,6 +54,21 @@ CREATE TABLE IF NOT EXISTS v2_routing_integrity_audit (
     reason TEXT,
     metadata TEXT,
     created_at TEXT NOT NULL
+)
+"""
+# One saved position per (consumer, stream, birth): the last session_event_tail
+# id of the prefix the consumer applied, committed with that work. The revision
+# moves on every write. Rebuild: delete a row; its consumer restarts at the newest page.
+HOOK_POSITIONS_DDL = """
+CREATE TABLE IF NOT EXISTS v2_hook_positions (
+    consumer TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    session_created_at TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (consumer, stream_id, session_created_at)
 )
 """
 OUTBOUND_NOTICE_DDL = """
@@ -821,6 +837,144 @@ def _assistant_operation_scope_conn(conn, *, stream_id, dispatch_id, actor, gene
     return route
 
 
+def _activity_summary_candidates(conn, stream_id):
+    # Keep the legacy scan and UNION order for ties at the recent cutoff and
+    # in the visible list. The older branches use the existing publication
+    # (stream, input) index, independently of the recent limit.
+    return list(history_query(conn, """
+        SELECT r.input_identity, r.created_at, r.routing_state, r.delivery_state
+        FROM v2_assistant_composite_routes r
+        WHERE r.stream_id=? AND (
+            r.route_id IN (SELECT route_id FROM v2_assistant_composite_routes
+                           WHERE stream_id=? ORDER BY created_at DESC LIMIT 2000)
+            OR (r.routing_state!='routing_failed' AND COALESCE(r.delivery_state,'')!='failed' AND NOT EXISTS
+                (SELECT 1 FROM v2_assistant_composite_publications p
+                 WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity))
+            OR (EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+                        WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
+                        AND json_extract(p.canonical_payload_json,'$.response_state')='acknowledged')
+                AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+                                WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
+                                AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final')))
+        )
+        """, (stream_id, stream_id)))
+
+
+def _activity_offscreen_publications(conn, stream_id, offscreen):
+    if not offscreen:
+        return {}
+    # Return only facts that can affect counts. The newest kind follows the
+    # same timestamp/event order as the full history reader.
+    return {row["input_identity"]: dict(row) for row in conn.execute("""
+        SELECT input_identity, MIN(created_at) AS first,
+               MIN(CASE WHEN kind='result' OR marker='final' THEN created_at END) AS final,
+               MAX(marker='acknowledged') AS acknowledged,
+               MAX(position=1 AND kind='question') AS question
+        FROM (
+            SELECT p.reply_to_message_id AS input_identity, p.created_at, p.publish_kind AS kind,
+                   json_extract(NULLIF(p.canonical_payload_json,''),'$.response_state') AS marker,
+                   ROW_NUMBER() OVER (PARTITION BY p.reply_to_message_id
+                                      ORDER BY p.created_at DESC,p.event_id DESC) AS position
+            FROM v2_assistant_composite_publications p
+            WHERE p.stream_id=? AND p.reply_to_message_id IN (SELECT value FROM json_each(?))
+        )
+        GROUP BY input_identity
+        """, (stream_id, json.dumps(list(offscreen))))}
+
+
+def _activity_summary_lanes(conn, stream_id, ids, route_lanes, visible_ids):
+    lanes = {}
+    offscreen_lanes = {}
+    for row in conn.execute("""
+        SELECT association.input_identity, l.lane_id, l.phase, l.pending_question_id
+        FROM (
+            SELECT json_extract(payload_json,'$.request_message_id') AS input_identity, lane_id
+            FROM v2_assistant_composite_operations
+            WHERE stream_id=? AND operation='lane.admit' AND lane_id IS NOT NULL
+              AND json_extract(payload_json,'$.request_message_id') IN (SELECT value FROM json_each(?))
+            UNION
+            SELECT key, value FROM json_each(?)
+        ) AS association
+        JOIN v2_assistant_composite_lanes l ON l.stream_id=? AND l.lane_id=association.lane_id
+        ORDER BY association.input_identity, l.lane_id
+        """, (stream_id, ids, json.dumps(route_lanes), stream_id)):
+        identity = row["input_identity"]
+        if identity in visible_ids:
+            lanes.setdefault(identity, []).append(dict(row))
+        else:
+            flags = offscreen_lanes.setdefault(identity, {"phases": set(), "pending_question": False})
+            flags["phases"].add(row["phase"])
+            flags["pending_question"] |= bool(row["pending_question_id"])
+    return lanes, offscreen_lanes
+
+
+def _activity_summary_conn(conn, stream_id, *, strict):
+    from assistant_activity import AWAITING_RESPONSE, project_input, response_state, summarize_activity
+
+    candidates = _activity_summary_candidates(conn, stream_id)
+    if not candidates:
+        return summarize_activity({})
+    visible = sorted(candidates, key=lambda row: row["created_at"], reverse=True)[:100]
+    visible_ids = dict.fromkeys(row["input_identity"] for row in visible)
+    offscreen = {
+        row["input_identity"]: row for row in candidates
+        if row["input_identity"] not in visible_ids and row["routing_state"] != "routing_failed"
+        and row["delivery_state"] not in {"failed", "uncertain"}
+    }
+    facts = _activity_offscreen_publications(conn, stream_id, offscreen)
+    # The terminal states, including cancellation before a final, contribute
+    # neither count. They do not need lane or route payloads off screen.
+    offscreen = {identity: row for identity, row in offscreen.items()
+                 if identity not in facts or not facts[identity]["final"]}
+    visible_json = json.dumps(list(visible_ids))
+    detail_keys = json.dumps(dict.fromkeys(visible_ids, True) | dict.fromkeys(offscreen, False))
+    details = {row["input_identity"]: row for row in history_query(conn, """
+        SELECT r.input_identity, r.created_at, r.routing_state, r.delivery_state,
+               CASE WHEN wanted.value THEN r.dispatch_id END AS dispatch_id,
+               CASE WHEN wanted.value THEN r.error_code END AS error_code,
+               CASE WHEN wanted.value THEN r.route_json END AS route_json,
+               json_extract(NULLIF(r.route_json,''),'$.lane_id') AS lane_id,
+               CASE WHEN ? AND NOT wanted.value THEN NULLIF(r.route_json,'')->'$.desk_dispatch' END AS desk_dispatch
+        FROM json_each(?) wanted CROSS JOIN v2_assistant_composite_routes r
+        WHERE r.stream_id=? AND r.input_identity=wanted.key
+        """, (strict, detail_keys, stream_id))}
+    lanes, offscreen_lanes = _activity_summary_lanes(
+        conn, stream_id, json.dumps(list(details)),
+        {key: row["lane_id"] for key, row in details.items() if row["lane_id"] is not None}, visible_ids,
+    )
+    publications = {}
+    for row in conn.execute("""
+        SELECT reply_to_message_id, publication_key, created_at, canonical_payload_json, publish_kind
+        FROM v2_assistant_composite_publications
+        WHERE stream_id=? AND reply_to_message_id IN (SELECT value FROM json_each(?))
+        ORDER BY reply_to_message_id, created_at, event_id
+        """, (stream_id, visible_json)):
+        publications.setdefault(row["reply_to_message_id"], []).append(row)
+    summary = summarize_activity({
+        identity: project_input(details[identity], publications.get(identity, ()), lanes.get(identity, ()),
+                                strict_publication=strict)
+        for identity in visible_ids
+    })
+    summary["has_more"] = len(candidates) > len(visible)
+    for identity, route in offscreen.items():
+        attached = offscreen_lanes.get(identity, {})
+        publication = facts.get(identity, {})
+        state = response_state(
+            route, first=publication.get("first"), final=publication.get("final"),
+            acknowledged=publication.get("acknowledged"), question=publication.get("question"),
+            pending_question=attached.get("pending_question"), phases=attached.get("phases"),
+            desk_dispatch=json.loads(details[identity]["desk_dispatch"] or "null"),
+        )
+        if state in AWAITING_RESPONSE:
+            summary["pending_count"] += 1
+            oldest = summary["oldest_pending_at"]
+            if oldest is None or route["created_at"] < oldest:
+                summary["oldest_pending_at"] = route["created_at"]
+        elif state == "waiting_for_operator":
+            summary["waiting_for_operator_count"] += 1
+    return summary
+
+
 class _RoutingStoreMixin:
     async def preflight_assistant_composite_question_operation(
         self, *, stream_id: str, lane_id: str, expected_lane_version: int, operation_id: str,
@@ -1032,6 +1186,7 @@ class _RoutingStoreMixin:
         binding_env: dict[str, str] | None = None,
         voice_answers: dict[str, Any] | None = None,
         expected_origin_generation: str | None = None,
+        operator_admission: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -1075,6 +1230,14 @@ class _RoutingStoreMixin:
         host, separator, session_name = stream_id.partition(":")
         if not separator or not host or not session_name:
             raise ValueError("assistant_composite_invalid_stream_id")
+
+        def operator_origin():
+            if operator_admission is None or desk_dispatch:
+                return None
+            principal = operator_admission()
+            if not principal or principal != actor_stream_id:
+                raise ValueError("authentication_required")
+            return OPERATOR_ORIGIN
 
         def _ensure_receipt(conn: sqlite3.Connection, stamp: str, frozen_meta: dict | None = None) -> str:
             # The canonical USER admission is landed even while its answer is
@@ -1147,6 +1310,7 @@ class _RoutingStoreMixin:
                         raise ValueError("assistant_request_owner_conflict")
                     if record["payload_digest"] != digest:
                         raise ValueError("assistant_input_idempotency_conflict")
+                    operator_origin()
                     prior_payload = json.loads(record["route_json"] or "{}")
                     frozen_meta = prior_payload.get("input_meta")
                     if frozen_meta is None:
@@ -1245,14 +1409,14 @@ class _RoutingStoreMixin:
                     """INSERT INTO v2_assistant_composite_routes(
                         route_id,stream_id,input_identity,payload_digest,input_request_id,event_id,body,
                         attachments_json,reply_to_message_id,reply_to_question_id,actor_stream_id,
-                        routing_state,delivery_state,route_json,created_at,updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        routing_state,delivery_state,route_json,created_at,updated_at,operator_origin
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         route_id, stream_id, input_identity, digest, input_request_id, event_id, body,
                         canonical_attachments, reply_to_message_id, reply_to_question_id, actor_stream_id,
                         "queued", None,
                         json.dumps(admission_payload, sort_keys=True, ensure_ascii=False) if admission_payload else None,
-                        timestamp, timestamp,
+                        timestamp, timestamp, operator_origin(),
                     ),
                 )
                 receipt_id = _ensure_receipt(conn, timestamp) if direct_primary else None
@@ -1588,6 +1752,13 @@ class _RoutingStoreMixin:
                 result[row["input_identity"]] = project_input(row, pubs, sorted(lanes, key=lambda lane: lane["lane_id"]),
                                                               strict_publication=strict)
             return result
+        return await self.submit(_op)
+
+    async def assistant_composite_activity_summary(self, *, stream_id: str):
+        """Read one fresh working snapshot on the serialized Store worker."""
+        def _op(conn):
+            strict = self._strict_publication_state_conn(conn, stream_id)["enabled"]
+            return _activity_summary_conn(conn, stream_id, strict=strict)
         return await self.submit(_op)
 
     async def list_assistant_composite_admitted_lanes(self, *, stream_id: str, dispatch_id: str):
@@ -2332,25 +2503,32 @@ class _RoutingStoreMixin:
         reason: str | None,
         observed_at: str | None = None,
         expected_generation: str | None = None,
+        stage: list | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically stamp an observation and maintain its current episode."""
+        """Atomically stamp an observation and maintain its current episode.
+
+        With ``stage``, append the op to run in the caller's transaction instead.
+        """
         observed = observed_at or _routing_iso_now()
         stream_id = f"{host}:{session_name}"
 
-        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            conn.execute("BEGIN IMMEDIATE")
+        def _op(conn: sqlite3.Connection, joined: bool = False) -> dict[str, Any] | None:
+            # Joined, the caller's transaction begins and commits around this op.
+            commit = (lambda: None) if joined else conn.commit
+            if not joined:
+                conn.execute("BEGIN IMMEDIATE")
             try:
                 session_row = conn.execute(
                     "SELECT * FROM sessions WHERE host=? AND session_name=?",
                     (host, session_name),
                 ).fetchone()
                 if session_row is None:
-                    conn.commit()
+                    commit()
                     return None
                 session = dict(session_row)
                 session_generation = str(session.get("created_at") or "")
                 if expected_generation is not None and session_generation != expected_generation:
-                    conn.commit()
+                    commit()
                     return None
                 episode: dict[str, Any] | None = None
                 if integrity == "mismatch":
@@ -2591,7 +2769,7 @@ class _RoutingStoreMixin:
                         session_name,
                     ),
                 )
-                conn.commit()
+                commit()
                 session = _session_row(conn, conn.execute(
                     "SELECT * FROM sessions WHERE host=? AND session_name=?",
                     (host, session_name),
@@ -2602,9 +2780,13 @@ class _RoutingStoreMixin:
                     "should_notify": bool(episode and not episode.get("notified_at")),
                 }
             except Exception:
-                conn.rollback()
+                if not joined:
+                    conn.rollback()
                 raise
 
+        if stage is not None:
+            stage.append(lambda conn: _op(conn, joined=True))
+            return None
         return await self.submit(_op)
 
     async def routing_integrity_episode(self, stream_id: str) -> dict[str, Any] | None:
@@ -2914,3 +3096,41 @@ def _routing_episode_id(
         candidate = f"{base}-{suffix}"
         suffix += 1
     return candidate
+
+
+def read_hook_position(
+    conn: sqlite3.Connection, consumer: str, stream_id: str, birth: str, *, limit: int,
+) -> tuple[tuple | None, list[tuple[int, dict]]]:
+    """The saved (position, revision, state) and the next ordered page; a new birth reads its newest."""
+    row = conn.execute(
+        "SELECT position, revision, state_json FROM v2_hook_positions"
+        " WHERE consumer=? AND stream_id=? AND session_created_at=?", (consumer, stream_id, birth),
+    ).fetchone()
+    saved = None if row is None else (row[0], row[1], json.loads(row[2]))
+    rows = conn.execute(
+        "SELECT event_id, event_json FROM session_event_tail WHERE stream_id=? AND session_created_at=?"
+        f" AND event_id>? ORDER BY event_id{'' if saved else ' DESC'} LIMIT ?",
+        (stream_id, birth, saved[0] if saved else 0, limit),
+    ).fetchall()
+    return saved, [(int(r[0]), json.loads(r[1])) for r in (rows if saved else rows[::-1])]
+
+
+def advance_hook_position(
+    conn: sqlite3.Connection, consumer: str, stream_id: str, birth: str,
+    saved: tuple | None, position: int, state: dict[str, Any],
+) -> bool:
+    """In the caller's transaction, advance from ``saved``; False when it is stale."""
+    key = (consumer, stream_id, birth)
+    row = conn.execute(
+        "SELECT position, revision FROM v2_hook_positions"
+        " WHERE consumer=? AND stream_id=? AND session_created_at=?", key,
+    ).fetchone()
+    if (row and tuple(row)) != (saved and tuple(saved[:2])):
+        return False
+    conn.execute(
+        "INSERT INTO v2_hook_positions VALUES (?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(consumer, stream_id, session_created_at) DO UPDATE SET position=excluded.position,"
+        " revision=excluded.revision, state_json=excluded.state_json, updated_at=excluded.updated_at",
+        (*key, position, (saved[1] if saved else 0) + 1, json.dumps(state, sort_keys=True), _routing_iso_now()),
+    )
+    return True

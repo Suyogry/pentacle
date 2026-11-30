@@ -187,6 +187,36 @@ test('Target State 6: picker keeps the current JPEG/PNG contract and sends throu
   assert.equal(sent[2][0].key, 'a'.repeat(64));
 });
 
+test('clipboard images use the ordinary attachment path without cancelling native text paste', async t => {
+  const u = fixture(t);
+  u.env.Image = class FakeImage {
+    naturalWidth = 16;
+    naturalHeight = 12;
+    set src(_value) { queueMicrotask(() => this.onload()); }
+  };
+  const image = new u.dom.window.File([new Uint8Array([1, 2, 3, 4])], 'clipboard.png', { type: 'image/png' });
+  const paste = clipboardData => {
+    const event = new u.dom.window.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: clipboardData });
+    u.input.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+  };
+
+  paste({ items: [{ kind: 'string', type: 'text/plain' }], files: [] });
+  assert.equal(u.send.hidden, true);
+  paste({ items: [{ kind: 'file', type: image.type, getAsFile: () => image }], files: [image] });
+  const chips = () => u.document.querySelectorAll('.next-composer-attachment');
+  await waitFor(() => chips().length === 1, 'the pasted image draft chip');
+  u.send.click();
+  await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the pasted image send');
+  assert.equal(u.calls.filter(call => call.type === 'chatUploadBlob').length, 1);
+  assert.equal(u.calls.find(call => call.type === 'sendTurn').args[2][0].name, 'clipboard.png');
+  await waitFor(() => chips().length === 0, 'the sent draft to clear');
+
+  paste({ items: [{ kind: 'file', type: image.type, getAsFile: () => null }], files: [image] });
+  await waitFor(() => chips().length === 1, 'the clipboard FileList fallback');
+});
+
 test('Target State 6: attachment validation rejects unsupported, empty, oversized and undecodable images', async t => {
   const u = fixture(t);
   const fileInput = u.document.querySelector('[data-next-file-input]');
@@ -288,4 +318,40 @@ test('U4: recording cancel button discards the take', async t => {
   assert.equal(u.calls.some(call => call.type === 'chatUploadBlob'), false);
   assert.equal(u.panel.hidden, true);
   assert.equal(u.timers.size, 0);
+});
+
+test('fluid voice: recording in another pane discards the first take and starts only after its microphone is released', async t => {
+  const first = fixture(t, { streamId: 'fixture:first' });
+  const second = fixture(t, { streamId: 'fixture:second' });
+  let release;
+  const originalDiscard = first.recorder.discard;
+  first.recorder.discard = () => new Promise(resolve => { release = resolve; });
+  await startRecording(first);
+  assert.equal(first.controller.snapshot().voicePhase, 'recording');
+  second.mic.click();
+  await flush();
+  first.recorder.discard = originalDiscard;
+  if (release) release();
+  await flush();
+  assert.equal(first.controller.snapshot().voicePhase, 'idle', 'the other pane actually stopped');
+  assert.equal(second.controller.snapshot().voicePhase, 'recording');
+  assert.equal(first.calls.some(c => c.type === 'sendTurn'), false);
+  await second.controller.cancelRecording();
+});
+
+test('fluid voice: a pending permission request is retired before the next pane acquires', async t => {
+  const first = fixture(t, { streamId: 'fixture:pending' });
+  const second = fixture(t, { streamId: 'fixture:next' });
+  let finishStart;
+  first.recorder.start = () => new Promise(resolve => { finishStart = resolve; });
+  first.mic.click();
+  assert.equal(first.controller.snapshot().voicePhase, 'starting');
+  second.mic.click();
+  await flush();
+  assert.equal(second.calls.some(c => c.type === 'recorder.start'), false);
+  finishStart();
+  await flush();
+  assert.equal(first.controller.snapshot().voicePhase, 'idle');
+  assert.equal(second.controller.snapshot().voicePhase, 'recording');
+  await second.controller.cancelRecording();
 });

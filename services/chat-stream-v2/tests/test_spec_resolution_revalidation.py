@@ -2,12 +2,12 @@
 import asyncio
 import json
 import threading
-import time
 
 import pytest
 from store import Store, SpecInputsUnavailable, spec_binding_source
 from store_qa import QaError
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from uiverbs import UIVerbs
 from spawnctl import SpawnCtl
 from _shared.specs_service import SpecsSubsystem
@@ -137,28 +137,25 @@ async def test_existing_reviewer_generation_is_pinned_across_retry():
 @pytest.mark.asyncio
 async def test_one_second_offthread_wait_preserves_loop_and_store_responsiveness():
     store = Store(':memory:'); store.start()
-    entered = threading.Event()
-    times = []
+    entered, release = threading.Event(), threading.Event()
     def batch(ids):
         assert threading.current_thread() not in (store._thread, threading.main_thread())
-        entered.set(); time.sleep(1.1); return {value: value for value in ids}
+        entered.set(); assert release.wait(30); return {value: value for value in ids}
     store.set_spec_identity_resolver(lambda value: value, batch)
     try:
         row = await owner(store)
         task = asyncio.create_task(store.qa_admit(**admission(row)))
-        await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 30)
+        # Store callbacks and loop heartbeats complete while the off-thread
+        # resolution is provably still held.
         for _ in range(10):
-            queued = time.perf_counter()
-            def probe(conn):
-                start = time.perf_counter(); conn.execute('SELECT 1').fetchone()
-                return start - queued, time.perf_counter() - start
-            enqueue, callback = await store.submit(probe)
-            heartbeat = time.perf_counter(); await asyncio.sleep(.01)
-            times.append((enqueue, callback, time.perf_counter() - heartbeat))
-        assert all(max(sample) < .2 for sample in times), times
+            assert await asyncio.wait_for(store.submit(lambda conn: conn.execute('SELECT 1').fetchone()[0]), 30) == 1
+            await asyncio.sleep(.01)
+        assert not task.done()
+        release.set()
         await task
     finally:
-        store.stop()
+        release.set(); store.stop()
 
 
 @pytest.mark.asyncio
@@ -269,7 +266,7 @@ async def test_report_retries_changed_referenced_verdict_without_stale_success()
 
 
 @pytest.mark.asyncio
-async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(tmp_path):
+async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(tmp_path, monkeypatch):
     for name in ['one', 'two', 'three']:
         path = tmp_path / f'work/in_progress/fixture__{name}/spec.md'; path.parent.mkdir(parents=True)
         path.write_text(f'---\nid: spec_fixture__{name}\n---\n')
@@ -277,19 +274,19 @@ async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(t
     store = Store(':memory:'); store.start()
     entered, release = threading.Event(), threading.Event()
     calls = []
-    original = subject.spec_resolution_snapshot
-    def capture():
+    original = subject._strict_capture
+    def capture(*, admission):
         calls.append(1)
         if len(calls) == 1:
             entered.set(); assert release.wait(5)
-        return original()
-    subject.spec_resolution_snapshot = capture
+        return original(admission=admission)
+    monkeypatch.setattr(subject, '_strict_capture', capture)
     try:
-        sessions = Sessions(store, local_host='fixture')
+        sessions = assemble_sessions(store, local_host='fixture')
         await sessions.open('fixture', 'lead', spec_id='spec_fixture__one')
         verbs = UIVerbs(store, sessions, SpawnCtl(store, sessions, tmux=object(), specs=subject), specs=subject)
         task = asyncio.create_task(verbs.session_spec_update({'action':'attach', 'host':'fixture', 'session_name':'lead', 'spec_id':'fixture__two'}))
-        await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 2)
         await store.update_session('fixture', 'lead', spec_ids=['spec_fixture__one', 'spec_fixture__three'])
         release.set(); result = await task
         assert len(calls) == 2

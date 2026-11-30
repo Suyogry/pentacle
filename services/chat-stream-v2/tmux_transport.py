@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from machines import ssh_command, ssh_tmux_command
-from prockill import terminate_and_reap
+from prockill import spawn_options, terminate_and_reap
 from sessions import VerbError
 
 
@@ -27,6 +27,7 @@ RECEIPT_TIMEOUT_S = 15.0
 POLL_INTERVAL_S = 0.1
 CAPTURE_LINES = "-200"
 NEEDLE_MAX = 24
+
 
 TRANSCRIPT_DIRS = ("/.claude/projects/", "/.codex/sessions/", "/.gemini/sessions/", "/.cursor/sessions/")
 #: A delayed-restart adoption means the brief was among the LAST things
@@ -182,16 +183,27 @@ def _stage_timeout(nbytes: int) -> float:
     return min(STAGE_TIMEOUT_CEILING_S, scaled)
 
 
-# The daemon's own assistant configuration. tmux takes its global environment
-# from the first client that starts the server and every pane inherits it, so
-# these must not travel with the daemon's local tmux calls.
+# tmux takes its global environment from the client that starts the server.
+# Keep daemon-only settings out of the environment inherited by its panes.
 _ASSISTANT_CONFIG_PREFIX = "PENTACLE_ASSISTANT_"
+_DAEMON_ENV_KEYS = (
+    "PENTACLE_DAEMON_PROGRESS_PATH",
+    "PENTACLE_DAEMON_INSTANCE_ID",
+    "PENTACLE_DAEMON_STDOUT_PATH",
+    "PENTACLE_DAEMON_STDERR_PATH",
+    "PENTACLE_DOT_TLS_PORT",
+    "PENTACLE_DOT_TLS_BINDS",
+    "PENTACLE_DOT_TLS_CERT",
+    "PENTACLE_DOT_TLS_KEY",
+)
 
 
 def _local_tmux_env() -> dict[str, str]:
-    """A copy of the daemon environment without its assistant configuration."""
-    return {key: value for key, value in os.environ.items()
-            if not key.startswith(_ASSISTANT_CONFIG_PREFIX)}
+    """Copy the environment without daemon-only settings."""
+    return {
+        key: value for key, value in os.environ.items()
+        if key not in _DAEMON_ENV_KEYS and not key.startswith(_ASSISTANT_CONFIG_PREFIX)
+    }
 
 
 class Tmux:
@@ -225,12 +237,14 @@ class Tmux:
     async def run(self, *args: str, stdin: bytes | None = None, timeout: float = 10.0) -> tuple[int, str]:
         proc = None
         try:
+            argv = self._argv(args)
             proc = await asyncio.create_subprocess_exec(
-                *self._argv(args),
+                *argv,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 # Remote calls run ssh, whose environment never reaches the peer's tmux.
                 env=_local_tmux_env() if self.ssh_target is None else None,
+                **spawn_options(argv),
             )
             out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout)
         except asyncio.TimeoutError as exc:
@@ -467,10 +481,11 @@ class Tmux:
         """Keep a compaction command out of copy mode, including a late mode entry."""
         return await self.paste(name, text, reject_mode=True)
 
-    async def paste(self, name: str, text: str, *, reject_mode: bool = False) -> str | None:
+    async def paste(self, name: str, text: str, *, reject_mode: bool = False,
+                    preserve_newlines: bool = False) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
-        paste of the whole message, then Enter. No chunking, no readiness
-        gating, no stray control sequences. tmux 3.4 does not treat `-` as a
+        paste of the whole message, then Enter.
+        No chunking or stray control sequences. tmux 3.4 does not treat `-` as a
         portable stdin path for `load-buffer`, so stage one private local or
         remote file and load that path instead."""
         assert_injectable(text)  # the one chokepoint every injection passes
@@ -499,7 +514,10 @@ class Tmux:
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
             phase = "body_maybe_pasted"
-            rc, out = await self.run("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
+            command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
+            if preserve_newlines:
+                command += ("-r",)
+            rc, out = await self.run(*command)
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "paste-buffer failed", phase=phase)
             # Returning from paste-buffer proves the bytes reached the pty, not
@@ -655,15 +673,9 @@ class Tmux:
 
 
 
-async def _exec(*args: str, timeout: float = 10.0) -> tuple[int, str]:
-    """Run an arbitrary binary off the event loop, tolerating every failure.
-
-    Used for the transcript probe's `ps`/`lsof` (QA #16) and the host probe's
-    `ssh ... true` (hosts.py). `lsof` is resolved from PATH, then its standard
-    system locations, so a restricted daemon PATH still discovers transcripts.
-    A missing executable is logged and returns a distinct result; timeout and
-    non-zero exit remain inconclusive without raising into the probe loop. A
-    timed-out child is KILLED before returning so a hung `ssh` never leaks."""
+def _resolve_executable(args: tuple[str, ...]) -> tuple[str, ...]:
+    """`lsof` is resolved from PATH, then its standard system locations, so a
+    restricted daemon PATH still discovers transcripts."""
     if args and args[0] == "lsof":
         executable = shutil.which("lsof")
         if executable is None:
@@ -676,10 +688,23 @@ async def _exec(*args: str, timeout: float = 10.0) -> tuple[int, str]:
                 "lsof",
             )
         args = (executable, *args[1:])
+    return args
+
+
+async def _exec(*args: str, timeout: float = 10.0) -> tuple[int, str]:
+    """Run an arbitrary binary off the event loop, tolerating every failure.
+
+    Used for the transcript probe's `ps`/`lsof` (QA #16) and the host probe's
+    `ssh ... true` (hosts.py). `lsof` is resolved as `_resolve_executable` says.
+    A missing executable is logged and returns a distinct result; timeout and
+    non-zero exit remain inconclusive without raising into the probe loop. A
+    timed-out child is KILLED before returning so a hung `ssh` never leaks."""
+    args = _resolve_executable(args)
     try:
         proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            **spawn_options(args),
         )
     except FileNotFoundError:
         log.error("subprocess executable not found: %s", args[0] if args else "<empty>")
@@ -695,6 +720,25 @@ async def _exec(*args: str, timeout: float = 10.0) -> tuple[int, str]:
         await terminate_and_reap(proc)
         return 1, ""
     return proc.returncode or 0, (out or b"").decode("utf-8", "replace")
+
+
+async def _exec_checked(*args: str, timeout: float = 10.0) -> tuple[int, str, str]:
+    """Run a binary for a caller that must tell a run from a failure to run.
+
+    Returns `(rc, stdout, stderr)`. A missing executable or a failed spawn
+    raises OSError; a timeout raises TimeoutError after the child is killed."""
+    args = _resolve_executable(args)
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException:
+        await terminate_and_reap(proc)
+        raise
+    return (proc.returncode or 0, (out or b"").decode("utf-8", "replace"),
+            (err or b"").decode("utf-8", "replace"))
 
 
 def _search_transcripts(paths: list[str], needle: str) -> bool:

@@ -1,5 +1,6 @@
 """Launch-path contracts that do not require a running daemon."""
 
+from dataclasses import replace
 from pathlib import Path
 import shlex
 
@@ -49,17 +50,18 @@ def test_codex_launch_changes_to_configured_cwd(tmp_path: Path) -> None:
     )
 
     assert plan.command.startswith(f"cd {shlex.quote(str(cwd))} && ")
-    assert "--approve-for-me" in plan.command
+    assert "--dangerously-bypass-approvals-and-sandbox" in plan.command
+    assert "--approve-for-me" not in plan.command
+    assert "sandbox_workspace_write" not in plan.command
     assert "check_for_update_on_startup=false" in plan.command
-    assert "sandbox_workspace_write.network_access=true" in plan.command
+    assert "--no-alt-screen" in plan.command
     assert "--disable plugins" in plan.command
-    assert "--dangerously-bypass-approvals-and-sandbox" not in plan.command
     # The portable public default routes operator questions through prompt ask,
     # not an active-chat fleet convention.
     assert "run agent-orch prompt ask" in plan.command
     assert "asks one concise question in the active chat" not in plan.command
-    # The sandbox-loopback escalation note travels with the --approve-for-me change.
-    assert "retry only that agent-orch command with require_escalated" in plan.command
+    # Without a sandbox the loopback escalation note is moot.
+    assert "require_escalated" not in plan.command
 
 
 def test_visible_codex_launch_requires_title_and_status(tmp_path: Path) -> None:
@@ -127,6 +129,62 @@ def _codex_machine(tmp_path: Path) -> "launch.LocalMachine":
         "hostc", cwd=str(tmp_path / "machine-default"),
         codex_bin="/bin/echo", projects_root=str(tmp_path / "projects"),
     )
+
+
+def test_claude_launch_honors_spawn_cwd(tmp_path: Path) -> None:
+    machine = launch.local_machine(
+        "local", cwd=str(tmp_path / "default"), claude_bin="/bin/echo",
+        projects_root=str(tmp_path / "projects"),
+    )
+    worktree = str(tmp_path / "default" / "spawn cwd")
+    plan = launch.build_launch(
+        machine, provider="claude", tmux_session="s",
+        launch_model=None, launch_effort=None, cwd=worktree,
+    )
+    assert plan.jsonl_path == launch.jsonl_path_for(machine, worktree, plan.session_id)
+    assert plan.command.startswith(f"cd {shlex.quote(worktree)} && ")
+
+
+def test_claude_launch_defaults_to_machine_cwd(tmp_path: Path) -> None:
+    machine = launch.local_machine(
+        "local", cwd=str(tmp_path / "default"), claude_bin="/bin/echo",
+        projects_root=str(tmp_path / "projects"),
+    )
+    plan = launch.build_launch(
+        machine, provider="claude", tmux_session="s",
+        launch_model=None, launch_effort=None,
+    )
+    assert plan.command.startswith(f"cd {shlex.quote(machine.cwd)} && ")
+    assert plan.jsonl_path == launch.jsonl_path_for(machine, machine.cwd, plan.session_id)
+
+
+def test_claude_launch_rejects_untrusted_spawn_cwd(tmp_path: Path, caplog) -> None:
+    machine = launch.local_machine(
+        "local", cwd=str(tmp_path / "default"), claude_bin="/bin/echo",
+        projects_root=str(tmp_path / "projects"),
+    )
+    worktree = str(tmp_path / "outside")
+    plan = launch.build_launch(
+        machine, provider="claude", tmux_session="s",
+        launch_model=None, launch_effort=None, cwd=worktree,
+    )
+    assert plan.command.startswith(f"cd {shlex.quote(machine.cwd)} && ")
+    assert plan.jsonl_path == launch.jsonl_path_for(machine, machine.cwd, plan.session_id)
+    assert worktree in caplog.text and "trust" in caplog.text.lower()
+
+
+def test_remote_claude_launch_keeps_machine_cwd(tmp_path: Path, caplog) -> None:
+    machine = replace(launch.local_machine(
+        "remote", cwd=str(tmp_path / "default"), claude_bin="/bin/echo",
+        projects_root=str(tmp_path / "projects"),
+    ), resolve_cwd_locally=False)
+    plan = launch.build_launch(
+        machine, provider="claude", tmux_session="s", launch_model=None,
+        launch_effort=None, cwd=str(tmp_path / "default" / "worktree"),
+    )
+    assert plan.command.startswith(f"cd {shlex.quote(machine.cwd)} && ")
+    assert plan.jsonl_path == launch.jsonl_path_for(machine, machine.cwd, plan.session_id)
+    assert not caplog.records
 
 
 def test_codex_command_honors_launch_cwd_and_trusts_it(tmp_path: Path) -> None:

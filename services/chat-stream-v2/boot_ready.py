@@ -9,6 +9,17 @@ from __future__ import annotations
 
 import re
 
+_CLAUDE_PERMISSION_FOOTERS = (
+    "⏵⏵ bypass permissions",
+    "⏸ manual mode on",
+    "⏵⏵ accept edits on",
+    "⏸ plan mode on",
+    "⏵⏵ auto mode on",
+)
+_CODEX_MODEL_FOOTER = re.compile(
+    r"gpt-[\w.-]+\s+(?:default|minimal|low|medium|high|xhigh|max|ultra)(?:\s+·\s+[^\n]+)?", re.I,
+)
+
 
 # A Codex reset interstitial is an operator-only decision point: accepting it
 # consumes provider quota, so automated input stops while that surface replaces
@@ -131,10 +142,7 @@ def codex_composer_empty(pane_text: str) -> bool:
     # possible draft. Unknown/footer-wrapped layouts defer automatic input.
     below = [sgr.sub("", line).strip() for line in lines[inputs[-1] + 1:]
              if sgr.sub("", line).strip()]
-    if len(below) != 1 or not re.fullmatch(
-        r"gpt-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)(?:\s+·\s+[^\n]+)?",
-        below[0], re.I,
-    ):
+    if len(below) != 1 or not _CODEX_MODEL_FOOTER.fullmatch(below[0]):
         return False
     return True
 
@@ -208,8 +216,7 @@ def claude_composer_empty(pane_text: str) -> bool:
         if set(content) == {"─"} and not seen_permission_footer:
             seen_lower_divider = True
             continue
-        if (not seen_main
-                and content.startswith(("⏵⏵ bypass permissions", "⏸ manual mode on"))):
+        if not seen_main and content.startswith(_CLAUDE_PERMISSION_FOOTERS):
             seen_permission_footer = True
             continue
         if seen_permission_footer and _is_claude_update_footer(content):
@@ -319,7 +326,6 @@ def codex_tui_session_visible(pane_text: str) -> bool:
 # composer. idle: composer + placeholder over the footer; draft: the prompt IS
 # the composer; submitted: the prompt is echoed above while the composer
 # returns to the placeholder (maybe with a `Thinking...` line between).
-_GEMINI_COMPOSER_PLACEHOLDER = "Type your message or @path/to/file"
 
 
 def _gemini_composer_index(lines: list[str]) -> int | None:
@@ -541,7 +547,7 @@ def claude_command_exactly_in_active_draft(pane_text: str, command: str) -> bool
         content = line.strip()
         if not content or set(content) == {"─"}:
             continue
-        if content.startswith(("⏵⏵ bypass permissions", "⏸ manual mode on")):
+        if content.startswith(_CLAUDE_PERMISSION_FOOTERS):
             break
         if content.startswith(("✻ ", "✶ ", "✳ ", "⏺ ", "⎿ ", "● ")):
             return False
@@ -671,13 +677,6 @@ def codex_prompt_submitted(pane_text: str, prompt: str) -> bool:
     return any(_codex_non_draft_line_after_input(line) for line in lines[input_start + 1:])
 
 
-def _codex_active_draft_has_collapsed_paste(lines: list[str], input_start: int) -> bool:
-    return any(
-        re.search(r"\[Pasted Content \d+ chars\]", line)
-        for line in lines[input_start:]
-    )
-
-
 def _codex_composer_lines(lines: list[str], input_start: int) -> list[str]:
     """Limit draft matching to the editable composer, before native queue UI."""
     tail = lines[input_start:]
@@ -717,25 +716,6 @@ def codex_prompt_in_active_draft(
     if not _codex_prompt_in_lines(composer_lines, prompt):
         return False
     return not any(_codex_non_draft_line_after_input(line) for line in composer_lines[1:])
-
-
-def _codex_draft_chrome_line(line: str) -> bool:
-    """Return true for known non-content lines below an editable Codex draft."""
-    stripped = line.strip()
-    lowered = stripped.casefold()
-    if not stripped:
-        return True
-    if _CODEX_NATIVE_QUEUE_HEADER_RE.match(stripped):
-        return True
-    if lowered.startswith(("tab to queue message", "shift+tab to queue message")):
-        return True
-    # The model/effort footer is rendered below the composer and is not part of
-    # the message.  Restrict this to the stable Codex footer prefix; a prompt
-    # containing arbitrary text must still compare as a whole below.
-    if lowered.startswith("gpt-"):
-        return True
-    # A divider is persistent TUI chrome, not draft content.
-    return not any(character.isalnum() for character in stripped)
 
 
 

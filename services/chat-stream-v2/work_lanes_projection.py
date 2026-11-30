@@ -9,6 +9,7 @@ emitter beside ``InventoryEmitter``.  Wire contract:
 from __future__ import annotations
 
 import asyncio
+from contextvars import copy_context; from store_host_transfer import actor_context
 import math
 import json
 import logging
@@ -19,6 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from work_lane_progress import lane_state, lane_progress, seat_live, seat_working, working_spec_ids, member_status_behind
 from store_work_index import member_ids
+from store import StoreReadBusy
 from store_work_lane_episodes import LaneEpisodeSink
 from _shared.lane_icons import resolve_icon
 from _shared.lane_hues import resolve_hue
@@ -42,6 +44,29 @@ def _line(member, field_id, raw_key):
 
 
 LANE_FRAME_CAP = 64
+BUSY_RETRY_BACKOFF_S = 1.0
+# Durable seat fields the lane reconciles read; activity and display fields are not inputs.
+LANE_INPUT_FIELDS = ("stream_id", "session_generation", "status", "presumed_dead_at", "offline_since_ts",
+                     "pane_status", "role", "visibility", "provider", "assigned_spec_id", "spec_id", "spec_ids")
+
+
+def _grants(row: dict[str, Any]) -> list[list[Any]]:
+    """Attendance grant identities and provenance; grant times are not lane inputs."""
+    grants = row.get("spec_binding_provenance")
+    if isinstance(grants, str):
+        try:
+            grants = json.loads(grants)
+        except ValueError:
+            return [[grants]]
+    if not isinstance(grants, list):
+        return []
+    return sorted(([grant.get("spec_id"), grant.get("provenance"), grant.get("granting_principal")]
+                   if isinstance(grant, dict) else [grant] for grant in grants), key=str)
+
+
+def lane_input_signature(sessions: list[dict[str, Any]]) -> str:
+    return json.dumps(sorted([[*(row.get(key) for key in LANE_INPUT_FIELDS), _grants(row)] for row in sessions],
+                             key=str), default=str, separators=(",", ":"))
 log = logging.getLogger(__name__)
 _STATE_ORDER = {"blocked": 0, "active": 1, "paused": 2, "done": 3}
 
@@ -279,8 +304,14 @@ def visibility_counts(members, sessions, questions, *, source_available, packets
             "complete": {"source": complete, "presence": sessions is not None, "questions": questions is not None}}
 
 
+# The show reply carries the newest lane events; item changes reach members through
+# the bounded trail, so the whole history never has to fit in one frame.
+SHOW_EVENT_BOUND = 100
+
+
 def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
-                     members_after=None, goal_filter=None, sessions_by_stream=None, questions_by_spec=None) -> dict:
+                     members_after=None, goal_filter=None, sessions_by_stream=None, questions_by_spec=None,
+                     _all_members=False) -> dict:
     """A live cursor page; aggregate/goals/revision inputs were computed uncapped."""
     from _shared.specs_parser import WORK_SPEC_ID_RE
     if type(members_limit) is not int or not 1 <= members_limit <= 32:
@@ -296,7 +327,7 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                       key=lambda member: member["spec_id"])
     total = len(selected)
     remaining = [member for member in selected if members_after is None or member["spec_id"] > members_after]
-    page = remaining[:members_limit]
+    page = remaining if _all_members else remaining[:members_limit]
     cursor = page[-1]["spec_id"] if page and len(remaining) > len(page) else None
     from work_lane_progress import progress_trail
     trail_events, unblocks = shown.get("_trail_events") or [], shown.get("_unblocks") or {}
@@ -332,7 +363,8 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
             if not key.startswith("_") and key not in {"members", "members_json", "hue_open_order"}}
     lane["members"] = [member["spec_id"] for member in page]
     response = {"type": "work_lanes.show.ok", "lane": lane, "projection": projection,
-                "events": shown["events"], "updates": shown["updates"], "members": page,
+                "events": shown["events"][-SHOW_EVENT_BOUND:], "events_total": len(shown["events"]),
+                "updates": shown["updates"], "members": page,
                 "members_total": total, "members_next": cursor,
                 "explicit_member_positions": {m["spec_id"]: explicit_positions[m["spec_id"]] for m in page
                                               if m["spec_id"] in explicit_positions},
@@ -340,7 +372,7 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                 "work_index": shown["_work_index"]}
     # Use the actual normal response encoding's conservative ASCII size too:
     # either encoding must fit the transport ceiling, never truncate goals.
-    if len(json.dumps(response).encode("utf-8")) > 4 * 1024 * 1024:
+    if not _all_members and len(json.dumps(response).encode("utf-8")) > 4 * 1024 * 1024:
         raise ValueError("work_lane_show_too_large")
     return response
 
@@ -388,12 +420,17 @@ def presence_index(open_sessions: list[dict[str, Any]]) -> dict[str, dict[str, A
 
 
 def frame_signature(frame: dict[str, Any]) -> str:
+    # Scan, observation and worked-pass clocks stay on the frame; alone they are not a change.
     body = {k: v for k, v in frame.items() if k != "generated_at"}
+    for key in ("snapshot_at", "last_sweep_at"):
+        (body.get("work_index") or {}).pop(key, None)
     for lane in body.get("lanes") or []:
         presence = (lane.get("lead") or {}).get("presence")
         if isinstance(presence, dict):
             presence.pop("last_activity", None)
         for member in lane.get("members") or []:
+            (member.get("observation") or {}).pop("observed_at", None)
+            (member.get("worked") or {}).pop("as_of", None)
             for seat in member.get("seats") or []:
                 seat.pop("last_activity", None)
     return json.dumps(body, sort_keys=True, default=str)
@@ -431,7 +468,14 @@ class WorkLanesInventory:
         self._index_dirty = specs is not None
         self._last_signature: str | None = None
         self._lock = asyncio.Lock()
+        self._force_emit = False
         self._dirty = False
+        self._emit_dirty = False
+        self._input_signature: str | None = None
+        # Reconcile passes started and finished; waiters wait for a pass, not for emit work.
+        self._reconciles_started = 0
+        self._reconciles_done = 0
+        self._reconcile_done = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._periodic: asyncio.Task[None] | None = None
         # Standalone emitters without a file index keep their existing refresh
@@ -443,14 +487,12 @@ class WorkLanesInventory:
         path = getattr(store, "path", None)
         root = getattr(specs, "memory_root", None)
         self.worked = WorkedCache(Path(path).parent if path and path != ":memory:" else None,
-                                  Path(root) / "work" if root else None, changed=self.refresh)
+                                  Path(root) / "work" if root else None, changed=self.request_emit)
 
     async def refresh_for_close(self):
-        """Wait for the existing coalesced inventory drain."""
+        """Wait through the reconcile pass this call requests, not later emit work."""
         self._index_dirty = True
-        self.refresh()
-        if self._task is not None:
-            await asyncio.shield(self._task)
+        await asyncio.shield(self._reconciled(self._request_reconcile()))
         if self.specs is not None and self._index_dirty:
             raise RuntimeError("work_index_refresh_pending")
 
@@ -468,35 +510,97 @@ class WorkLanesInventory:
             self.refresh()
 
     def refresh(self) -> None:
-        """Coalesced, non-blocking: reconcile lead loss then emit if changed.
+        """Coalesced, non-blocking: reconcile lanes from changed inputs, then emit if changed.
 
-        Called on every session-inventory recompute and lane write; one task
-        drains repeated calls so the session hot path never waits on it.
+        Called on lane writes, reports, closes, boot, the watcher and the periodic
+        pass; one task drains repeated calls so no caller waits on it.
         """
         self._dirty = True
+        self._start_drain()
+
+    def request_emit(self) -> None:
+        """Coalesced re-emit with current overlays; runs no reconcile."""
+        self._emit_dirty = True
+        self._start_drain()
+
+    def force_emit(self) -> None:
+        """Send the next frame even if unchanged, for a reply that left out work_lanes."""
+        self._force_emit = True
+        self.request_emit()
+
+    def sessions_changed(self) -> None:
+        """Session inventory changed: reconcile only if a lane input field changed."""
+        if lane_input_signature(self.sessions.list_open()) != self._input_signature:
+            self.refresh()
+        else:
+            self.request_emit()
+
+    def _request_reconcile(self) -> int:
+        """Request a reconcile now; returns the number of the pass that will consume it."""
+        target = self._reconciles_started + 1
+        self.refresh()
+        return target
+
+    async def _reconciled(self, target: int) -> None:
+        """Wait until reconcile pass ``target`` has finished, never for later emit work."""
+        while self._reconciles_done < target and self._task is not None and not self._task.done():
+            self._reconcile_done.clear()
+            # A drain that ends or is cancelled first must not strand the waiter.
+            finished = asyncio.ensure_future(self._reconcile_done.wait())
+            try:
+                await asyncio.wait({finished, self._task}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                finished.cancel()
+
+    def _start_drain(self) -> None:
         if (self._running or self.specs is None) and (self._task is None or self._task.done()):
-            self._task = asyncio.create_task(self._drain())
+            context = copy_context(); context.run(actor_context.set, None)
+            self._task = asyncio.create_task(self._drain(), context=context)
 
     async def _drain(self) -> None:
-        while (self._running or self.specs is None) and self._dirty:
+        while (self._running or self.specs is None) and (self._dirty or self._emit_dirty):
             wait = self._last_pass + self.refresh_min_s - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
                 continue
-            self._dirty = False
+            reconcile, self._dirty, self._emit_dirty = self._dirty, False, False
             self._last_pass = time.monotonic()
+            reconciled = False
             try:
-                await self.reconcile_index()
-                # Complete, settle and reopen lanes from their goals before the
-                # episode alerts and the frame are built from the new state.
-                await self.store.reconcile_lane_lifecycle()
-                await self.store.reconcile_work_lane_episodes(self.episode_sink)
+                if not reconcile:
+                    await self.emit_if_changed()
+                    continue
+                # Recorded before the reads, so a change during this pass reconciles again.
+                self._reconciles_started += 1
+                self._input_signature = lane_input_signature(self.sessions.list_open())
+                try:
+                    await self.reconcile_index()
+                    # Complete, settle and reopen lanes from their goals before the
+                    # episode alerts and the frame are built from the new state.
+                    await self.store.reconcile_lane_lifecycle()
+                    await self.store.reconcile_work_lane_episodes(self.episode_sink)
+                    reconciled = True
+                except Exception:
+                    # The next inventory observation retries rather than skipping as unchanged.
+                    self._input_signature = None
+                    raise
                 if self.worked.needs_refresh():
-                    rows = await self.store.work_lane_rows(include_done=True)
-                    self.worked.refresh({member["spec_id"] for row in rows for member in row.get("_members", [])})
+                    # The census only needs the member spec IDs, not enriched lane
+                    # rows; resolve them once per TTL window (WorkedCache.ttl_s,
+                    # 1800 s default) without decoding observations.
+                    self.worked.refresh(await self.store.work_lane_census_spec_ids())
                 await self.emit_if_changed()
+            except StoreReadBusy:
+                self._emit_dirty = True
+                if reconcile and not reconciled: self._dirty = True
+                log.warning("work lanes refresh busy; retrying")
+                self._last_pass = time.monotonic() + max(0.0, BUSY_RETRY_BACKOFF_S - self.refresh_min_s)
             except Exception:  # noqa: BLE001 - a lane refresh must not break session paths
                 log.exception("work lanes refresh failed")
+            finally:
+                if reconcile:
+                    self._reconciles_done = self._reconciles_started
+                    self._reconcile_done.set()
 
     async def reconcile_index(self, *, force_sweep: bool = False) -> None:
         if self.specs is None:
@@ -553,12 +657,11 @@ class WorkLanesInventory:
                                                       name="work-index-watcher-start")
         async def periodic() -> None:
             while True:
-                # The due timestamp is recorded after the scan. Align the
-                # interval with that drain so the next tick cannot skip it.
-                if self._task is not None:
-                    await asyncio.shield(self._task)
+                # The due timestamp is recorded after the scan. Align the interval
+                # with that reconcile pass so the next tick cannot skip it; emit-only
+                # work on the shared task never holds the deadline back.
+                await asyncio.shield(self._reconciled(self._request_reconcile()))
                 await asyncio.sleep(min(interval_s, self.sweep_interval_s))
-                self.refresh()
         if self._periodic is None:
             self._periodic = asyncio.create_task(periodic())
             self.refresh()
@@ -588,19 +691,15 @@ class WorkLanesInventory:
             log.exception("work lanes question attribution unavailable")
             return None
 
-    async def _source_snapshot(self, *, include_done=False, select_rows=None):
+    async def _source_snapshot(self, *, include_done=False, read=False):
         snapshot = getattr(self.store, "work_lane_snapshot", None)
         if snapshot is not None:
-            return await snapshot(include_done=include_done, select_rows=select_rows)
+            return await snapshot(include_done=include_done, read=read)
         # Compatibility for consumers implementing the older Store protocol.
         return await self.store.work_lane_rows(include_done=include_done), await self.store.work_index_status()
 
-    async def current(self) -> dict[str, Any]:
-        def select_rows(rows):
-            # Match build_frame's state/order/cap before any lazy hue write.
-            ordered = server_order([{**row, "state": lane_state(row)[0]} for row in rows])
-            return [row for row in ordered if row["state"] != "done"][:LANE_FRAME_CAP]
-        rows, work_index = await self._source_snapshot(select_rows=select_rows)
+    async def current(self, *, read=False) -> dict[str, Any]:
+        rows, work_index = await self._source_snapshot(read=read)
         return build_frame(rows, presence_index(self.sessions.list_open()),
                            work_index=work_index,
                            worked_by_spec=self.worked.values,
@@ -617,12 +716,11 @@ class WorkLanesInventory:
                 cursor = (before_updated_at, before_lane_id or "\uffff")
                 ordered = [row for row in ordered if key(row) < cursor]
             return ordered[:limit]
-        rows, work_index = await self._source_snapshot(include_done=include_done, select_rows=select_rows)
+        rows, work_index = await self._source_snapshot(include_done=include_done, read=True)
         lanes = project_lanes(rows, presence_index(self.sessions.list_open()),
                               worked_by_spec=self.worked.values,
                               questions_by_spec=await self.questions_by_spec())
         page = select_rows(lanes)
-        # One lookahead determines continuation without allocating its hue.
         more = sorted(lanes, key=key, reverse=True)
         if before_updated_at:
             cursor = (before_updated_at, before_lane_id or "\uffff")
@@ -635,10 +733,10 @@ class WorkLanesInventory:
 
     async def emit_if_changed(self) -> bool:
         async with self._lock:
-            frame = await self.current()
+            frame = await self.current(read=True)
             signature = frame_signature(json.loads(json.dumps(frame, default=str)))
-            if signature == self._last_signature:
+            if signature == self._last_signature and not self._force_emit:
                 return False
-            self._last_signature = signature
+            self._last_signature, self._force_emit = signature, False
             await self.broadcast(frame)
             return True

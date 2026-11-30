@@ -15,7 +15,6 @@ Stdlib only; runs on any python3 >= 3.9, the prepared venv carries 3.13.
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import json
 import os
@@ -26,13 +25,16 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 import gate_attempts as ga  # noqa: E402
+import import_audit_gate as audit  # noqa: E402
 from instruction_snapshot import ENV_NAME, instruction_snapshot  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -72,9 +74,37 @@ def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
     for key in ("toolchain", "profiles", "capability_sets", "search_path", "locales", "system_path"):
         if not isinstance(config.get(key), (dict, list)):
             problems.append(key)
+    tools = config.get("tools")
+    if not isinstance(tools, dict):
+        problems.append("tools")
+    else:
+        tmux = tools.get("tmux")
+        exact = tmux.get("exact_major_minor") if isinstance(tmux, dict) else None
+        if (not isinstance(exact, dict) or set(exact) != {"darwin", "linux"}
+                or any(not isinstance(v, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", v) for v in exact.values())):
+            problems.append("tools.tmux.exact_major_minor")
+        zsh = tools.get("zsh")
+        minimum = zsh.get("minimum") if isinstance(zsh, dict) else None
+        if not isinstance(minimum, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", minimum):
+            problems.append("tools.zsh.minimum")
+        chrome = tools.get("chrome")
+        major = chrome.get("minimum_major") if isinstance(chrome, dict) else None
+        if type(major) is not int or major <= 0:
+            problems.append("tools.chrome.minimum_major")
+        if tools.get("lsof") != "presence":
+            problems.append("tools.lsof")
+    umask = config.get("umask")
+    if not isinstance(umask, str) or not re.fullmatch(r"0[0-7]{2}", umask):
+        problems.append("umask")
     deadline = config.get("deadline")
     if not isinstance(deadline, dict) or any(not isinstance(deadline.get(k), int) or isinstance(deadline.get(k), bool) or deadline[k] < 0 for k in ("preflight_s", "reserve_s", "slack_s")):
         problems.append("deadline")
+    elif "merge_check_bounds_s" in deadline:
+        bounds = deadline.get("merge_check_bounds_s")
+        if (not isinstance(bounds, dict) or set(bounds) != {"merge_base", "daemon_contract", "coverage"}
+                or any(type(v) is not int or v <= 0 for v in bounds.values())
+                ):
+            problems.append("merge deadline bounds")
     for key in ("reserve_s", "max_tmpdir_bytes", "min_free_mb"):
         if not isinstance(config.get(key), int) or isinstance(config.get(key), bool) or config[key] < 0:
             problems.append(key)
@@ -102,7 +132,7 @@ def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
                 if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
                     problems.append("required_select of " + tname)
                 limits = target.get("tier_timeouts")
-                if limits is not None and (target.get("gate") != "merge" or not isinstance(limits, dict) or set(limits) != {"unit", "smoke"} or any(type(v) is not int or v <= 0 for v in limits.values()) or sum(limits.values()) != target["timeout_s"]):
+                if limits is not None and (target.get("gate") != "merge" or not isinstance(limits, dict) or set(limits) != {"contract", "unit", "smoke"} or any(type(v) is not int or v <= 0 for v in limits.values()) or sum(limits.values()) != target["timeout_s"]):
                     problems.append("tier_timeouts of " + tname)
 
     if problems:
@@ -126,6 +156,11 @@ def _version(run, exe: str, flag: str = "--version", env: Optional[Dict[str, str
     return match.group(1) if out.returncode == 0 and match else None
 
 
+def executable_identity(path: str, version: Optional[str]) -> Dict[str, Any]:
+    real = os.path.realpath(path)
+    return {"path": path, "realpath": real, "version": version, "sha256": file_digest(Path(real))}
+
+
 def candidate_dirs(config: Dict[str, Any], ambient_path: str, system: str) -> List[str]:
     dirs = [d for d in ambient_path.split(os.pathsep) if d.startswith("/")]
     dirs += config["search_path"].get(system, [])
@@ -141,7 +176,6 @@ def find_exe(name: str, dirs: List[str], *, want_major: Optional[str] = None, ru
         path = Path(folder) / name
         if not (path.is_file() and os.access(path, os.X_OK)):
             continue
-        real = os.path.realpath(path)
         version = _version(run, str(path), flag)
         if version is None:
             rejected.append("%s does not report a version" % path)
@@ -149,7 +183,7 @@ def find_exe(name: str, dirs: List[str], *, want_major: Optional[str] = None, ru
         if want_major and not (version == want_major or version.startswith(want_major + ".")):
             rejected.append("%s is %s" % (path, version))
             continue
-        return {"path": str(path), "realpath": real, "version": version, "sha256": file_digest(Path(real))}, rejected
+        return executable_identity(str(path), version), rejected
     return None, rejected
 
 
@@ -184,7 +218,10 @@ def resolve_toolchain(config: Dict[str, Any], needs: List[str], *, ambient_path:
     if "tmux" in needs:
         hit, rejected = find_exe("tmux", dirs, run=run, flag="-V")
         if hit is None:
-            failures.append(fail("toolchain", "no working tmux executable found", "install tmux"))
+            required = config["tools"]["tmux"]["exact_major_minor"][system]
+            failures.append(fail("toolchain", "tmux installed: %s; required: %s.x (exact major.minor)" %
+                                 ("; ".join(rejected) or "missing", required),
+                                 "install the platform tmux version in scripts/gate-env.json"))
         else:
             found["tmux"] = hit
     return found, failures
@@ -218,7 +255,7 @@ def _inside(child: Path, parent: Path) -> bool:
 
 def check_layout(checkout: Path, workspace: Path, evidence: Path, home: Path, tmp: Path, basetemp: Path, max_tmp: int) -> List[Dict[str, str]]:
     failures = []
-    for label, path in (("workspace", workspace), ("evidence", evidence)):
+    for label, path in (("workspace", workspace), ("evidence", evidence), ("TMPDIR", tmp)):
         if _inside(path, checkout):
             failures.append(fail("layout", "%s is inside the source checkout (it would dirty the gate's clean-tree check)" % label, "use a directory outside the checkout"))
     for a_label, a, b_label, b in (("evidence", evidence, "home", home), ("evidence", evidence, "tmp", tmp), ("evidence", evidence, "basetemp", basetemp),
@@ -441,6 +478,79 @@ def check_node_npm(run, toolchain: Dict[str, Any], env: Dict[str, str]) -> List[
     return failures
 
 
+def check_host_tools(run, config, target, env, *, system):
+    """Qualify the binaries reached through the actual child PATH."""
+    rules = config["tools"]
+    probes = []
+    if "tmux" in target.get("needs", []):
+        probes.append(("tmux", "-V", rules["tmux"]["exact_major_minor"][system]))
+    if target.get("capabilities") == "v2_host":
+        probes.append(("zsh", "--version", rules["zsh"]["minimum"]))
+
+    found, failures = {}, []
+    for name, flag, required in probes:
+        path = shutil.which(name, path=env["PATH"])
+        version = _version(run, path, flag, env=env) if path else None
+        pair = tuple(map(int, version.split(".")[:2])) if version else ()
+        wanted = tuple(map(int, required.split(".")))
+        matches = pair == wanted if name == "tmux" else pair >= wanted
+        if matches:
+            found[name] = executable_identity(path, version)
+        else:
+            installed = version or ("unreadable" if path else "missing")
+            requirement = required + " (exact major.minor)" if name == "tmux" else required + " or newer"
+            failures.append(fail("toolchain", "%s installed: %s; required: %s" % (name, installed, requirement),
+                                 "install qualified %s and ensure it resolves on the gate child PATH" % name))
+    if target.get("capabilities") == "v2_host" and not shutil.which("lsof", path=env["PATH"]):
+        failures.append(fail("toolchain", "lsof installed: missing; required: executable on the gate child PATH",
+                             "install lsof and ensure it resolves on the gate child PATH"))
+    return found, failures
+
+
+def check_chrome(run, checkout, env, minimum):
+    # Use the browser harness's own resolver, then bind its selection by absolute
+    # path so every browser consumer launches the binary that was checked.
+    try:
+        probe = run(["node", "-e", "console.log(require('./test/e2e/web_gate').resolveChrome())"],
+                    cwd=str(checkout), env=env, capture_output=True, text=True, timeout=30)
+        selected = probe.stdout.strip() if probe.returncode == 0 else ""
+        path = shutil.which(selected, path=env["PATH"]) if selected else None
+    except (OSError, subprocess.SubprocessError):
+        path = None
+    version = _version(run, path, env=env) if path else None
+    if version and int(version.split(".")[0]) >= minimum:
+        return executable_identity(path, version), []
+    installed = version or ("unreadable" if path else "unavailable through the browser resolver")
+    return None, [fail("toolchain", "Chrome/Chromium installed: %s; required: major %d or newer" % (installed, minimum),
+                       "install a qualified Chrome or Chromium executable visible to the web gate")]
+
+
+def discover_npm_files(run, node_path, checkout: Path, selection: List[str]) -> set[str]:
+    """Ask the shared JS runner which files its normal npm selection will launch."""
+    script = ("const { discover } = require('./scripts/lib/test-runner');"
+              "process.stdout.write(JSON.stringify(discover(process.cwd(), JSON.parse(process.argv[1]))));")
+    argv = [node_path, "-e", script, json.dumps(selection)]
+    try:
+        result = run(argv, cwd=str(checkout), env={}, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SetupFailure([fail("selection", "npm runner file discovery could not run (%s)" % type(exc).__name__,
+                                 "verify Node can load the shared npm runner from this checkout")]) from exc
+    if result.returncode:
+        lines = (result.stderr or result.stdout or "").strip().splitlines()
+        detail = lines[0][:300] if lines else "exit %d" % result.returncode
+        raise SetupFailure([fail("selection", "npm runner file discovery failed: %s" % detail,
+                                 "verify Node can load the shared npm runner from this checkout")])
+    try:
+        files = json.loads(result.stdout)
+    except (TypeError, ValueError) as exc:
+        raise SetupFailure([fail("selection", "npm runner file discovery returned invalid JSON",
+                                 "verify the shared npm runner discovery result")]) from exc
+    if not isinstance(files, list) or any(not isinstance(file, str) for file in files):
+        raise SetupFailure([fail("selection", "npm runner file discovery returned an invalid file list",
+                                 "verify the shared npm runner discovery result")])
+    return {os.path.normpath(file) for file in files}
+
+
 def check_scratch(evidence: Path, home: Path, tmp: Path, min_free_mb: int, timeout_s: int, reserve_s: int) -> List[Dict[str, str]]:
     failures = []
     for label, path in (("evidence", evidence), ("home", home), ("tmp", tmp)):
@@ -458,9 +568,9 @@ def check_scratch(evidence: Path, home: Path, tmp: Path, min_free_mb: int, timeo
     return failures
 
 
-def run_preflight_script(run, script: Path, env: Dict[str, str]) -> List[Dict[str, str]]:
+def run_preflight_script(run, script: Path, env: Dict[str, str], *, loopback: bool = True) -> List[Dict[str, str]]:
     try:
-        out = run(["/bin/bash", str(script)], capture_output=True, text=True, timeout=60, env=env)
+        out = run(["/bin/bash", str(script), *([] if loopback else ["--host-only"])], capture_output=True, text=True, timeout=45, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return [fail("preflight", "%s could not run (%s)" % (script.name, type(exc).__name__))]
     if out.returncode:
@@ -476,15 +586,10 @@ def validate_selection(target: Dict[str, Any], select: List[str], checkout: Path
     if not select:
         if target.get("quarantine_defaults"):
             try:
-                from admission_inputs import load_quarantine
+                from quarantine_list import load_quarantine
                 data = load_quarantine(checkout)
-                tests = data["nonblocking_tests"]
-                if (data["version"] != 1 or not isinstance(tests, list)
-                        or any(not isinstance(t, str) or not t or "::" not in t for t in tests)
-                        or len(set(tests)) != len(tests)):
-                    raise ValueError("invalid quarantine inventory")
-                select = sorted({t.removeprefix("daemon::").split("::", 1)[0]
-                                 for t in tests if t.startswith(("tests/", "daemon::tests/"))})
+                select = sorted({row['id'].removeprefix('daemon::').split('::', 1)[0]
+                                 for row in data['nonblocking_tests'] if row['id'].startswith('daemon::tests/')})
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise SetupFailure([fail("selection", "quarantine inventory unavailable: %s" % exc, "")]) from exc
             if not select:
@@ -541,16 +646,29 @@ def junit_counts(path: Path) -> Optional[Dict[str, int]]:
 def classify_run_gate(evidence_json: Path, returncode: int, timed_out: bool, cancelled: bool) -> Tuple[str, Optional[Dict[str, str]], Dict[str, Any]]:
     """Fold run_gate evidence. Reads the runner's own `primary_outcome` (falling back to `reason` for
     older runners) and keeps its reporting/cleanup facts as secondaries instead of erasing them."""
-    if cancelled:
-        return "cancelled", {"stage": "subject", "code": "cancelled"}, {}
-    if timed_out:
-        return "timeout_unclassified", {"stage": "subject", "code": "wall_deadline"}, {}
+    interrupted = ("cancelled", {"stage": "subject", "code": "cancelled"}, {}) if cancelled else (
+        "timeout_unclassified", {"stage": "subject", "code": "wall_deadline"}, {})
     try:
         data = json.loads(evidence_json.read_text("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid gate evidence")
     except (OSError, ValueError):
-        return "harness_failure", {"stage": "subject", "code": "no_gate_evidence"}, {}
+        return interrupted if timed_out or cancelled else ("harness_failure", {"stage": "subject", "code": "no_gate_evidence"}, {})
+    if timed_out or cancelled:
+        source = data.get("source") or {}
+        try:
+            root = Path(data["repo_root"])
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=10).strip()
+            status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=root, text=True, timeout=10)
+            if (not data.get("blocking_frozen") or not data.get("finished") or not data.get("tiers")
+                    or sha != data.get("sha") or sha != source.get("sha_before") or sha != source.get("sha_after")
+                    or status or status != source.get("status_after") or status != source.get("status_before")):
+                raise ValueError("unverified frozen verdict")
+            returncode = 0 if data.get("passed") else 1
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+            return interrupted
     tiers = data.get("tiers", [])
-    secondary: Dict[str, Any] = {}
+    secondary: Dict[str, Any] = {"advisory": "interrupted" if cancelled else "timed_out"} if timed_out or cancelled else {}
     reporting = sorted({r for t in tiers for r in (t.get("secondary_outcomes") or [])})
     if reporting:
         secondary["reporting"] = reporting
@@ -569,17 +687,19 @@ def classify_run_gate(evidence_json: Path, returncode: int, timed_out: bool, can
         return "cancelled", ff, secondary
     if reason == "deadline_envelope_exceeded":
         return "setup_failure", ff, secondary
-    if reason in ("ambient_tmux", "tmux_missing", "preflight_failed", "dirty_worktree", "invalid_soak_tier") or reason.startswith("manifest_error"):
+    if reason in ("ambient_tmux", "tmux_missing", "preflight_failed", "dirty_worktree", "live_daemon_host_needs_window", "invalid_soak_tier", "invalid_basetemp", "quarantine_invalid") or reason.startswith("manifest_error"):
         return "setup_failure", ff, secondary
     if reason == "timeout":
         return "timeout_unclassified", ff, secondary
     if kind == "subject_signal":
         return "harness_failure", ff, secondary  # killed by a signal the runner did not send
     if reason == "test_failures":
-        return ("product_failure" if counts.get("failures") else "unknown"), ff, secondary
-    if reason == 'quarantine_advisory_incomplete':
-        return 'incomplete', ff, secondary
-    if reason in ("missing_junit", "invalid_junit", "no_tests_collected", "source_changed_during_gate", "soak_skipped", "evidence_incomplete", "usage_manifest_invalid", "usage_manifest_timeout"):
+        return ("product_failure" if counts.get("failures") or counts.get("errors") else "unknown"), ff, secondary
+    if reason == "coverage_loss":
+        return "product_failure", ff, secondary
+    if reason == "coverage_inconclusive":
+        return "harness_failure", ff, secondary
+    if reason in ("missing_junit", "invalid_junit", "no_tests_collected", "source_changed_during_gate", "contract_skipped", "soak_skipped", "evidence_incomplete", "usage_manifest_invalid", "usage_manifest_timeout"):
         return "harness_failure", ff, secondary
     return "unknown", ff, secondary
 
@@ -601,20 +721,26 @@ def classify_pytest(junit: Path, returncode: int, timed_out: bool, cancelled: bo
     return "unknown", {"stage": "subject", "code": "errors_without_assertions"}, {"counts": counts}
 
 
-def classify_admission_pytest(junit: Path, final: Path, returncode: int, timed_out: bool, cancelled: bool):
-    outcome, failure, secondary = classify_pytest(junit, returncode, timed_out, cancelled)
-    if timed_out or cancelled:
-        return outcome, failure, secondary
+def classify_quarantine_pytest(junit: Path, final: Path, returncode: int, timed_out: bool, cancelled: bool):
     try:
-        complete = json.loads(final.read_text()).get('complete') is True
-    except (OSError, ValueError, AttributeError):
-        complete = False
-    if not complete:
-        secondary['admission'] = 'incomplete'
-        if outcome == 'product_failure':
+        witness = json.loads(final.read_text())
+        root = Path(witness['repo_root'])
+        source = {'sha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True, timeout=10).strip(),
+                  'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=root, text=True, timeout=10).strip())}
+        if (witness.get('complete') is not True or ((cancelled or timed_out) and source['dirty']) or source != witness['source_before'] or source != witness['source_after']
+                or str(junit.resolve()) != witness['junit'] or hashlib.sha256(junit.read_bytes()).hexdigest() != witness['junit_sha256']):
+            raise ValueError('unverified blocking witness')
+        outcome, failure, secondary = classify_pytest(junit, witness['blocking_returncode'], False, False)
+        if cancelled or timed_out:
+            secondary['advisory'] = 'interrupted' if cancelled else 'timed_out'
+        elif returncode != witness['blocking_returncode']:
+            return 'harness_failure', {'stage': 'subject', 'code': 'blocking_returncode_mismatch'}, secondary
+        return outcome, failure, secondary
+    except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+        outcome, failure, secondary = classify_pytest(junit, returncode, timed_out, cancelled)
+        if outcome == 'product_failure' or timed_out or cancelled:
             return outcome, failure, secondary
-        return 'incomplete', {'stage': 'subject', 'code': 'admission_incomplete'}, secondary
-    return outcome, failure, secondary
+        return 'harness_failure', {'stage': 'subject', 'code': 'blocking_witness_invalid'}, secondary
 
 
 def classify_npm(summary: Path, returncode: int, timed_out: bool, cancelled: bool) -> Tuple[str, Optional[Dict[str, str]], Dict[str, Any]]:
@@ -631,26 +757,18 @@ def classify_npm(summary: Path, returncode: int, timed_out: bool, cancelled: boo
     unclean = [r["file"] for r in rows if (r.get("cleanup") or {}).get("status") not in (None, "clean", "not_started")]
     if unclean:
         secondary["cleanup"] = "failed"
-    if any(r.get('reason') in ('advisory_incomplete', 'advisory_cleanup_incomplete') for r in rows):
-        secondary['advisory'] = 'incomplete'
-        if any(r.get('status') == 'fail' and (r.get('execution') or {}).get('exitCode') not in (None, 0) for r in rows):
-            return 'product_failure', {'stage': 'subject', 'code': 'test_failures'}, secondary
-        if unclean:
-            return 'cleanup_failure', {'stage': 'subject', 'code': 'advisory_cleanup_incomplete'}, secondary
-        return 'incomplete', {'stage': 'subject', 'code': 'advisory_incomplete'}, secondary
-    if 'admission_inventory_unavailable' in data.get('runner_errors', []):
-        secondary['admission'] = 'incomplete'
-        if any(r.get('status') == 'fail' and (r.get('execution') or {}).get('exitCode') not in (None, 0) for r in rows):
-            return 'product_failure', {'stage': 'subject', 'code': 'test_failures'}, secondary
-        if (any(error != 'admission_inventory_unavailable' for error in data.get('runner_errors', []))
-                or data.get('directory_cleanup_errors') or unclean):
-            return 'harness_failure', {'stage': 'subject', 'code': 'runner_errors'}, secondary
-        return 'incomplete', {'stage': 'subject', 'code': 'admission_incomplete'}, secondary
     if data.get("runner_errors") or data.get("directory_cleanup_errors"):
         return "harness_failure", {"stage": "subject", "code": "runner_errors"}, secondary
     if any(r.get("status") == "timeout" for r in rows):
         return "timeout_unclassified", {"stage": "subject", "code": "file_timeout"}, secondary
-    if any(r.get("status") == "fail" for r in rows):
+    failed_rows = [r for r in rows if r.get("status") == "fail"]
+    incomplete = [r["file"] for r in failed_rows if r.get("reason") == "node_completion_incomplete"]
+    if incomplete:
+        secondary["incomplete_files"] = incomplete
+        secondary["observed_assertions"] = [fact for row in failed_rows for fact in row.get("failures", [])]
+        if len(incomplete) == len(failed_rows):
+            return "harness_failure", {"stage": "subject", "code": "node_completion_incomplete"}, secondary
+    if failed_rows:
         return ("cleanup_failure" if unclean and all((r.get("execution") or {}).get("exitCode") == 0 for r in rows if r.get("status") == "fail") else "product_failure"), \
             {"stage": "subject", "code": "test_failures"}, secondary
     if data.get("exit_code") == 0 and returncode == 0:
@@ -669,6 +787,9 @@ def classify_web(summary: Path, returncode: int, timed_out: bool) -> Tuple[str, 
     failed = next((p for p in phases if p.get("returncode") != 0), None)
     if not failed and returncode == 0 and len(phases) == 2:
         return "pass", None, {"phases": len(phases)}
+    if failed and failed.get("failed_scenarios"):
+        return "product_failure", {"stage": "subject", "code": "test_failures"}, {
+            key: failed[key] for key in ("scenarios_passed", "scenarios_failed", "failed_scenarios") if key in failed}
     # A nonzero browser exit without assertion evidence is not a product assertion.
     return "harness_failure", {"stage": "subject", "code": "web_gate_failed"}, {"phases": phases}
 
@@ -776,6 +897,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--evidence-dir", type=Path)
     parser.add_argument("--target")
     parser.add_argument("--select", action="append", default=[], help="run only: test files/nodes; required for pytest targets (never defaults to the full suite)")
+    parser.add_argument("--changed-tests", action="store_true")
+    witness = parser.add_mutually_exclusive_group()
+    witness.add_argument("--witness", action="store_true")
+    witness.add_argument("--witness-report-only", action="store_true")
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--pass-env", action="append", default=[], metavar="NAME")
@@ -794,9 +919,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     workspace = args.workspace.resolve()
     checkout = args.checkout.resolve()
     attempt_id = ga.new_attempt_id()
-    tmp_root = (args.tmp_root or Path("/tmp/ge-%d" % os.getuid())).resolve()
+    default_tmp_root = Path("/tmp/ge-%d" % os.getuid()).resolve()
+    tmp_root = (args.tmp_root or default_tmp_root).resolve()
     evidence = (args.evidence_dir or workspace / "evidence" / attempt_id).resolve()
-    requested_evidence = evidence
+    requested_workspace, requested_tmp_root, requested_evidence = workspace, tmp_root, evidence
+    warnings = []
+
+    def warn_default(option, requested, effective):
+        warnings.append({"option": option, "requested": requested, "effective": effective})
+        print("[gate-env] warning: %s requested %s; using %s" % (option, requested, effective), flush=True)
+
     try:
         max_tmp = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["max_tmpdir_bytes"]
         if type(max_tmp) is not int or max_tmp <= 0:
@@ -807,8 +939,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if check_layout(checkout, workspace, evidence, home, tmp, basetemp, max_tmp):
         short = attempt_id[:8]
         workspace = Path("/tmp/gw-%d-%s" % (os.getuid(), short)).resolve()
-        tmp_root = Path("/tmp/ge-%d" % os.getuid()).resolve()
-        evidence = Path("/tmp/gv-%d-%s" % (os.getuid(), short)).resolve()
+        tmp_root = default_tmp_root
+        evidence = Path(tempfile.mkdtemp(prefix="gv-", dir="/tmp")).resolve()
         home, tmp, basetemp = scratch_paths(workspace, tmp_root, attempt_id)
         print("[gate-env] using owned temporary workspace and evidence: %s %s" % (workspace, evidence), flush=True)
     if args.attempt_manifest and (_inside(args.attempt_manifest.resolve(), checkout) or
@@ -819,11 +951,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         evidence.mkdir(parents=True, exist_ok=True)
     except OSError:
         prior_evidence = evidence
-        evidence = Path("/tmp/gv-%d-%s" % (os.getuid(), attempt_id[:8])).resolve()
-        evidence.mkdir(parents=True, exist_ok=True)
+        evidence = Path(tempfile.mkdtemp(prefix="gv-", dir="/tmp")).resolve()
         if args.attempt_manifest and _inside(args.attempt_manifest.resolve(), prior_evidence):
             args.attempt_manifest = evidence / "attempt-manifest.json"
         print("[gate-env] using temporary evidence directory: %s" % evidence, flush=True)
+
+    for option, requested, effective in (("--workspace", requested_workspace, workspace),
+                                         ("--tmp-root", requested_tmp_root, tmp_root),
+                                         ("--evidence-dir", requested_evidence, evidence)):
+        if requested != effective:
+            warn_default(option, str(requested), str(effective))
 
     missing_identity = [n for n, v in (("spec", args.spec), ("series", args.series), ("purpose", args.purpose)) if not v]
     identity = {
@@ -856,12 +993,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     target: Optional[Dict[str, Any]] = None
     resolved_selection: Optional[List[str]] = None
     instruction_input = None
+    scratch_allocated = False
+    witness_prepared = None
     try:
         if args.history_complete and (missing_identity or args.prior_attempt):
             raise SetupFailure([fail("identity_args", "--history-complete requires full identity and no prior attempt")])
         if args.command == "run" and not args.target:
             raise SetupFailure([fail("identity_args", "run needs --target")])
         config = load_config(CONFIG_PATH)
+        child_umask = int(config["umask"], 8)
+        run_child = partial(subprocess.run, umask=child_umask)
         profile = config["profiles"].get(args.profile)
         if profile is None:
             raise SetupFailure([fail("config", "unknown profile %r" % args.profile, "choose one of %s" % sorted(config["profiles"]))])
@@ -889,20 +1030,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         timeout_s = args.timeout_seconds if args.timeout_seconds is not None else target["timeout_s"]
         if timeout_s <= 0:
             timeout_s = target["timeout_s"]
-            print("[gate-env] using default timeout: %d seconds" % timeout_s, flush=True)
         elif timeout_s > target["max_timeout_s"]:
             timeout_s = target["max_timeout_s"]
-            print("[gate-env] timeout clamped to %d seconds" % timeout_s, flush=True)
+        if args.timeout_seconds is not None and timeout_s != args.timeout_seconds:
+            warn_default("--timeout-seconds", args.timeout_seconds, timeout_s)
         selection = validate_selection(target, args.select, checkout) if target["kind"] != "prepare" else []
         resolved_selection = list(selection)  # retained even when setup fails before prepared
         # This explicitly selected integration file boots the same fixture as web-gate.
         # Reuse its declared prerequisites before preparing the exact child context.
-        selected_files = {str(Path(file).relative_to(checkout))
-                          for pattern in selection for file in glob.glob(str(checkout / pattern), recursive=True)} if target["kind"] == "npm_test" else set()
+        selected_files = set()
+        if target["kind"] == "npm_test":
+            node_tools, tool_failures = resolve_toolchain(config, ["node"])
+            if tool_failures:
+                raise SetupFailure(tool_failures)
+            selected_files = discover_npm_files(run_child, node_tools["node"]["path"], checkout, selection)
         interrupt_selected = "test/e2e/web_gate_interrupt.test.js" in selected_files
         web_selected = bool(selected_files & {
             "test/e2e/web_gate_interrupt.test.js", "test/e2e/web_wrap_paste_gate.test.js",
             "test/e2e/web_wrap_paste_served.test.js"})
+        browser_needed = args.target == "web-gate" or web_selected or bool(selected_files & {
+            "test/e2e/console_capture.test.js", "test/e2e/viewport_live.test.js", "test/e2e/web_gate.js"})
         if web_selected:
             web = profile["targets"]["web-gate"]
             target = dict(target, npm_build=web["npm_build"], test_file_timeout_ms=web["timeout_s"] * 1000)
@@ -921,10 +1068,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             except ValueError as exc:
                 raise SetupFailure([fail("dependencies", str(exc), "supply the frozen read-only CLI instruction snapshot")]) from exc
 
-        failures: List[Dict[str, str]] = []
+        failures = check_layout(checkout, workspace, evidence, home, tmp, basetemp, config["max_tmpdir_bytes"])
+        if failures:
+            raise SetupFailure(failures)
+        scratch_allocated = True
         for d in (home, basetemp, tmp, tmp_root):
             d.mkdir(parents=True, exist_ok=True)
-        failures += check_layout(checkout, workspace, evidence, home, tmp, basetemp, config["max_tmpdir_bytes"])
         toolchain, tool_fail = resolve_toolchain(config, target.get("needs", []))
         failures += tool_fail
         locale_name, locale_fail = pick_locale(config)
@@ -934,23 +1083,40 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise SetupFailure(failures)  # nothing below is safe without a toolchain/layout
 
         prepared_dir = workspace / "prepared" / prepared_key(config, args.profile, profile, toolchain, checkout, bool(target.get("npm_ci")))
+        witness_enabled = args.witness or args.witness_report_only
+        if witness_enabled:
+            prepared_dir = prepared_dir.with_name(prepared_dir.name + "-audit-" + attempt_id)
+            witness_prepared = prepared_dir
+        elif any((prepared_dir / "venv" / "lib").glob("python*/site-packages/" + audit.HOOK)):
+            raise SetupFailure([fail("cache", "non-witness venv contains an import observer")])
         env = build_env(config, profile, target, checkout=checkout, toolchain=toolchain, venv=None, home=home, tmp=tmp, locale_name=locale_name,
                         evidence=evidence, attempt_id=attempt_id, pass_env=pass_env, ambient=dict(os.environ))
+        system = "darwin" if sys.platform == "darwin" else "linux"
+        runner_preflight = target.get("kind") == "run_gate"
+        if runner_preflight:
+            env["V2_PYTHON_BIN"] = toolchain["python"]["path"]
+            failures += run_preflight_script(run_child, checkout / "services/chat-stream-v2/tools/gate_preflight.sh", env,
+                                             loopback=target.get("gate") in ("contract", "merge", "smoke", "soak"))
+            if failures:
+                raise SetupFailure(failures)
+        _, failures = check_host_tools(run_child, config, target, env, system=system)
+        if failures:
+            raise SetupFailure(failures)
         log = lambda m: print("[gate-env] " + m, flush=True)  # noqa: E731
         log("Python bytecode writes disabled for disposable fixtures")
         venv = None
         dep_info: Dict[str, Any] = {}
         if "python" in target.get("needs", []):
-            venv, dep_info, f = ensure_python_env(subprocess.run, config, profile, toolchain, checkout, prepared_dir, env, args.rebuild, log)
+            venv, dep_info, f = ensure_python_env(run_child, config, profile, toolchain, checkout, prepared_dir, env, args.rebuild, log)
             failures += f
         npm_info: Dict[str, Any] = {}
         if target.get("npm_ci") and not failures:
-            npm_info, f = ensure_npm_env(subprocess.run, checkout, prepared_dir, env, profile, args.rebuild, log)
+            npm_info, f = ensure_npm_env(run_child, checkout, prepared_dir, env, profile, args.rebuild, log)
             failures += f
         if failures:
             raise SetupFailure(failures)
         for build in target.get("npm_build", []):
-            out = subprocess.run(["npm", "run", build], cwd=str(checkout), env=env, capture_output=True, text=True, timeout=300)
+            out = run_child(["npm", "run", build], cwd=str(checkout), env=env, capture_output=True, text=True, timeout=300)
             build_log = evidence / ("build-%s.log" % build.replace(":", "-"))
             build_log.write_text(out.stdout + out.stderr)
             if out.returncode:
@@ -958,15 +1124,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         env = build_env(config, profile, target, checkout=checkout, toolchain=toolchain, venv=venv, home=home, tmp=tmp, locale_name=locale_name,
                         evidence=evidence, attempt_id=attempt_id, pass_env=pass_env, ambient=dict(os.environ))
+        if runner_preflight:
+            env["PENTACLE_GATE_PREFLIGHT_DONE"] = str(os.getpid())
         service_dir = checkout / profile["service_dir"]
         # Preflight from the child's own context; every independent fault in one pass.
         failures += check_scratch(evidence, home, tmp, config["min_free_mb"], timeout_s, config["reserve_s"])
-        failures += check_node_npm(subprocess.run, toolchain, env)
+        failures += check_node_npm(run_child, toolchain, env)
+        verified_tools, tool_fail = check_host_tools(run_child, config, target, env, system=system)
+        failures += tool_fail
+        toolchain.update(verified_tools)
+        if browser_needed:
+            chrome, tool_fail = check_chrome(run_child, checkout, env, config["tools"]["chrome"]["minimum_major"])
+            failures += tool_fail
+            if chrome:
+                toolchain["chrome"] = chrome
+                env["PENTACLE_CHROME"] = chrome["path"]
         if venv is not None:
-            failures += check_dependencies(subprocess.run, venv / "bin" / "python", env, [checkout / r for r in profile["python_requirements"]])
+            failures += check_dependencies(run_child, venv / "bin" / "python", env, [checkout / r for r in profile["python_requirements"]])
             caps = config["capability_sets"].get(target.get("capabilities") or "", [])
+            if runner_preflight:
+                caps = [name for name in caps if name in ("lsof descriptor readable", "environment: isolated Python dependencies")]
             if caps and not failures:
-                unavailable = check_capabilities(subprocess.run, venv / "bin" / "python", env, service_dir / "tests", caps)
+                unavailable = check_capabilities(run_child, venv / "bin" / "python", env, service_dir / "tests", caps)
                 if target.get("strict_capabilities", True):
                     failures += unavailable
                 else:
@@ -974,14 +1153,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         log("capability unavailable: " + item["detail"])
         if target.get("process_listing"):
             # Node's runner currently needs process listing to reap its owned groups.
-            failures += check_process_listing(subprocess.run, env)
+            failures += check_process_listing(run_child, env)
         if args.command == "run" and (args.target == "web-gate" or web_selected):
             # Optional npm dependencies can be silently dropped by a successful install.
             # Probe from the exact checkout on both fresh and reused preparations.
             terminal_failure = None
             try:
-                probe = subprocess.run(["node", "-e", "require('node-pty')"],
-                                       cwd=str(checkout), env=env, capture_output=True, text=True, timeout=10)
+                probe = run_child(["node", "-e", "require('node-pty')"],
+                                  cwd=str(checkout), env=env, capture_output=True, text=True, timeout=10)
                 if probe.returncode:
                     terminal_failure = "node-pty is unavailable: " + probe.stderr[-400:]
             except (OSError, subprocess.TimeoutExpired) as exc:
@@ -993,18 +1172,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not npm_info.get("reused") and "ci_output_tail" in npm_info:
                     state["extra"]["npm"] = {"ci_output_tail": npm_info["ci_output_tail"]}
                 failures.append(fail("dependencies", terminal_failure))
-        if args.command == "run" and web_selected:
-            probe = subprocess.run(["node", "-e", "require('./test/e2e/web_gate').resolveChrome()"],
-                                   cwd=str(checkout), env=env, capture_output=True, text=True, timeout=30)
-            if probe.returncode or not (checkout / "renderer/dist/web/web.html").is_file():
-                failures.append(fail("dependencies", "selected web integration needs Chrome and the web build: " + probe.stderr[-400:]))
-        if target.get("preflight_script") and not failures:
-            failures += run_preflight_script(subprocess.run, checkout / target["preflight_script"], env)
+        if web_selected and not (checkout / "renderer/dist/web/web.html").is_file():
+            failures.append(fail("dependencies", "selected web integration needs the web build"))
+        if target.get("preflight_script") and not runner_preflight and not failures:
+            failures += run_preflight_script(run_child, checkout / target["preflight_script"], env)
         if failures:
             raise SetupFailure(failures)
         writer.emit("prepared", toolchain={k: {"version": v["version"], "sha256": v["sha256"], "realpath": v["realpath"]} for k, v in toolchain.items()},
                     locale=locale_name, dependency=dep_info, npm=npm_info, prepared_key=prepared_dir.name,
-                    effective_selection=selection,
+                    effective_selection=selection, umask=config["umask"],
+                    **({"warnings": warnings} if warnings else {}),
                     **({"passed_environment": {ENV_NAME: instruction_input}} if instruction_input else {}),
                     env_names=sorted(env), capabilities_checked=config["capability_sets"].get(target.get("capabilities") or "", []))
         log("preflight ok")
@@ -1013,14 +1190,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             state.update(outcome="pass", first_failure=None)
         else:
             command, results = build_command(config, target, venv, checkout, service_dir, evidence, basetemp, selection, timeout_s, env,
+                                             **({"changed_tests": True} if args.changed_tests else {}),
                                              **({"shard_index": args.shard_index, "shard_count": args.shard_count}
                                                 if args.shard_index is not None else {}))
             if target["kind"] == "pytest_files":  # establish ownership before claiming a subject start
                 owner = OwnedProcesses(service_dir, basetemp / ".owned.json")
                 env[OwnedProcesses.ENV] = str(owner.path)
+            original_command = command
+            audit_errors = []
+            audit_evidence = evidence / "import-audit"
+            trace_file = evidence / "import-audit.trace"
+            if witness_enabled:
+                try:
+                    if venv is None:
+                        raise ValueError("target has no Python venv")
+                    audit_names = audit.mapping(checkout)
+                    audit.install(venv, audit_evidence, audit_names)
+                    (evidence / "import-audit-map.json").write_text(json.dumps(sorted(audit_names)) + "\n")
+                    if sys.platform.startswith("linux"):
+                        tracer = shutil.which("strace")
+                        if not tracer:
+                            raise ValueError("strace is unavailable")
+                        command = [tracer, *audit.TRACE_OPTIONS, "-o", str(trace_file), *command]
+                except (OSError, ValueError, KeyError) as exc:
+                    audit_errors.append("observer setup: " + str(exc))
+                    if args.witness:
+                        raise SetupFailure([fail("witness", audit_errors[-1])]) from exc
             writer.emit("subject_started", command_kind=target["kind"], argv_digest=ga.digest_of(command), timeout_s=timeout_s)
             t_start = time.monotonic()
-            proc = subprocess.Popen(command, cwd=str(results["cwd"]), env=env, start_new_session=True)
+            try:
+                proc = subprocess.Popen(command, cwd=str(results["cwd"]), env=env, start_new_session=True, umask=child_umask)
+            except OSError as exc:
+                if not args.witness_report_only or command == original_command:
+                    raise
+                audit_errors.append("observer launch: " + type(exc).__name__)
+                proc = subprocess.Popen(original_command, cwd=str(results["cwd"]), env=env, start_new_session=True, umask=child_umask)
             timed_out = False
             try:
                 proc.wait(timeout=results.get("wall_s", timeout_s + config["reserve_s"]))
@@ -1036,6 +1240,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             outcome, ff, more = results["classify"](proc.returncode, timed_out)
             state.update(outcome=outcome, first_failure=ff)
             state["secondary"].update(more)
+            if witness_enabled:
+                try:
+                    if audit_evidence.exists():
+                        audit_errors.extend(audit.verdict(audit_evidence))
+                        if sys.platform.startswith("linux"):
+                            audit_errors.extend(audit.trace_verdict(trace_file, audit_evidence, venv, tmp, checkout))
+                    else:
+                        audit_errors.append("missing observer evidence")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    audit_errors.append("observer verdict: " + str(exc))
+                result = {"mode": "census" if sys.platform.startswith("linux") else "pth-only",
+                          "status": "fail" if audit_errors else "pass", "errors": audit_errors}
+                (evidence / "import-audit-verdict.json").write_text(json.dumps(result, indent=2) + "\n")
+                state["secondary"]["import_audit"] = result
+                summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                if summary:
+                    try:
+                        with open(summary, "a", encoding="utf-8") as stream:
+                            stream.write("Import witness (%s): **%s** (%d findings).\n" %
+                                         (result["mode"], result["status"], len(audit_errors)))
+                    except OSError as exc:
+                        state["secondary"]["import_audit_summary"] = type(exc).__name__
+                if audit_errors and args.witness and outcome == "pass":
+                    state.update(outcome="product_failure", first_failure={"stage": "subject", "code": "import_witness"})
             state["extra"] = {"subject_elapsed_s": round(time.monotonic() - t_start, 3), "returncode": proc.returncode}
             if outcome == "pass" and state["secondary"].get("cleanup") == "failed":
                 state["outcome"] = "cleanup_failure"
@@ -1044,9 +1272,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         state.update(outcome="setup_failure", first_failure={"stage": "setup", "code": exc.failures[0]["code"]},
                      extra=dict(state["extra"], failures=exc.failures))
     except Cancelled:
-        if proc is not None and proc.poll() is None:
-            stop_group(proc)
         state.update(outcome="cancelled", first_failure={"stage": "subject" if proc else "setup", "code": "cancelled"})
+        if proc is not None:
+            if proc.poll() is None or group_alive(proc.pid):
+                stop_group(proc)
+            if group_alive(proc.pid):
+                state["secondary"]["cleanup"] = "failed"
+            if target["kind"] == "run_gate" or target.get("quarantine_suite"):
+                outcome, failure, more = results["classify"](proc.returncode, False, cancelled=True)
+                state.update(outcome=outcome, first_failure=failure)
+                state["secondary"].update(more)
+            state["evidence"] = evidence_refs(evidence / "gate")
     except BaseException as exc:  # a crash still leaves a terminal receipt when it can
         if proc is not None and proc.poll() is None:
             stop_group(proc)
@@ -1065,17 +1301,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             retention_reasons.append("subject_cleanup_failed")
         try:
             manifest = basetemp / ".owned.json"
-            if manifest.is_symlink() or manifest.exists():
+            if scratch_allocated and (manifest.is_symlink() or manifest.exists()):
                 retention_reasons.append("owner_manifest_unresolved")
                 unresolved_paths.append(str(manifest))
-            if target and target.get("kind") == "run_gate":
-                tiers = ("unit", "smoke") if target.get("gate") == "merge" else (target.get("gate"),)
+            if scratch_allocated and target and target.get("kind") == "run_gate":
+                tiers = ("contract", "unit", "smoke") if target.get("gate") == "merge" else (target.get("gate"),)
                 for tier in tiers:
-                    if tier in ("unit", "smoke", "soak"):
-                        tier_root = basetemp / tier
-                        if tier_root.is_symlink() or tier_root.exists():
-                            retention_reasons.append("tier_root_unresolved:" + tier)
-                            unresolved_paths.append(str(tier_root))
+                    if tier in ("contract", "unit", "smoke", "soak"):
+                        for directory in (tier, tier + "-advisory"):
+                            tier_root = basetemp / directory
+                            if tier_root.is_symlink() or tier_root.exists():
+                                retention_reasons.append("tier_root_unresolved:" + directory)
+                                unresolved_paths.append(str(tier_root))
         except OSError as exc:
             retention_reasons.append("scratch_observation_failed:" + type(exc).__name__)
         if retention_reasons:
@@ -1083,7 +1320,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             state["secondary"]["retained_scratch"] = {
                 "paths": [str(run_dir), str(tmp)], "reasons": retention_reasons,
                 "unresolved_paths": unresolved_paths}
-        else:
+        elif scratch_allocated:
             # Delete owned HOME/basetemp/TMPDIR only after verified cleanup.
             # Evidence and the prepared cache stay in their existing locations.
             for d in (run_dir, tmp):
@@ -1093,6 +1330,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     pass
                 except OSError:
                     state["secondary"]["cleanup"] = "failed"
+        if witness_prepared is not None and state["secondary"].get("cleanup") != "failed":
+            shutil.rmtree(witness_prepared, ignore_errors=True)
         if state["secondary"].get("cleanup") == "failed" and state["outcome"] == "pass":
             state["outcome"] = "cleanup_failure"
         if instruction_input is not None:
@@ -1107,6 +1346,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 writer.emit("terminal", outcome=state["outcome"], first_failure=state["first_failure"], secondary=state["secondary"],
                             evidence=state["evidence"], detail=state["extra"], stage=writer._state,
+                            **({"warnings": warnings} if warnings else {}),
                             **({"effective_selection": resolved_selection} if resolved_selection is not None else {}))
             except ga.AttemptError as exc:
                 print("[gate-env] could not write terminal receipt: %s" % exc, file=sys.stderr)
@@ -1133,12 +1373,12 @@ def profile_root(service_dir: Path, checkout: Path) -> str:
 
 def build_command(config: Dict[str, Any], target: Dict[str, Any], venv: Optional[Path], checkout: Path, service_dir: Path, evidence: Path, basetemp: Path,
                   selection: List[str], timeout_s: int, env: Dict[str, str], *, shard_index: Optional[int] = None,
-                  shard_count: Optional[int] = None) -> Tuple[List[str], Dict[str, Any]]:
+                  shard_count: Optional[int] = None, changed_tests: bool = False) -> Tuple[List[str], Dict[str, Any]]:
     gate_dir = evidence / "gate"
     gate_dir.mkdir(parents=True, exist_ok=True)
     kind = target["kind"]
     if kind == "run_gate":
-        tiers = 2 if target["gate"] == "merge" else 1
+        tiers = 3 if target["gate"] == "merge" else 1
         limits = target.get("tier_timeouts")
         tier_s = max(1, timeout_s // tiers)
         runner = service_dir / "tools" / "run_gate.py"
@@ -1151,25 +1391,29 @@ def build_command(config: Dict[str, Any], target: Dict[str, Any], venv: Optional
         wall_s = timeout_s + config["reserve_s"]
         if "--deadline-seconds" in runner.read_text("utf-8"):  # runner owns the finite envelope when it supports one
             budget = config["deadline"]
-            preflights = 1 if target["gate"] in ("smoke", "merge") else 0
+            preflights = 1
             # The runner measures the envelope from its own start, so launch/git-status time eats a bare sum: keep a start margin.
             deadline_s = (sum(limits.values()) if limits else tier_s * tiers) + budget["preflight_s"] * preflights + budget["reserve_s"] + budget["slack_s"]
+            if target["gate"] == "merge":
+                deadline_s += sum(budget.get("merge_check_bounds_s", {}).values())
             command += ["--deadline-seconds", str(deadline_s), "--deadline-reserve-seconds", str(budget["reserve_s"])]
             wall_s = deadline_s + budget["slack_s"]
+        if changed_tests:
+            command += ["--changed-tests"]
         if shard_index is not None:
             command += ["--shard-index", str(shard_index), "--shard-count", str(shard_count)]
         out = gate_dir / ("v2-%s-evidence.json" % target["gate"])
-        return command, {"cwd": checkout, "wall_s": wall_s, "classify": lambda rc, to: classify_run_gate(out, rc, to, False)}
+        return command, {"cwd": checkout, "wall_s": wall_s, "classify": lambda rc, to, cancelled=False: classify_run_gate(out, rc, to, cancelled)}
     if kind == "pytest_files":
         junit = gate_dir / "pytest.junit.xml"
-        if target.get("admission_suite"):
-            command = [str(venv / "bin" / "python"), str(checkout / "scripts/admission_pytest.py"),
-                       "--root", str(checkout), "--suite", target["admission_suite"], "--junit", str(junit),
-                       "--basetemp", str(basetemp / "pytest"), "--manifest", str(gate_dir / "admission.json"),
+        if target.get("quarantine_suite"):
+            command = [str(venv / "bin" / "python"), str(checkout / "scripts/quarantine_pytest.py"),
+                       "--root", str(checkout), "--suite", target["quarantine_suite"], "--junit", str(junit),
+                       "--basetemp", str(basetemp / "pytest"), "--manifest", str(gate_dir / "quarantine.json"),
                        *(["--strict-capabilities"] if target.get("strict_capabilities", True) else []),
                        "--", *selection]
             return command, {"cwd": checkout / target.get("select", {}).get("root", profile_root(service_dir, checkout)),
-                             "classify": lambda rc, to: classify_admission_pytest(junit, gate_dir / "admission.json.final", rc, to, False)}
+                             "classify": lambda rc, to, cancelled=False: classify_quarantine_pytest(junit, gate_dir / "quarantine.json.final", rc, to, cancelled)}
         command = [str(venv / "bin" / "python"), "-m", "pytest", *selection, "-q", "-rs",
                    *(["--strict-capabilities"] if target.get("strict_capabilities", True) else []),
                    "--junitxml=%s" % junit, "--basetemp", str(basetemp / "pytest")]

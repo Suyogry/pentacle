@@ -218,8 +218,38 @@ def _rejected_line(violations: object, fallback: str) -> str:
 
 
 class AgentOrchArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse includes the rejected token/value in many errors. Account
+        # arguments can contain host/account identifiers, paths or secrets, so
+        # use a constant message once an account command has been resolved.
+        if self.prog.endswith(" account") or getattr(self, "_account_parse_selected", False):
+            sys.stderr.write(f"{self.prog}: invalid account command input\n")
+            self.exit(2)
+        super().error(message)
+
+    def parse_known_args(self, args: list[str] | None = None, namespace: argparse.Namespace | None = None):
+        # A selected account subparser marks its root. This lets the root's
+        # leftover-argument error use safe formatting without guessing from
+        # token text or requiring a valid account action.
+        if self.prog.endswith(" account"):
+            root = getattr(self, "_account_root_parser", None)
+            if root is not None:
+                root._account_parse_selected = True
+        return super().parse_known_args(args, namespace)
+
     def parse_args(self, args: list[str] | None = None, namespace: argparse.Namespace | None = None) -> argparse.Namespace:
-        parsed = super().parse_args(args, namespace)
+        account_parser = None
+        for action in self._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                account_parser = action.choices.get("account")
+                break
+        self._account_parse_selected = False
+        if account_parser is not None:
+            account_parser._account_root_parser = self
+        try:
+            parsed = super().parse_args(args, namespace)
+        finally:
+            self._account_parse_selected = False
         if getattr(parsed, "command", None) == "report" and getattr(parsed, "terminate", False) and parsed.status == "progress":
             self.error("report: --terminate is incompatible with --status=progress")
         if getattr(parsed, "command", None) == "await":
@@ -1103,6 +1133,9 @@ def _derive_default_idempotency_key(
         "lane_id": payload.get("lane_id"),
         "provision_only": payload.get("provision_only", False),
     }
+    if payload.get("provider") == "codex" and payload.get("resume_session_id"):
+        canonical["resume_session_id"] = payload["resume_session_id"]
+        canonical["account"] = payload.get("account")
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
@@ -1191,10 +1224,9 @@ def spawn(args: argparse.Namespace) -> int:
     if resume_session_id is not None:
         # Resume reopens the original session's identity from the daemon's
         # fetched row; it cannot also re-lineage the stream, so --parent /
-        # --handoff are rejected client-side, and only claude supports
-        # `--resume`.
-        if args.provider != "claude":
-            print("agent-orch spawn: validation failed: --resume requires --provider claude", file=sys.stderr)
+        # --handoff are rejected client-side.
+        if args.provider not in {"claude", "codex"}:
+            print("agent-orch spawn: validation failed: --resume requires --provider claude or codex", file=sys.stderr)
             return 2
         if handoff or args.parent is not None:
             print("agent-orch spawn: validation failed: --resume is incompatible with --handoff/--parent", file=sys.stderr)
@@ -1776,6 +1808,8 @@ def tell(args: argparse.Namespace) -> int:
         "text": args.text,
         "ttl_seconds": ttl_seconds,
     }
+    if getattr(args, "advisor_rule_message_id", None) is not None:
+        request["advisor_rule_message_id"] = args.advisor_rule_message_id
     if getattr(args, "urgent", False):
         request["urgent"] = True
     if getattr(args, "sanitize", False):
@@ -3401,7 +3435,7 @@ def role_set(args: argparse.Namespace) -> int:
             role_set_once(
                 config, stream_id, role,
                 baseline_content=baseline_content,
-                timeout=float(getattr(args, "timeout", 30.0) or 30.0),
+                timeout=float(getattr(args, "timeout", 90.0) or 90.0),
             )
         )
     except TimeoutError:
@@ -3705,6 +3739,13 @@ def _resolve_self_terminate(config, self_stream_id: str) -> dict[str, object]:
     )
 
 
+_CLOSE_SAVED_NOTICE = "Close saved. The daemon closes this seat when the current turn ends."
+
+
+def _close_intent_saved(response: dict[str, Any]) -> bool:
+    return response.get("type") == "close.deferred" and response.get("intent_saved") is True
+
+
 def close(args: argparse.Namespace) -> int:
     """Close (delete) a chat_streamd session by connecting directly to the daemon.
 
@@ -3779,6 +3820,9 @@ def close(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"agent-orch close: connection dropped after request may have been sent: {exc}", file=sys.stderr)
         return 65
+    if _close_intent_saved(response):
+        print(_CLOSE_SAVED_NOTICE)
+        return 0
     _print_response(response)
     return 0 if response.get("type") in {"close.ok", "close.already_closed"} else 1
 
@@ -4568,6 +4612,9 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
     import contextlib
     import io
     from .file_delivery import run
+    dashboard_link = getattr(args, "dashboard_link", None)
+    command = "send-design-link" if dashboard_link else "send-image"
+    request_id = getattr(args, "request_id", None) if dashboard_link else None
     explicit = (getattr(args, "to", None) or os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID", "")).strip()
     bound = False
     bound_composite = ""
@@ -4578,14 +4625,14 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
     except ServiceCredentialUnavailable:
         raise
     except Exception:  # noqa: BLE001 - never echo transport text
-        print("agent-orch send-image: cannot read the assistant binding; nothing was sent", file=sys.stderr)
+        print(f"agent-orch {command}: cannot read the assistant binding; nothing was sent", file=sys.stderr)
         return 1
     if isinstance(binding, dict) and binding.get("type") == "assistant.binding.ok":
         bound = bool(caller) and binding.get("stream_id") == caller
         bound_composite = str(binding.get("composite_stream_id") or "").strip()
     target = explicit or (bound_composite if bound else "")
     if bound and not target:
-        print("agent-orch send-image: this seat is the bound front desk but no assistant composite "
+        print(f"agent-orch {command}: this seat is the bound front desk but no assistant composite "
               "could be resolved; nothing was sent", file=sys.stderr)
         return 1
     if not target:
@@ -4596,8 +4643,9 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
         note_type=getattr(args, "note_type", None), ref=getattr(args, "ref", None),
         why=getattr(args, "why", None), caption=caption, timeout=timeout,
         dispatch_id=None, reply_to_message_id=None, reply_to_question_id=None,
-        evidence_refs_json=None, publish_kind=None, request_id=None,
-        upload_request_id=None, response_state=None,
+        dashboard_link=dashboard_link, expected_image_sha=getattr(args, "expected_image_sha", None),
+        evidence_refs_json=None, publish_kind=None, request_id=request_id,
+        upload_request_id=request_id, response_state=None,
     )
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
@@ -4609,14 +4657,17 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
     except ValueError:
         result = {}
     if rc == 0 and result.get("type") == "assistant.publish.ok":
-        print(json.dumps({**result, "ok": True, "source_path": str(path), "destination": publish_args.to}, indent=2))
+        receipt = {**result, "ok": True, "destination": publish_args.to}
+        if dashboard_link is None:
+            receipt["source_path"] = str(path)
+        print(json.dumps(receipt, indent=2))
         return 0
     code = result.get("error_code")
     if not bound and code not in _SEND_IMAGE_BOUND_PUBLISHER_CODES:
         # Not the bound publisher (or the composite is not reachable from this
         # seat): keep the pre-existing own-conversation behaviour, but say so.
         print(
-            f"agent-orch send-image: could not publish to {publish_args.to} "
+            f"agent-orch {command}: could not publish to {publish_args.to} "
             f"({code or 'publish_failed'}); posting to this seat's own conversation only",
             file=sys.stderr,
         )
@@ -4625,7 +4676,7 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
     if code in {"assistant_publish_note_type_required", "assistant_publish_ref_required",
                 "assistant_publish_reason_required"}:
         print(
-            "agent-orch send-image: the front desk publishes to the operator chat and needs "
+            f"agent-orch {command}: the front desk publishes to the operator chat and needs "
             "--note-type {result,problem,reminder,relay,started,change,other} and --ref "
             "{message|lane|report|wake|tell|owed}:<id> (--why with other)",
             file=sys.stderr,
@@ -4634,46 +4685,111 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
     return rc or 1
 
 
+
+def _resolve_design_preview(project: str, design: str, view: str | None):
+    # The release .pth points _shared at app/services, as in a source checkout.
+    script = Path(_shared.__file__).resolve().parents[2] / "scripts/design-library.cjs"
+    argv = ["node", str(script), "link-preview", "--project", project, "--design", design]
+    if view is not None:
+        argv.extend(("--view", view))
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Cannot read the Design library on this host") from exc
+    if result.returncode:
+        reason = result.stderr.strip()
+        # Known library refusals are useful. Keep machine paths and process diagnostics local.
+        if reason in {
+            "No verified current revision for this Design project on this host",
+            "Design board was not found", "Design board has no screen",
+            "Design screen was not found on this board", "Design screen has no recorded PNG",
+            "Recorded PNG exceeds the attachment limit",
+        }:
+            raise ValueError(reason)
+        raise ValueError("Cannot read the Design library on this host")
+    preview = json.loads(result.stdout)
+    return Path(preview["path"]), preview["sha256"], preview["dashboard_link"]
+
+
+def send_design_link(args: argparse.Namespace) -> int:
+    target = (args.project, args.design) if args.view is None else (args.project, args.design, args.view)
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", part) for part in target):
+        print("agent-orch send-design-link: invalid Design project, board or screen ID", file=sys.stderr)
+        return 2
+    if args.request_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", args.request_id):
+        print("agent-orch send-design-link: invalid request ID", file=sys.stderr)
+        return 2
+    try:
+        path, expected_sha, link = _resolve_design_preview(args.project, args.design, args.view)
+    except ValueError as exc:
+        print(f"agent-orch send-design-link: {exc}", file=sys.stderr)
+        return 2
+    return _send_local_image(argparse.Namespace(
+        **{**vars(args), "path": path, "dashboard_link": link, "expected_image_sha": expected_sha,
+           "request_id": "send-design-link:" + (args.request_id or str(uuid.uuid4()))},
+    ))
+
+
 def send_image(args: argparse.Namespace) -> int:
     """Attach a local PNG/JPEG to your OWN conversation so the operator sees the
     real image in Pentacle chat (mobile + desktop), openable in the viewer.
 
     Exit codes: 0 delivered, 1 send error, 2 bad input, 66 not authorized."""
+    return _send_local_image(args)
+
+
+def _send_local_image(args: argparse.Namespace) -> int:
+    dashboard_link = getattr(args, "dashboard_link", None)
+    command = "send-design-link" if dashboard_link else "send-image"
     from_stream_id = getattr(args, "from_stream_id", None) or env_stream_id()
     if not from_stream_id:
         print(
-            "agent-orch send-image: cannot determine your stream id; run inside a "
+            f"agent-orch {command}: cannot determine your stream id; run inside a "
             "seat (AGENT_ORCH_STREAM_ID) or pass --from-stream-id",
             file=sys.stderr,
         )
         return 2
     path = Path(args.path).expanduser()
     try:
-        data = path.read_bytes()
+        if dashboard_link:
+            from .file_delivery import bounded_read
+
+            data = bounded_read(path, SEND_IMAGE_MAX_BYTES)
+        else:
+            data = path.read_bytes()
     except FileNotFoundError:
-        print(f"agent-orch send-image: file not found: {path}", file=sys.stderr)
+        if dashboard_link:
+            print("agent-orch send-design-link: recorded PNG became unavailable", file=sys.stderr)
+            return 2
+        print(f"agent-orch {command}: file not found: {path}", file=sys.stderr)
         return 2
-    except OSError as exc:
-        print(f"agent-orch send-image: cannot read {path}: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        if dashboard_link:
+            print("agent-orch send-design-link: recorded PNG became unavailable", file=sys.stderr)
+            return 2
+        print(f"agent-orch {command}: cannot read {path}: {exc}", file=sys.stderr)
         return 2
     if not data:
-        print("agent-orch send-image: file is empty", file=sys.stderr)
+        print(f"agent-orch {command}: file is empty", file=sys.stderr)
         return 2
     mime = _detect_image_mime(data)
     if mime is None:
         print(
-            "agent-orch send-image: unsupported image type (only PNG and JPEG are accepted)",
+            f"agent-orch {command}: unsupported image type (only PNG and JPEG are accepted)",
             file=sys.stderr,
         )
         return 2
     if len(data) > SEND_IMAGE_MAX_BYTES:
         print(
-            f"agent-orch send-image: image is {len(data)} bytes; the limit is "
+            f"agent-orch {command}: image is {len(data)} bytes; the limit is "
             f"{SEND_IMAGE_MAX_BYTES} bytes",
             file=sys.stderr,
         )
         return 2
     source_sha = hashlib.sha256(data).hexdigest()
+    if dashboard_link and (mime != "image/png" or source_sha != args.expected_image_sha):
+        print("agent-orch send-design-link: recorded PNG failed verification", file=sys.stderr)
+        return 2
     caption = (getattr(args, "caption", "") or "").strip()
     timeout = float(args.timeout)
     config = load_config()
@@ -4685,11 +4801,11 @@ def send_image(args: argparse.Namespace) -> int:
     except ServiceCredentialUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - surface a stable transport error
-        print(f"agent-orch send-image: blob upload failed: {exc}", file=sys.stderr)
+        print(f"agent-orch {command}: blob upload failed: {exc}", file=sys.stderr)
         return 1
     if upload.get("type") != "upload_blob.ok":
         print(
-            f"agent-orch send-image: blob upload failed: "
+            f"agent-orch {command}: blob upload failed: "
             f"{upload.get('error_code') or upload.get('type')}",
             file=sys.stderr,
         )
@@ -4702,15 +4818,20 @@ def send_image(args: argparse.Namespace) -> int:
         "attachments": [{"key": blob_sha, "mime": mime, "bytes": len(data)}],
         "caption": caption,
     }
+    if dashboard_link:
+        if blob_sha != source_sha:
+            print("agent-orch send-design-link: blob receipt did not match the recorded PNG", file=sys.stderr)
+            return 1
+        payload.update(dashboard_link=dashboard_link, request_id=args.request_id)
     try:
         response = asyncio.run(send_image_once(config, payload, timeout=timeout))
     except PermissionError as exc:
-        print(f"agent-orch send-image: not authorized: {exc}", file=sys.stderr)
+        print(f"agent-orch {command}: not authorized: {exc}", file=sys.stderr)
         return 66
     except ServiceCredentialUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - stable transport error surface
-        print(f"agent-orch send-image: {exc}", file=sys.stderr)
+        print(f"agent-orch {command}: {exc}", file=sys.stderr)
         return 1
     if response.get("type") == "send_image.ok":
         # `event_id` is the durable transcript row — the retrievable delivery
@@ -4723,7 +4844,7 @@ def send_image(args: argparse.Namespace) -> int:
                 "blob_sha": blob_sha,
                 "content_kind": response.get("content_kind"),
                 "duplicate": response.get("duplicate", False),
-                "source_path": str(path),
+                **({"source_path": str(path)} if dashboard_link is None else {}),
                 "source_sha256": source_sha,
                 "bytes": len(data),
             },
@@ -5018,6 +5139,9 @@ def report(args: argparse.Namespace) -> int:
             except Exception as exc:
                 print(f"agent-orch report: terminate close failed: {exc}", file=sys.stderr)
                 return 5
+            if _close_intent_saved(close_response):
+                print(_CLOSE_SAVED_NOTICE, file=sys.stderr)
+                return 0
             if close_response.get("type") != "close.ok":
                 print(
                     f"agent-orch report: terminate close failed: {close_response.get('error') or close_response.get('error_code') or close_response.get('type')}",
@@ -5494,11 +5618,17 @@ def watch_wake(args: argparse.Namespace) -> int:
     return _coordination_request(args, payload)
 
 
+def _usage_account_selector(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("expected a non-empty account selector")
+    return value
+
+
 def usage(args: argparse.Namespace) -> int:
     """Read one host's current Claude/Codex account-period usage (/usage limits)."""
     from agent_orch import usage_readback
 
-    if getattr(args, "account", None):
+    if getattr(args, "account", None) is not None:
         from . import account_cli
         return account_cli.usage(args)
 
@@ -5641,10 +5771,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         metavar="SESSION_ID",
         help=(
-            "Relaunch a dead/closed claude session by its session_id via "
-            "`claude --resume`, reusing the original stream_id so the SAME "
-            "dashboard row reopens and the existing transcript is continued. "
-            "Requires --provider claude; mutually exclusive with --handoff/--parent."
+            "Reopen a closed Codex seat or a dead/closed Claude seat by native session UUID, "
+            "continuing its transcript on the original stream. Codex requires the retained "
+            "account binding. Use --top-level from a parent seat. Incompatible with --handoff/--parent."
         ),
     )
     spawn_parser.add_argument(
@@ -5964,6 +6093,27 @@ def build_parser() -> argparse.ArgumentParser:
     send_image_parser.add_argument("--timeout", type=float, default=30.0)
     send_image_parser.set_defaults(func=send_image)
 
+    design_link_parser = subparsers.add_parser(
+        "send-design-link",
+        help="Post a Design preview from the host that has the local Design library.",
+        description=("Post the verified current revision's recorded PNG to your own chat. "
+                     "Run on the Design library host with Node available. The bound front desk publishes "
+                     "to its assistant chat using the same note type and reference as send-image."),
+    )
+    design_link_parser.add_argument("project", help="Design project ID.")
+    design_link_parser.add_argument("design", help="Design board ID.")
+    design_link_parser.add_argument("view", nargs="?", help="Screen ID. Defaults to the first board screen for the preview.")
+    design_link_parser.add_argument("--caption", default="", help="Optional plain caption.")
+    design_link_parser.add_argument("--request-id", help="Reuse this ID when resuming the same send.")
+    design_link_parser.add_argument("--from-stream-id", help="Caller stream ID (defaults to your seat).")
+    design_link_parser.add_argument("--to", help="Front desk assistant composite.")
+    design_link_parser.add_argument("--note-type", choices=NOTE_TYPES, help="Front desk publication note type.")
+    design_link_parser.add_argument("--ref", type=_publication_ref, help="Front desk publication reference.")
+    design_link_parser.add_argument("--why", help="Front desk reason with --note-type other.")
+    design_link_parser.add_argument("--timeout", type=float, default=30.0)
+    design_link_parser.set_defaults(func=send_design_link)
+
+
     send_receipt_parser = subparsers.add_parser(
         "send-receipt", help="read one durable latest receipt for a sent request",
     )
@@ -5990,6 +6140,8 @@ def build_parser() -> argparse.ArgumentParser:
     tell_parser.add_argument("--from", dest="from_stream_id")
     tell_parser.add_argument("--ttl", type=_ttl_arg, default=300)
     tell_parser.add_argument("--tell-id")
+    tell_parser.add_argument("--advisor-rule-message-id",
+                             help="full canonical operator input ID for an exact forward to the retained advisor")
     tell_parser.add_argument(
         "--urgent",
         action="store_true",
@@ -6341,7 +6493,7 @@ def build_parser() -> argparse.ArgumentParser:
     role_set_parser = role_sub.add_parser("set")
     role_set_parser.add_argument("stream_id")
     role_set_parser.add_argument("role")
-    role_set_parser.add_argument("--timeout", type=float, default=30.0)
+    role_set_parser.add_argument("--timeout", type=float, default=90.0)
     role_set_parser.set_defaults(func=role_set)
     role_get_parser = role_sub.add_parser("get")
     role_get_parser.add_argument("stream_id")
@@ -6602,7 +6754,7 @@ def build_parser() -> argparse.ArgumentParser:
     close_mode.add_argument(
         "--defer-if-working",
         action="store_true",
-        help="Persist an idempotent close intent when the target is still working.",
+        help="Defer while the target is working. The daemon remembers and retries a verified self-close.",
     )
     close_parser.add_argument(
         "--from-stream-id",
@@ -6854,7 +7006,10 @@ def build_parser() -> argparse.ArgumentParser:
                     "`agent-orch usage rollup --help` for the per-spec/project rollup and calibration",
     )
     usage_parser.add_argument("--host", help="host name from machines.json")
-    usage_parser.add_argument("--account", help="read the immutable account registry and coherent pool observations")
+    usage_parser.add_argument(
+        "--account", type=_usage_account_selector,
+        help="read the immutable account registry and coherent pool observations",
+    )
     usage_parser.add_argument(
         "--unplaced", action="store_true",
         help="list refused/unplaced satellite usage and held-span losses from the daemon DB "

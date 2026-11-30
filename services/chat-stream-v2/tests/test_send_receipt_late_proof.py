@@ -6,7 +6,9 @@ import sqlite3
 
 import pytest
 
+import receipt_proof
 from server import Server
+from main import assemble_server
 from store import SESSION_EVENT_TAIL_DDL, Store
 from test_send_receipts import TARGET, _VisibleSessions
 
@@ -70,7 +72,7 @@ class _RecordingComms:
 
 
 async def read_receipt(store, key, proof, comms=None):
-    server = Server(store=store, sessions=_VisibleSessions(), comms=comms)
+    server = assemble_server(store=store, sessions=_VisibleSessions(), comms=comms)
     msg = {"type": "send.receipt.get", "to_stream_id": TARGET, "request_id": key}
     if proof is not None:
         msg["original_request"] = proof
@@ -101,6 +103,50 @@ def test_late_provider_proof_promotes_without_resending(tmp_path, archive_only):
             assert count == 2
         finally:
             store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_hot_proof_payload_read_keeps_lifecycle_bound(tmp_path, monkeypatch, over_limit):
+    monkeypatch.setattr(receipt_proof, "HOT_ROW_LIMIT", 3)
+
+    async def run():
+        store, key, proof = await setup_receipt(tmp_path)
+        claim = receipt_proof.epoch(CLAIM)
+        payload_timestamps = []
+
+        def seed_and_count(conn):
+            conn.execute("UPDATE session_event_tail SET recorded_at=?", (claim,))
+            conn.executemany(
+                "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,recorded_at) "
+                "VALUES(?,?,?,?,?)",
+                [(TARGET, BIRTH, f"before-claim-{i}", "malformed json", claim - 1)
+                 for i in range(2 + over_limit)],
+            )
+            conn.commit()
+            original = conn.row_factory
+
+            def counting_factory(cursor, row):
+                names = [column[0] for column in cursor.description]
+                if "event_json" in names and "recorded_at" in names:
+                    payload_timestamps.append(row[names.index("recorded_at")])
+                return original(cursor, row)
+
+            conn.row_factory = counting_factory
+            return original
+
+        try:
+            await add_proof(store, key)
+            original = await store.submit(seed_and_count)
+            try:
+                row = await read_receipt(store, key, proof)
+            finally:
+                await store.submit(lambda conn: setattr(conn, "row_factory", original))
+            assert row["state"] == ("accepted" if over_limit else "landed")
+            assert payload_timestamps == ([] if over_limit else [claim])
+        finally:
+            store.stop()
+
     asyncio.run(run())
 
 
@@ -376,7 +422,7 @@ def test_plain_read_and_valid_proof_preserve_access_guard(tmp_path, monkeypatch)
     async def run():
         store, key, proof = await setup_receipt(tmp_path)
         try:
-            server = Server(store=store, sessions=_VisibleSessions())
+            server = assemble_server(store=store, sessions=_VisibleSessions())
             calls = []
             async def forbidden(*args, **kwargs):
                 calls.append(True)
@@ -411,6 +457,62 @@ def test_qa_precedence_checks_lifecycle_birth(tmp_path):
             await store.submit(change_birth)
             assert (await store.get_send_receipt(TARGET, key))["state"] == "accepted"
             assert (await read_receipt(store, key, proof))["state"] == "accepted"
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def _copy_to_archive(tmp_path, row):
+    with sqlite3.connect(tmp_path / "sessions_archive.db") as c:
+        c.execute(SESSION_EVENT_TAIL_DDL)
+        c.execute("INSERT INTO session_event_tail (" + ",".join(row) + ") VALUES (" +
+                  ",".join("?" for _ in row) + ")", tuple(row.values()))
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_empty_identity_event_in_both_stores_is_one_match(copies, tmp_path):
+    """Retention copies before it deletes: one physical event may be in both files."""
+    async def run():
+        store, key, proof = await setup_receipt(tmp_path)
+        try:
+            event = {"kind": "USER", "provider": "claude", "stream_id": TARGET, "text": BODY,
+                     "timestamp": EVENT_TIME, "request_id": key, "receipt_id": "synthetic-receipt"}
+            await store.append_session_event(TARGET, event, identity=None, limit=100)
+            row = await store.submit(lambda c: dict(c.execute("SELECT * FROM session_event_tail").fetchone()))
+            assert row["identity"] is None
+            if copies == 2:
+                _copy_to_archive(tmp_path, row)
+            assert (await read_receipt(store, key, proof))["state"] == "landed"
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("difference", ["event_id", "payload"])
+def test_empty_identity_different_events_stay_ambiguous(difference, tmp_path):
+    async def run():
+        store, key, proof = await setup_receipt(tmp_path)
+        try:
+            event = {"kind": "USER", "provider": "claude", "stream_id": TARGET, "text": BODY,
+                     "timestamp": EVENT_TIME, "request_id": key, "receipt_id": "synthetic-receipt"}
+            await store.append_session_event(TARGET, event, identity=None, limit=100)
+            row = await store.submit(lambda c: dict(c.execute("SELECT * FROM session_event_tail").fetchone()))
+            other = dict(row)
+            if difference == "event_id":
+                other["event_id"] += 100
+                other["event_key"] += "-other"
+            else:
+                other["event_json"] = json.dumps({**event, "attachment_count": 0})
+            _copy_to_archive(tmp_path, other)
+            receipt = await read_receipt(store, key, proof)
+            assert receipt["state"] == "accepted"
+            rows = [{**row, "proof_store": "hot"}, {**other, "proof_store": "archive"}]
+            stored = await store.submit(lambda c: dict(c.execute(
+                "SELECT * FROM v2_send_receipts WHERE request_id=?", (key,)).fetchone()))
+            claim = receipt_proof.epoch(CLAIM)
+            digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
+            assert receipt_proof.decide(rows, stored, BIRTH, claim, digest) == (
+                False, "ambiguous_identities")
         finally:
             store.stop()
     asyncio.run(run())

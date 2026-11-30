@@ -16,6 +16,7 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import ASSISTANT_ALIAS, Server
+from main import assemble_server
 from sessions import Sessions, VerbError
 from test_send_semantics import FakeTmux, HOST, _new_comms
 
@@ -64,7 +65,7 @@ class _Harness:
         await self.composite.load_binding()
         await self.composite.ensure_projection()
         await self.sessions.refresh()
-        self.server = Server(store=self.store, sessions=self.sessions, comms=self.comms, local_host=HOST)
+        self.server = assemble_server(store=self.store, sessions=self.sessions, comms=self.comms, local_host=HOST)
         self.server.assistant_composites = {ALIAS: self.composite}
         self.server.assistant_composite = self.composite
         if front_desk:
@@ -708,7 +709,10 @@ def test_alias_send_preserves_payload_fields_into_ordinary_send(tmp_path):
                            ("meta", {"example": True}), ("msg_id", 101), ("text", BODY),
                            ("from_stream_id", SENDER)):
             assert physical[key] == value, key
-        assert [key for key in physical if key.startswith("_")] == ["_auth_context", "_assistant_alias_binding"]
+        # The server-derived account ingress route marker of the ordinary send route.
+        assert [key for key in physical if key.startswith("_")] == [
+            "_auth_context", "_assistant_alias_binding", "_account_ingress_route"]
+        assert physical["_account_ingress_route"] is True
         assert physical["_assistant_alias_binding"]["stream_id"] == SEAT_A
         assert physical["_auth_context"]["operator_authenticated"] is False
     _run(tmp_path, body)

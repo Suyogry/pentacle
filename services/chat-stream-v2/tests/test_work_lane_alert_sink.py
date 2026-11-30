@@ -14,8 +14,10 @@ import time
 import pytest
 
 from alerts import Alerts
+from helpers.error_alert_clock import advance_error_alert_clock
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from test_work_lane_episodes import member, seed_observations, episodes
 from test_work_lanes import synthetic_epic
 from _shared.work_goals import goal_id
@@ -47,7 +49,7 @@ def inventory(s):
 @asynccontextmanager
 async def subject(root, *, configured=True):
     async with fixture(root, host="fixture") as (notify, queue, comms, provider, sessions, store):
-        server = Server(store=store, sessions=sessions, comms=comms, local_host="fixture")
+        server = assemble_server(store=store, sessions=sessions, comms=comms, local_host="fixture")
         server.notify = notify
         # Blob handlers are unrelated to this journey; no upload is performed.
         server.blobs = SimpleNamespace()
@@ -281,10 +283,12 @@ async def test_clear_then_recur_uses_new_fact_and_digest(tmp_path, monkeypatch, 
         await s.queue.drain_once()
         await seed_observations(s.store, [member("in_progress")])
         await drain(s)
+        advance_error_alert_clock(s.queue)
         await s.queue.drain_once()
         assert len(s.provider.pastes) == 1
         await seed_observations(s.store, [lane_member(kind)])
         await drain(s)
+        advance_error_alert_clock(s.queue)
         await s.queue.drain_once()
         assert len(s.provider.pastes) == 2
         rows = await episodes(s.store)

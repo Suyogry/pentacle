@@ -9,7 +9,9 @@ import pytest
 import websockets
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 
 
@@ -22,8 +24,8 @@ def test_early_hello_and_broadcast_wait_for_complete_bootstrap():
             await store.open_session("local", "seeded", provider="codex")
             token = "synthetic-bootstrap-seat"
             await store.grant_stream_token("local", "seeded", hashlib.sha256(token.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION)
-            sessions = Sessions(store, local_host="local")
-            server = Server(port=0, store=store, sessions=sessions, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
+            server = assemble_server(port=0, store=store, sessions=sessions, local_host="local")
             # Also runs against the pre-fix server: its handler ignores this gate.
             server.bootstrap_ready = asyncio.Event()
             server.inventory_ready.clear()
@@ -94,7 +96,7 @@ def test_pending_bootstrap_cleanup(ending):
             raise StopAsyncIteration
 
     async def run():
-        server = Server(port=0)
+        server = assemble_server(port=0)
         server.bootstrap_ready = asyncio.Event()
         if ending == "shutdown":
             port = await server.bind()

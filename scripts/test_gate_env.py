@@ -11,7 +11,10 @@ import importlib.util
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +28,9 @@ sys.path.insert(0, str(HERE / "lib"))
 _spec = importlib.util.spec_from_file_location("gate_env", HERE / "gate_env.py")
 ge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ge)
+_web_spec = importlib.util.spec_from_file_location('gate_web', HERE / 'gate_web.py')
+gw = importlib.util.module_from_spec(_web_spec)
+_web_spec.loader.exec_module(gw)
 ga = ge.ga
 REAL_CONFIG = json.loads((HERE / "gate-env.json").read_text())
 
@@ -154,6 +160,7 @@ class ConfigFailsClosed(Tmp):
         workers = {name: target["unit_workers"] for name, target in config["profiles"]["pentacle"]["targets"].items()
                    if "unit_workers" in target}
         self.assertGreaterEqual(workers["v2-unit"], 2)
+        self.assertEqual(workers.pop("v2-contract"), 2)
         self.assertTrue(all(value == workers["v2-unit"] for value in workers.values()))
         shard = config["profiles"]["pentacle"]["targets"]["v2-unit-ci-shard"]
         self.assertEqual((shard['gate'], shard['shardable'], shard.get('unit_workers', 1)), ('unit', True, 1))
@@ -184,6 +191,11 @@ class ConfigFailsClosed(Tmp):
             "invalid required selection": lambda c: c["profiles"]["pentacle"]["targets"]["v2-pytest"].update(required_select="tests/test_x.py"),
             "no targets": lambda c: c["profiles"]["pentacle"].update(targets={}),
             "deadline budget": lambda c: c["deadline"].update(slack_s=-1),
+            "tmux platform pins": lambda c: c["tools"]["tmux"].update(exact_major_minor={"darwin": "3.7"}),
+            "zsh minimum": lambda c: c["tools"]["zsh"].update(minimum=5.9),
+            "lsof rule": lambda c: c["tools"].update(lsof="optional"),
+            "browser minimum": lambda c: c["tools"]["chrome"].update(minimum_major=True),
+            "umask": lambda c: c.update(umask="099"),
         }
         for label, mutate in bad.items():
             with self.subTest(label), self.assertRaises(ge.SetupFailure):
@@ -520,14 +532,35 @@ class PreparedCache(Tmp):
 
 
 class Classification(Tmp):
-    def test_incomplete_admission_preserves_product_failure(self):
-        summary = self.tmp / 'npm.json'
-        summary.write_text(json.dumps({'runner_errors': ['admission_inventory_unavailable'],
-            'directory_cleanup_errors': [], 'files': [{'file': 'test/a.test.js', 'status': 'fail',
-                                                       'execution': {'exitCode': 1}, 'cleanup': {'status': 'clean'}}]}))
-        outcome, _, secondary = ge.classify_npm(summary, 1, False, False)
-        self.assertEqual(outcome, 'product_failure')
-        self.assertEqual(secondary['admission'], 'incomplete')
+    def test_web_scenario_verdict_read(self):
+        self.assertEqual(gw.read_scenario_results(None), {})
+        verdict = self.tmp / 'run/web_gate/verdict.json'
+        verdict.parent.mkdir(parents=True)
+        verdict.write_text('{')
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        verdict.write_text('[]')
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        verdict.unlink()
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        results = {'scenarios_passed': 3, 'scenarios_failed': 1, 'failed_scenarios': ['first']}
+        verdict.write_text(json.dumps(dict(results, status='FAIL')))
+        self.assertEqual(gw.read_scenario_results(self.tmp), results)
+
+    def test_web_scenario_outcomes(self):
+        summary = self.tmp / 'web.json'
+        results = {'scenarios_passed': 3, 'scenarios_failed': 2, 'failed_scenarios': ['first', 'second']}
+        summary.write_text(json.dumps({'phases': [dict(name='browser', returncode=1, **results)]}))
+        outcome, failure, secondary = ge.classify_web(summary, 1, False)
+        self.assertEqual((outcome, failure), ('product_failure', {'stage': 'subject', 'code': 'test_failures'}))
+        for key, value in results.items():
+            self.assertEqual(secondary[key], value)
+        for extra in ({}, {'scenarios_passed': 1, 'scenarios_failed': 0, 'failed_scenarios': []}):
+            summary.write_text(json.dumps({'phases': [dict(name='browser', returncode=1, **extra)]}))
+            self.assertEqual(ge.classify_web(summary, 1, False)[:2],
+                             ('harness_failure', {'stage': 'subject', 'code': 'web_gate_failed'}))
+        summary.write_text(json.dumps({'phases': [{'name': 'browser', 'returncode': 0},
+                                                   {'name': 'interrupt', 'returncode': 0}]}))
+        self.assertEqual(ge.classify_web(summary, 0, False), ('pass', None, {'phases': 2}))
 
     def evidence(self, tier):
         path = self.tmp / "e.json"
@@ -539,13 +572,18 @@ class Classification(Tmp):
             ({"tier": "unit", "passed": True}, 0, "pass"),
             ({"tier": "unit", "passed": False, "reason": "ambient_tmux"}, 1, "setup_failure"),
             ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 2, "errors": 0}}, 1, "product_failure"),
-            ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 0, "errors": 3}}, 1, "unknown"),
+            ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 0, "errors": 3}}, 1, "product_failure"),
+            ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 0, "errors": 0}}, 1, "unknown"),
             ({"tier": "unit", "passed": False, "reason": "timeout"}, 124, "timeout_unclassified"),
             ({"tier": "unit", "passed": False, "reason": "missing_junit"}, 1, "harness_failure"),
         ]
         for tier, rc, expected in cases:
             with self.subTest(expected, reason=tier.get("reason")):
                 self.assertEqual(ge.classify_run_gate(self.evidence(tier), rc, False, False)[0], expected)
+        # a setup ERROR alone is still a failed unit tier, under the runner's own code
+        setup_error = {"tier": "unit", "passed": False, "primary_outcome": "test_failures", "counts": {"failures": 0, "errors": 1}}
+        self.assertEqual(ge.classify_run_gate(self.evidence(setup_error), 1, False, False)[:2],
+                         ("product_failure", {"stage": "unit", "code": "test_failures"}))
         self.assertEqual(ge.classify_run_gate(self.tmp / "none.json", 1, False, False)[0], "harness_failure")
         self.assertEqual(ge.classify_run_gate(self.tmp / "none.json", 1, True, False)[0], "timeout_unclassified")
 
@@ -569,6 +607,37 @@ class Classification(Tmp):
         # a green primary keeps reporting facts as secondaries and is still a pass
         self.assertEqual(fold({"finished": True, "tiers": [{"tier": "unit", "passed": True, "primary_outcome": None, "secondary_outcomes": ["output_truncated"]}]}, rc=0)[::2],
                          ("pass", {"reporting": ["output_truncated"], "tiers": ["unit"]}))
+
+    def test_advisory_timeout_uses_verified_blocking_witness(self):
+        junit, final = self.tmp / 'j.xml', self.tmp / 'j.final'
+        junit.write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+        source = {'sha': 'abc', 'dirty': False}
+        witness = {'complete': True, 'repo_root': str(self.tmp), 'source_before': source,
+                   'source_after': source, 'blocking_returncode': 0, 'junit': str(junit.resolve()),
+                   'junit_sha256': hashlib.sha256(junit.read_bytes()).hexdigest()}
+        final.write_text(json.dumps(witness))
+        with mock.patch.object(ge.subprocess, 'check_output', side_effect=['abc\n', ''] * 3):
+            outcome, _, facts = ge.classify_quarantine_pytest(junit, final, 124, True, False)
+            self.assertEqual((outcome, facts['advisory']), ('pass', 'timed_out'))
+            junit.write_text('<testsuite tests="1" failures="1"/>')
+            self.assertEqual(ge.classify_quarantine_pytest(junit, final, 124, True, False)[0], 'timeout_unclassified')
+            self.assertEqual(ge.classify_quarantine_pytest(junit, final, 0, False, False)[0], 'product_failure')
+
+    def test_native_worker_completion_failure_has_no_product_assertion(self):
+        summary = self.tmp / 's.json'
+        incomplete = {'file': 'worker', 'status': 'fail', 'reason': 'node_completion_incomplete',
+                      'cleanup': {'status': 'clean'}, 'execution': {'exitCode': 0}}
+        assertion = {'file': 'sibling', 'status': 'fail', 'cleanup': {'status': 'clean'}, 'execution': {'exitCode': 1}}
+        for rows, expected in (([incomplete], 'harness_failure'), ([assertion, incomplete], 'product_failure')):
+            summary.write_text(json.dumps({'exit_code': 1, 'files': rows}))
+            outcome, _, secondary = ge.classify_npm(summary, 1, False, False)
+            self.assertEqual(outcome, expected)
+            self.assertEqual(secondary['incomplete_files'], ['worker'])
+        incomplete['failures'] = [{'test': 'worker::early assertion', 'assertion_digest': '1' * 64}]
+        summary.write_text(json.dumps({'exit_code': 1, 'files': [incomplete]}))
+        outcome, _, secondary = ge.classify_npm(summary, 1, False, False)
+        self.assertEqual(outcome, 'harness_failure')
+        self.assertEqual(secondary['observed_assertions'], incomplete['failures'])
 
     def test_pytest_and_npm_outcomes(self):
         junit = self.tmp / "j.xml"
@@ -602,11 +671,12 @@ class DeadlineEnvelope(Tmp):
 
     def test_deadline_covers_tiers_preflight_and_reserve(self):
         command, results = self.command("merge", "parser.add_argument('--deadline-seconds')")
-        self.assertEqual(command[command.index("--timeout-seconds") + 1], "900")
-        self.assertEqual(command[command.index("--deadline-seconds") + 1], str(900 * 2 + 30 + 60 + 30))
-        self.assertEqual(results["wall_s"], 900 * 2 + 30 + 60 + 30 + 30)
+        self.assertEqual(command[command.index("--timeout-seconds") + 1], "600")
+        check_s = sum(REAL_CONFIG["deadline"]["merge_check_bounds_s"].values())
+        self.assertEqual(command[command.index("--deadline-seconds") + 1], str(600 * 3 + 45 + 60 + 30 + check_s))
+        self.assertEqual(results["wall_s"], 600 * 3 + 45 + 60 + 30 + 30 + check_s)
         unit, results = self.command("unit", "--deadline-seconds")
-        self.assertEqual(unit[unit.index("--deadline-seconds") + 1], str(900 + 60 + 30))  # unit has no smoke preflight
+        self.assertEqual(unit[unit.index("--deadline-seconds") + 1], str(900 + 45 + 60 + 30))
         service = self.tmp / "svc"
         for gate in ("unit", "merge"):
             target = dict(REAL_CONFIG["profiles"]["pentacle"]["targets"]["v2-" + gate], unit_workers=2)
@@ -622,7 +692,7 @@ class DeadlineEnvelope(Tmp):
                                            shard_index=0, shard_count=6)
         self.assertEqual(sharded[-4:], ['--shard-index', '0', '--shard-count', '6'])
         self.assertEqual(sharded[:-4], unsharded)
-        self.assertEqual(sharded[sharded.index('--deadline-seconds') + 1], str(target['timeout_s'] + 90))
+        self.assertEqual(sharded[sharded.index('--deadline-seconds') + 1], str(target['timeout_s'] + 135))
 
     def test_older_runner_without_the_flag_keeps_the_wall_bound(self):
         command, results = self.command("unit", "parser.add_argument('--timeout-seconds')")
@@ -658,16 +728,13 @@ class ProcessStartIdentity(unittest.TestCase):
 class EntrypointReceipts(Tmp):
     def test_advisory_files_follow_effective_inventory(self):
         target = REAL_CONFIG["profiles"]["pentacle"]["targets"]["v2-quarantined"]
-        inventory = self.tmp / "scripts/quarantine.json"
+        inventory = self.tmp / "scripts/quarantine-v2.json"
         inventory.parent.mkdir()
         test_dir = self.tmp / "services/chat-stream-v2/tests"
         test_dir.mkdir(parents=True)
         (test_dir / "test_new.py").write_text("")
-        ids = ["tests/test_new.py::test_case", "test/web.test.js::case"]
-        history = {hashlib.sha256(test.encode()).hexdigest(): {
-            'activation': 'accepted', 'parents': [],
-            'file': hashlib.sha256(test.split('::', 1)[0].encode()).hexdigest()} for test in ids}
-        inventory.write_text(json.dumps({"version": 1, "nonblocking_tests": ids, 'history': history}))
+        inventory.write_text(json.dumps({"version": 2, "nonblocking_tests": [
+            {"id": "daemon::tests/test_new.py::test_case", "owner": "fixture", "reason": "fixture", "expires": "2099-01-01"}]}))
         def git(*args):
             subprocess.run(['git', '-C', str(self.tmp), *args], check=True, capture_output=True)
         git('init', '-q')
@@ -731,6 +798,7 @@ class EntrypointReceipts(Tmp):
                 ensure_npm_env=lambda *a: ({'reused': True}, []), check_scratch=lambda *a: [],
                 check_node_npm=lambda *a: [], check_dependencies=lambda *a: [],
                 check_process_listing=lambda *a: [], group_alive=lambda *a: False,
+                discover_npm_files=lambda *a: set(),
                 build_command=lambda *a: (['npm', 'test'], {'cwd': self.tmp, 'classify':
                     lambda rc, to: ('pass' if rc == 0 else 'product_failure', None, {})})), \
                 mock.patch.object(ge.subprocess, 'run', return_value=done()), \
@@ -795,21 +863,25 @@ class EntrypointReceipts(Tmp):
         events = [json.loads(p.read_text()) for p in files]
         self.assertEqual([e["state"] for e in events], ["started", "terminal"])
         self.assertEqual(events[-1]["effective_selection"], REAL_CONFIG["profiles"]["pentacle"]["targets"]["npm-test"]["default_patterns"])
-        self.assertEqual(default_needs, [REAL_CONFIG["profiles"]["pentacle"]["targets"]["npm-test"]["needs"]])
+        self.assertEqual(default_needs, [["node"]])
         interrupt = self.tmp / "co/test/e2e/web_gate_interrupt.test.js"
         interrupt.parent.mkdir(parents=True)
         interrupt.write_text("")
         observed = []
         def toolchain(config, needs):
             observed.append(needs)
+            if needs == ["node"]:
+                return {"node": {"path": "node", "version": "22.4.1", "sha256": "aa", "realpath": "node"}}, []
             return {}, [ge.fail("toolchain", "fixture setup failure")]
         with mock.patch.multiple(ge, resolve_toolchain=toolchain,
-                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: []):
+                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: [],
+                                 discover_npm_files=lambda *a: {"test/e2e/web_gate_interrupt.test.js"}):
             self.assertEqual(self.run_main("--target", "npm-test", "--select", "test/e2e/web_gate_interrupt.test.js",
                                            "--spec", "s", "--series", "x", "--purpose", "negative_control"), 3)
-        self.assertEqual(observed, [REAL_CONFIG["profiles"]["pentacle"]["targets"]["web-gate"]["needs"]])
+        self.assertEqual(observed, [["node"], REAL_CONFIG["profiles"]["pentacle"]["targets"]["web-gate"]["needs"]])
         with mock.patch.multiple(ge, resolve_toolchain=toolchain,
-                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: []):
+                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: [],
+                                 discover_npm_files=lambda *a: {"test/e2e/web_gate_interrupt.test.js"}):
             self.assertEqual(self.run_main("--target", "npm-test", "--select", "test/e2e/*.test.js",
                                            "--spec", "s", "--series", "x", "--purpose", "negative_control"), 3)
         self.assertEqual(observed[-1], REAL_CONFIG["profiles"]["pentacle"]["targets"]["web-gate"]["needs"])
@@ -845,6 +917,7 @@ class EntrypointReceipts(Tmp):
             raise AssertionError("prepare launched a subject")
         with mock.patch.multiple(ge, resolve_toolchain=lambda *a, **k: ({"python": tool, "tmux": tool}, []), pick_locale=lambda *a, **k: ("en_US.UTF-8", None),
                                  ensure_python_env=lambda *a, **k: (self.tmp / "venv", {"reused": True}, []), check_scratch=lambda *a, **k: [],
+                                 check_host_tools=lambda *a, **k: ({}, []),
                                  check_node_npm=lambda *a, **k: [], check_dependencies=lambda *a, **k: [], check_capabilities=lambda *a, **k: [],
                                  build_command=boom, source_identity=lambda *a, **k: {"sha": "x", "dirty": False}), mock.patch.object(ge.subprocess, "Popen", boom):
             code = ge.main(["prepare", "--profile", "pentacle", "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(self.tmp / "ev"), "--checkout", str(self.tmp / "co"),
@@ -889,8 +962,9 @@ class EntrypointReceipts(Tmp):
         # (TZ unset) observed local time and rejected the same live owner.
         with mock.patch.dict(os.environ, {"TZ": ""}), mock.patch.multiple(ge, resolve_toolchain=lambda *a, **k: ({"python": tool, "tmux": tool}, []), pick_locale=lambda *a, **k: ("en_US.UTF-8", None),
                                  ensure_python_env=lambda *a, **k: (self.tmp / "venv", {"reused": True}, []), check_scratch=lambda *a, **k: [],
+                                 check_host_tools=lambda *a, **k: ({}, []),
                                  check_node_npm=lambda *a, **k: [], check_dependencies=lambda *a, **k: [], check_capabilities=lambda *a, **k: [],
-                                 build_command=lambda *a, **k: (argv, {"cwd": self.tmp, "wall_s": 120, "classify": lambda rc, to: ("pass", None, {})}),
+                                 build_command=lambda *a, **k: (argv, {"cwd": self.tmp, "wall_s": 120, "classify": lambda rc, to, cancelled=False: ("cancelled" if cancelled else "pass", None, {})}),
                                  source_identity=lambda *a, **k: {"sha": "x", "dirty": False}):
             code = ge.main(["run", "--profile", "pentacle", "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(self.tmp / "ev"), "--checkout", str(self.tmp / "co"),
                             "--tmp-root", short, "--target", "v2-pytest", "--select", "tests/test_x.py", "--spec", "s", "--series", "x", "--purpose", "diagnostic"])
@@ -940,6 +1014,242 @@ class EntrypointReceipts(Tmp):
 
 
 
+class EnvironmentContract(Tmp):
+    run_main = EntrypointReceipts.run_main
+
+    def setUp(self):
+        EntrypointReceipts.setUp(self)
+        self.tools = self.tmp / "tools"
+        self.tools.mkdir()
+        self.config = ge.load_config()
+        self.config["search_path"] = {"darwin": [], "linux": []}
+        self.config["system_path"] = [str(self.tools)]
+        self.system = "darwin" if sys.platform == "darwin" else "linux"
+        self.version = self.config["tools"]["tmux"]["exact_major_minor"][self.system]
+        fake_exe(self.tools, "python3.13", "Python 3.13.15")
+        fake_exe(self.tools, "npm", "10.9.0")
+        fake_exe(self.tools, "tmux", "tmux " + self.version + "c")
+        fake_exe(self.tools, "zsh", "zsh 5.10 (test)")
+        fake_exe(self.tools, "lsof", "")
+        self.chrome = fake_exe(self.tools, "fixture-chrome", "Chromium 130.0.1.2")
+        node = fake_exe(self.tools, "node", "")
+        real_node = shutil.which("node")
+        if not real_node:
+            raise RuntimeError("Node is required for the npm discovery contract test")
+        node.write_text("""#!/bin/sh
+if [ "$1" = "--version" ]; then echo v22.4.1; exit 0; fi
+case "$2" in
+  *resolveChrome*) echo fixture-chrome; exit 0 ;;
+  *discover*) exec %s "$@" ;;
+esac
+exit 0
+""" % shlex.quote(real_node))
+        node.chmod(0o755)
+        self.setup_output = self.tmp / "setup-output"
+        self.subject_output = self.tmp / "subject-output"
+        self.subject_browser = self.tmp / "subject-browser"
+        co = self.tmp / "co"
+        (co / "services/chat-stream-v2").mkdir(parents=True)
+        runner = co / "scripts/lib/test-runner.js"
+        runner.parent.mkdir(parents=True)
+        shutil.copyfile(HERE / "lib/test-runner.js", runner)
+        (co / "services/chat-stream-v2/requirements.txt").touch()
+        (co / "package-lock.json").write_text("{}")
+        (co / "renderer/dist/web").mkdir(parents=True)
+        (co / "renderer/dist/web/web.html").touch()
+        (co / "test/e2e").mkdir(parents=True)
+        for name in ("web_wrap_paste_gate", "web_gate_interrupt", "viewport_live"):
+            (co / "test/e2e" / (name + ".test.js")).touch()
+        (co / "test/e2e/web_gate.js").touch()
+        (co / "test/unit.test.js").touch()
+
+    def run_policy(self, *args):
+        self.subject_output.unlink(missing_ok=True)
+        self.subject_browser.unlink(missing_ok=True)
+        relocated_evidence = self.tmp / "relocated"
+        attempt_id = ga.new_attempt_id()
+        relocated_workspace = Path("/tmp/gw-%d-%s" % (os.getuid(), attempt_id[:8]))
+        self.addCleanup(shutil.rmtree, relocated_workspace, ignore_errors=True)
+
+        def prepare(run, *args):
+            run([sys.executable, "-c", "from pathlib import Path; Path(%r).touch()" % str(self.setup_output)],
+                check=True)
+            return self.tmp / "venv", {}, []
+
+        def subject(*args):
+            snippet = ("import os; from pathlib import Path; Path(%r).touch(); "
+                       "Path(%r).write_text(os.environ.get('PENTACLE_CHROME', ''))" %
+                       (str(self.subject_output), str(self.subject_browser)))
+            return [sys.executable, "-c", snippet], {"cwd": self.tmp, "classify": lambda rc, _: (
+                "pass" if rc == 0 else "product_failure", None, {})}
+
+        def subject_command(*args):
+            self.last_command_selection = list(args[7])
+            return subject(*args)
+
+        with mock.patch.multiple(ge, load_config=lambda *a: self.config,
+                                 ensure_python_env=prepare, ensure_npm_env=lambda *a: ({}, []),
+                                 check_capabilities=lambda *a: [], check_dependencies=lambda *a: [],
+                                 check_process_listing=lambda *a: [], run_preflight_script=lambda *a, **kw: [],
+                                 build_command=subject_command), mock.patch.dict(os.environ, {"PATH": str(self.tools)}), \
+                mock.patch.object(ga, "new_attempt_id", return_value=attempt_id), \
+                mock.patch.object(ge.tempfile, "mkdtemp", return_value=str(relocated_evidence)):
+            code = self.run_main("--spec", "s", "--series", "environment", "--purpose", "diagnostic", *args)
+        events = sorted(self.tmp.glob("*/attempts/%s/*.json" % attempt_id))
+        return code, [json.loads(p.read_text()) for p in events]
+
+    def test_version_drift_and_missing_lsof_refuse_before_the_subject(self):
+        fake_exe(self.tools, "tmux", "tmux 3.10a")
+        fake_exe(self.tools, "zsh", "zsh 5.8.1 (test)")
+        (self.tools / "lsof").unlink()
+        code, events = self.run_policy("--target", "v2-unit")
+        self.assertEqual(code, 3)
+        self.assertEqual([e["state"] for e in events], ["started", "terminal"])
+        failures = events[-1]["detail"]["failures"]
+        self.assertEqual([f["code"] for f in failures], ["toolchain"] * 3)
+        for failure, installed, required in zip(failures, ("3.10", "5.8.1", "missing"),
+                                                (self.version, "5.9", "executable")):
+            self.assertIn(installed, failure["detail"])
+            self.assertIn(required, failure["detail"])
+            self.assertTrue(failure["remediation"])
+        self.assertFalse(self.subject_output.exists())
+
+    def test_tmux_policy_rechecks_effective_path_after_provisioning(self):
+        venv_bin = self.tmp / "venv/bin"
+        venv_bin.mkdir(parents=True)
+        fake_exe(venv_bin, "tmux", "tmux 3.99")
+        code, events = self.run_policy("--target", "v2-unit")
+        self.assertEqual(code, 3)
+        self.assertEqual([e["state"] for e in events], ["started", "terminal"])
+        self.assertIn("3.99", events[-1]["detail"]["failures"][0]["detail"])
+
+    def test_child_umask_overrides_ambient_without_changing_parent(self):
+        previous = os.umask(0o002)
+        try:
+            code, events = self.run_policy("--target", "v2-unit")
+            parent = self.tmp / "parent"
+            parent.touch()
+        finally:
+            os.umask(previous)
+        self.assertEqual(code, 0)
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o664)
+        self.assertEqual(stat.S_IMODE(self.setup_output.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(self.subject_output.stat().st_mode), 0o644)
+        prepared = events[1]
+        self.assertEqual(prepared["umask"], "022")
+        self.assertEqual(prepared["toolchain"]["tmux"]["version"], self.version)
+        self.assertEqual(prepared["toolchain"]["zsh"]["version"], "5.10")
+
+    def test_browser_drift_is_limited_to_browser_targets_and_selections(self):
+        fake_exe(self.tools, self.chrome.name, "Chromium 129.10.0.0")
+        for args in (("--target", "web-gate"),
+                     ("--target", "npm-test", "--select", "test/e2e/*.test.js"),
+                     ("--target", "npm-test", "--select", "test/e2e/viewport_live.test.js"),
+                     ("--target", "npm-test", "--select", "test/e2e/./viewport_live.test.js"),
+                     ("--target", "npm-test", "--select", "test/e2e//viewport_live.test.js"),
+                     ("--target", "npm-test", "--select", "test/e2e/viewport**.ts"),
+                     ("--target", "npm-test", "--select", "test/e2e/web_gate.js")):
+            with self.subTest(args=args):
+                code, events = self.run_policy(*args)
+                self.assertEqual(code, 3)
+                self.assertEqual([e["state"] for e in events], ["started", "terminal"])
+                failure = events[-1]["detail"]["failures"][0]
+                self.assertEqual(failure["code"], "toolchain")
+                self.assertIn("129.10.0.0", failure["detail"])
+                self.assertIn("130", failure["detail"])
+        self.assertFalse(self.subject_output.exists())
+        for args in (("--target", "npm-test"),
+                     ("--target", "npm-test", "--select", "test/unit.test.js")):
+            code, events = self.run_policy(*args)
+            self.assertEqual(code, 0)
+            self.assertNotIn("chrome", events[1]["toolchain"])
+            self.assertEqual(self.subject_browser.read_text(), "")
+
+    def test_browser_uses_the_qualified_path(self):
+        code, events = self.run_policy("--target", "web-gate")
+        self.assertEqual(code, 0)
+        self.assertEqual(events[1]["toolchain"]["chrome"]["version"], "130.0.1.2")
+        self.assertEqual(self.subject_browser.read_text(), str(self.chrome))
+
+    def test_explicit_browser_selections_keep_the_qualified_browser(self):
+        for selector in ("test/e2e/viewport_live.test.js", "test/e2e/./viewport_live.test.js",
+                         "test/e2e//viewport_live.test.js", "test/e2e/viewport**.ts",
+                         "test/e2e/web_gate.js"):
+            with self.subTest(selector=selector):
+                code, events = self.run_policy("--target", "npm-test", "--select", selector)
+                self.assertEqual(code, 0)
+                self.assertEqual(events[1]["toolchain"]["chrome"]["version"], "130.0.1.2")
+                self.assertEqual(self.subject_browser.read_text(), str(self.chrome))
+
+    def test_mixed_aliases_keep_original_runner_selection(self):
+        selectors = ["test/e2e/viewport_live.test.js", "test/e2e/./viewport_live.test.js",
+                     "test/e2e//viewport_live.test.js"]
+        args = [item for selector in selectors for item in ("--select", selector)]
+        code, events = self.run_policy("--target", "npm-test", *args)
+        self.assertEqual(code, 0)
+        self.assertEqual(events[1]["toolchain"]["chrome"]["version"], "130.0.1.2")
+        self.assertEqual(self.subject_browser.read_text(), str(self.chrome))
+        self.assertEqual(self.last_command_selection, selectors)
+
+        target = self.config["profiles"]["pentacle"]["targets"]["npm-test"]
+        command, _ = ge.build_command(self.config, target, self.tmp / "venv", self.tmp,
+                                       self.tmp / "co", self.tmp / "evidence", self.tmp / "basetemp",
+                                       selectors, target["timeout_s"], {})
+        self.assertEqual(command, ["node", "scripts/run-tests.js", *selectors])
+
+    def test_long_tmp_and_timeout_record_requested_and_effective_values(self):
+        requested = self.tmp / ("x" * 60)
+        code, events = self.run_policy("--target", "v2-unit", "--tmp-root", str(requested),
+                                       "--timeout-seconds", "99999")
+        self.assertEqual(code, 0)
+        warnings = {item["option"]: item for item in events[1]["warnings"]}
+        self.assertEqual(events[-1]["warnings"], events[1]["warnings"])
+        self.assertEqual(warnings["--tmp-root"]["requested"], str(requested))
+        effective_tmp = warnings["--tmp-root"]["effective"]
+        self.assertLessEqual(len(os.fsencode(effective_tmp)) + 9, self.config["max_tmpdir_bytes"])
+        self.assertEqual(warnings["--timeout-seconds"], {
+            "option": "--timeout-seconds", "requested": 99999, "effective": events[2]["timeout_s"]})
+        self.assertEqual(events[2]["timeout_s"], self.config["profiles"]["pentacle"]["targets"]["v2-unit"]["max_timeout_s"])
+        self.assertFalse(requested.exists())
+
+    def test_incompatible_requests_relocate_and_leave_caller_paths_untouched(self):
+        nested = self.tmp / "ws/runs"
+        in_checkout = self.tmp / "co/evidence"
+        for args, refused_path in (
+            (("--tmp-root", str(nested)), nested),
+            (("--evidence-dir", str(in_checkout), "--attempt-manifest", str(in_checkout / "attempt.json")), in_checkout),
+        ):
+            with self.subTest(args=args):
+                code, events = self.run_policy("--target", "v2-unit", *args)
+                self.assertEqual(code, 0)
+                self.assertFalse(refused_path.exists())
+                warnings = {item["option"]: item for item in events[-1]["warnings"]}
+                self.assertIn("--workspace", warnings)
+                self.assertEqual(warnings["--evidence-dir"]["effective"], str(self.tmp / "relocated"))
+        self.assertTrue((self.tmp / "relocated/attempt-manifest.json").is_file())
+
+    def test_invalid_effective_layout_refuses_without_removing_paths(self):
+        protected = self.tmp / "protected"
+        protected.mkdir()
+        marker = protected / "existing"
+        marker.touch()
+        real_scratch_paths = ge.scratch_paths
+
+        def scratch_paths(workspace, tmp_root, attempt_id):
+            if workspace.name.startswith("gw-"):
+                return protected / "b/home", protected, protected / "b"
+            return real_scratch_paths(workspace, tmp_root, attempt_id)
+
+        with mock.patch.object(ge, "scratch_paths", side_effect=scratch_paths):
+            code, events = self.run_policy("--target", "v2-unit", "--evidence-dir", str(self.tmp / "co/evidence"))
+        self.assertEqual(code, 3)
+        self.assertEqual([e["state"] for e in events], ["started", "terminal"])
+        self.assertEqual(events[-1]["first_failure"]["code"], "layout")
+        self.assertTrue(marker.is_file())
+        self.assertFalse((protected / "b").exists())
+        self.assertFalse(self.subject_output.exists())
+
+
 class WebTerminalPreflight(Tmp):
     run_main = EntrypointReceipts.run_main
 
@@ -974,12 +1284,15 @@ class WebTerminalPreflight(Tmp):
         def subject(*a, **kw):
             subjects.append(a)
             return SimpleNamespace(pid=123456789, returncode=0, wait=lambda **k: 0, poll=lambda: 0)
-        with mock.patch.multiple(ge, resolve_toolchain=lambda *a: ({}, []),
+        with mock.patch.multiple(ge, resolve_toolchain=lambda *a: ({"node": {"path": "node", "version": "22.4.1",
+                                                                               "sha256": "aa", "realpath": "node"}}, []),
                 pick_locale=lambda *a: ("C.UTF-8", None), check_layout=lambda *a: [],
+                check_host_tools=lambda *a, **k: ({}, []), check_chrome=lambda *a: (None, []),
                 prepared_key=lambda *a: "fixture", ensure_python_env=lambda *a: (None, {}, []),
                 build_env=lambda *a, **k: {}, check_scratch=lambda *a: [],
                 check_node_npm=lambda *a: [], check_process_listing=lambda *a: [],
-                run_preflight_script=lambda *a: [], group_alive=lambda *a: False,
+                run_preflight_script=lambda *a, **kw: [], group_alive=lambda *a: False,
+                discover_npm_files=lambda *a: ({selected} if web else set()),
                 build_command=lambda *a: (["synthetic-subject"], {"cwd": checkout,
                     "classify": lambda rc, to: ("pass", None, {})})), \
                 mock.patch.object(ge.subprocess, "run", side_effect=runner), \
@@ -1065,9 +1378,182 @@ class PythonChromePolicy(unittest.TestCase):
 
 
 
+class WrapperInterruption(Tmp):
+    def test_blocking_verdict_survives_outer_signal(self):
+        checkout = self.tmp / "co"
+        service = checkout / "services/chat-stream-v2"
+        (service / "tests").mkdir(parents=True)
+        (service / "tests/test_fixture.py").touch()
+        (checkout / ".gitignore").write_text("__pycache__/\n")
+        (service / "tools").mkdir()
+        for name in ("run_gate.py", "gate_owner_manifest.py"):
+            shutil.copyfile(HERE.parent / "services/chat-stream-v2/tools" / name, service / "tools" / name)
+        for args in (("init", "-q"), ("add", "."), ("-c", "user.name=Fixture", "-c",
+                      "user.email=fixture@example.test", "commit", "-qm", "fixture")):
+            subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True)
+
+        # The child uses the real witness writers. Only the test body and advisory
+        # wait are fixtures. Signal the outer wrapper, whose own handler stops the child.
+        driver = """
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+route, mode, root, evidence, basetemp, scripts, wrapper = sys.argv[1:]
+root, evidence, basetemp = map(Path, (root, evidence, basetemp))
+sys.path[:0] = [scripts, str(Path(scripts).parent / 'services/chat-stream-v2')]
+def interrupt():
+    assert os.getppid() == int(wrapper)
+    os.kill(int(wrapper), signal.SIGTERM)
+    time.sleep(30)
+if mode in ('early', 'late'):
+    interrupt()
+red = mode in ('red', 'normal_red', 'red_cleanup')
+if route == 'v2-unit':
+    from tools import run_gate as runner
+    runner.REPO_ROOT = root
+    sha, status = runner._sha(), runner._git_status()
+    row = runner._result('unit', code=int(red), passed=not red,
+                         reason='test_failures' if red else 'passed',
+                         counts={'tests': 1, 'failures': int(red)})
+    runner._write_evidence('unit', evidence, None, sha, status, sha, status, [row], blocking_frozen=True)
+else:
+    import quarantine_pytest
+    real_run = subprocess.run
+    def run(command, **kwargs):
+        if command[:3] != [sys.executable, '-m', 'pytest']:
+            return real_run(command, **kwargs)
+        if '--quarantine-manifest=' + str(evidence / 'quarantine.json') in command:
+            (evidence / 'quarantine.json').write_text(json.dumps({'complete': True, 'quarantined': ['tests/test_fixture.py::test_tail']}))
+            (evidence / 'pytest.junit.xml').write_text(f'<testsuite tests="1" failures="{int(red)}"/>')
+            return SimpleNamespace(returncode=int(red))
+        return SimpleNamespace(returncode=0)
+    subprocess.run = run
+    quarantine_pytest.main(['--root', str(root), '--suite', 'daemon', '--junit', str(evidence / 'pytest.junit.xml'),
+                            '--basetemp', str(basetemp), '--manifest', str(evidence / 'quarantine.json'),
+                            '--', 'tests/test_fixture.py'])
+if mode == 'drift':
+    (root / 'drift').touch()
+if mode == 'tamper':
+    (evidence / 'pytest.junit.xml').write_text('<testsuite tests="1" failures="1"/>')
+if mode.endswith('cleanup'):
+    (basetemp / ('unit-advisory' if route == 'v2-unit' else '.owned.json')).write_text('unresolved')
+if not mode.startswith('normal_'):
+    interrupt()
+raise SystemExit(int(red))
+"""
+        tool = {"path": sys.executable, "realpath": sys.executable, "version": "3.13.1", "sha256": "fixture"}
+        real_build = ge.build_command
+        cfg = json.loads(json.dumps(REAL_CONFIG))
+        cfg["profiles"]["pentacle"]["python_requirements"] = []
+        cfg["profiles"]["pentacle"]["targets"]["v2-pytest"]["required_select"] = []
+
+        def build(config, target, venv, root, service, evidence, basetemp, selection, timeout, env):
+            _, results = real_build(config, target, venv, root, service, evidence, basetemp, selection, timeout, env)
+            return [sys.executable, "-c", driver, route, mode, str(root), str(evidence / "gate"),
+                    str(basetemp), str(HERE), str(os.getpid())], dict(results, wall_s=10)
+
+        cases = {"early": "cancelled", "green": "pass", "red": "product_failure",
+                 "normal_green": "pass", "normal_red": "product_failure", "drift": "cancelled",
+                 "green_cleanup": "cleanup_failure", "red_cleanup": "product_failure"}
+        scratch_dir = tempfile.TemporaryDirectory(prefix="gew-", dir="/tmp")
+        self.addCleanup(scratch_dir.cleanup)
+        scratch = Path(scratch_dir.name).resolve()
+        with mock.patch.multiple(ge, load_config=lambda *a: cfg, build_command=build,
+                resolve_toolchain=lambda *a: (dict.fromkeys(("python", "node", "tmux"), tool), []),
+                pick_locale=lambda *a: ("C.UTF-8", None), check_host_tools=lambda *a, **k: ({}, []),
+                ensure_python_env=lambda *a: (Path(sys.prefix), {"reused": True}, []),
+                run_preflight_script=lambda *a, **k: [], check_scratch=lambda *a: [],
+                check_node_npm=lambda *a: [], check_dependencies=lambda *a: [], check_capabilities=lambda *a: []):
+            for route in ("v2-unit", "v2-pytest"):
+                route_cases = cases | ({"tamper": "cancelled"} if route == "v2-pytest" else {})
+                for mode, expected in route_cases.items():
+                    with self.subTest(target=route, mode=mode):
+                        ev = self.tmp / f"{route}-{mode}"
+                        argv = ["run", "--profile", "pentacle", "--workspace", str(self.tmp / "ws"),
+                                "--evidence-dir", str(ev), "--checkout", str(checkout), "--tmp-root", str(scratch),
+                                "--target", route, "--spec", "fixture", "--series", "signal", "--purpose", "negative_control"]
+                        if route == "v2-pytest":
+                            argv += ["--select", "tests/test_fixture.py"]
+                        code = ge.main(argv)
+                        (checkout / "drift").unlink(missing_ok=True)
+                        terminal_path, = ev.glob("attempts/*/*-terminal.json")
+                        terminal = json.loads(terminal_path.read_text())
+                        self.assertEqual((terminal["outcome"], code),
+                                         (expected, ge.EXIT.get(expected, 1)), terminal)
+                        if expected == "product_failure":
+                            self.assertEqual(terminal["first_failure"]["code"], "test_failures")
+                        if mode.endswith("cleanup"):
+                            self.assertEqual(terminal["secondary"]["cleanup"], "failed")
+                            self.assertTrue(terminal["secondary"]["retained_scratch"]["unresolved_paths"])
+                        elif mode in ("green", "red"):
+                            self.assertEqual(terminal["secondary"]["advisory"], "interrupted")
+                            self.assertTrue(terminal["evidence"])
+
+
+class LiveDaemonHost(Tmp):
+    def test_unit_and_merge_are_refused_without_a_window_through_the_closed_env(self):
+        """The wrapper gives its child a scratch HOME and drops both the window and the test-only
+        account-home override. The runner reads the account's passwd home, which the override
+        stands in for here; only the tier command is a fixture, so nothing heavy runs even unrefused."""
+        account = self.tmp / "account"
+        (account / ".config/pentacle-stream").mkdir(parents=True)
+        (account / ".config/pentacle-stream/runtime-checkout").write_text("/runtime/checkout\n")
+        checkout = self.tmp / "co"
+        (checkout / "services/chat-stream-v2/tests").mkdir(parents=True)
+        (checkout / "services/chat-stream-v2/tests/test_fixture.py").touch()
+        (checkout / "services/chat-stream-v2/tools").mkdir()
+        shutil.copyfile(HERE.parent / "services/chat-stream-v2/tools/run_gate.py", checkout / "services/chat-stream-v2/tools/run_gate.py")
+        (checkout / ".gitignore").write_text("__pycache__/\n")
+        for args in (("init", "-q"), ("add", "."), ("-c", "user.name=Fixture", "-c",
+                      "user.email=fixture@example.test", "commit", "-qm", "fixture")):
+            subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True)
+        driver = """
+import os, sys
+from pathlib import Path
+account, service, root, home = sys.argv[1:5]
+assert os.environ['HOME'] == home and not {'PENTACLE_GATE_WINDOW', 'PENTACLE_TEST_ACCOUNT_HOME'} & set(os.environ), os.environ
+os.environ['PENTACLE_TEST_ACCOUNT_HOME'] = account
+sys.path.insert(0, service)
+from tools import run_gate
+run_gate.REPO_ROOT, run_gate.SERVICE_DIR = Path(root), Path(root) / 'services/chat-stream-v2'
+run_gate._tier_command = lambda tier, junit, basetemp: [sys.executable, '-c', 'raise SystemExit(3)']
+sys.argv = ['run_gate.py', *sys.argv[5:]]
+raise SystemExit(run_gate.main())
+"""
+        tool = {"path": sys.executable, "realpath": sys.executable, "version": "3.13.1", "sha256": "fixture"}
+        real_build = ge.build_command
+        cfg = json.loads(json.dumps(REAL_CONFIG))
+        cfg["profiles"]["pentacle"]["python_requirements"] = []
+
+        def build(config, target, venv, root, service, evidence, basetemp, selection, timeout, env, **kw):
+            command, results = real_build(config, target, venv, root, service, evidence, basetemp, selection, timeout, env, **kw)
+            return [sys.executable, "-c", driver, str(account), str(HERE.parent / "services/chat-stream-v2"), str(root), env["HOME"],
+                    *command[2:]], dict(results, wall_s=30)
+
+        scratch_dir = tempfile.TemporaryDirectory(prefix="gel-", dir="/tmp")
+        self.addCleanup(scratch_dir.cleanup)
+        hostile = {"PENTACLE_GATE_WINDOW": "ambient", "PENTACLE_TEST_ACCOUNT_HOME": str(account)}
+        with mock.patch.dict(os.environ, hostile), mock.patch.multiple(ge, load_config=lambda *a: cfg, build_command=build,
+                resolve_toolchain=lambda *a: (dict.fromkeys(("python", "node", "tmux"), tool), []),
+                pick_locale=lambda *a: ("C.UTF-8", None), check_host_tools=lambda *a, **k: ({}, []),
+                ensure_python_env=lambda *a: (Path(sys.prefix), {"reused": True}, []),
+                run_preflight_script=lambda *a, **k: [], check_scratch=lambda *a: [],
+                check_node_npm=lambda *a: [], check_dependencies=lambda *a: [], check_capabilities=lambda *a: []):
+            for route in ("v2-unit", "v2-merge"):
+                with self.subTest(target=route):
+                    ev = self.tmp / route
+                    code = ge.main(["run", "--profile", "pentacle", "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(ev),
+                                    "--checkout", str(checkout), "--tmp-root", str(Path(scratch_dir.name).resolve()),
+                                    "--target", route, "--spec", "fixture", "--series", "live-daemon", "--purpose", "negative_control"])
+                    terminal_path, = ev.glob("attempts/*/*-terminal.json")
+                    terminal = json.loads(terminal_path.read_text())
+                    self.assertEqual((terminal["outcome"], terminal["first_failure"]["code"], code),
+                                     ("setup_failure", "live_daemon_host_needs_window", ge.EXIT["setup_failure"]), terminal)
+
+
 class ScratchRetention(Tmp):
     """Drive the real main/finally with isolated process/preflight counterparts."""
-    def run_case(self, mode, outcome="product_failure", target="v2-pytest", instruction=None):
+    def run_case(self, mode, outcome="product_failure", target="v2-pytest", instruction=None, witness=None):
         co = self.tmp / "co"
         service = co / "services/chat-stream-v2"
         (service / "tests").mkdir(parents=True)
@@ -1108,10 +1594,15 @@ class ScratchRetention(Tmp):
                 (basetemp / "unit").mkdir()
                 (basetemp / "unit/sentinel").write_text("unresolved tier evidence")
             ff = {"stage": "subject", "code": "original_assertion"} if outcome != "pass" else None
-            return ["synthetic-subject"], {"cwd": service, "classify": lambda rc, timed_out: (outcome, ff, {})}
+            def classify(rc, timed_out, cancelled=False):
+                if cancelled:
+                    return "cancelled", {"stage": "subject", "code": "cancelled"}, {}
+                return outcome, ff, {}
+            return ["synthetic-subject"], {"cwd": service, "classify": classify}
         patches = dict(resolve_toolchain=lambda *a, **k: ({"python": tool, "tmux": tool}, []),
             pick_locale=lambda *a, **k: ("en_US.UTF-8", None),
             ensure_python_env=lambda *a, **k: (self.tmp / "venv", {"reused": True}, []),
+            check_host_tools=lambda *a, **k: ({}, []),
             check_scratch=lambda *a, **k: [], check_node_npm=lambda *a, **k: [],
             check_dependencies=lambda *a, **k: [], check_capabilities=lambda *a, **k: [],
             run_preflight_script=lambda *a, **k: [],
@@ -1124,6 +1615,7 @@ class ScratchRetention(Tmp):
         if target == "v2-pytest": argv += ["--select", "tests/test_x.py"]
         if target == "cli-pytest": argv += ["--select", "tests"]
         if instruction is not None: argv += ["--pass-env", ge.ENV_NAME]
+        if witness is not None: argv.append(witness)
         with mock.patch.multiple(ge, **patches), mock.patch.object(ge.subprocess, "Popen", return_value=Process()):
             code = ge.main(argv)
         attempts = ga.build_index(evidence)["attempts"]
@@ -1133,6 +1625,18 @@ class ScratchRetention(Tmp):
         self.assertEqual([e["state"] for e in events], ["started", "prepared", "subject_started", "terminal"], msg=json.dumps(events[-1], sort_keys=True))
         self.assertEqual(len([e for e in events if e["state"] == "terminal"]), 1)
         return code, attempt, events[-1], home.parent, tmp, basetemp
+
+    def test_witness_report_only_preserves_subject_result(self):
+        summary = self.tmp / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+                mock.patch.object(ge.audit, "mapping", side_effect=ValueError("synthetic witness failure")):
+            code, attempt, terminal, *_ = self.run_case("clean", outcome="pass", witness="--witness-report-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(attempt["primary_outcome"], "pass")
+        mode = "census" if sys.platform.startswith("linux") else "pth-only"
+        self.assertEqual(terminal["secondary"]["import_audit"]["status"], "fail")
+        self.assertEqual(terminal["secondary"]["import_audit"]["mode"], mode)
+        self.assertIn("Import witness (" + mode + "): **fail**", summary.read_text())
 
     def test_ordinary_cli_without_declared_input_retains_existing_entry(self):
         with mock.patch.object(ge, "instruction_snapshot", side_effect=AssertionError("undeclared input was inspected")):
@@ -1235,6 +1739,7 @@ class MigratedTargets(Tmp):
         self.assertIn("merge", cmd)
         budget = cfg["deadline"]
         deadline = sum(target["tier_timeouts"].values()) + budget["preflight_s"] + budget["reserve_s"] + budget["slack_s"]
+        deadline += sum(budget["merge_check_bounds_s"].values())
         self.assertEqual(float(cmd[cmd.index("--deadline-seconds") + 1]), deadline)
         self.assertEqual(result["wall_s"], deadline + budget["slack_s"])
 

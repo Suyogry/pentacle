@@ -7,7 +7,9 @@ import time
 import pytest
 
 from server import Server
+from main import assemble_server, attach_reconciler_reactions
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from watch_wake import WatchWake, registration_payload, run_reconcile_callbacks
 
@@ -17,7 +19,7 @@ def exercise(check):
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             parent = await sessions.open("hosta", "p", provider="shell")
             child = await sessions.open("hosta", "c", provider="shell", no_watch=True,
                                         parent_stream_id="hosta:p")
@@ -125,7 +127,7 @@ def test_auth_identity_generation_and_retry_contract():
 
 def test_dispatch_strips_forged_internal_identity():
     async def run():
-        reply = await Server()._dispatch(json.dumps({"type": "wake.list", "request_id": "forged",
+        reply = await assemble_server()._dispatch(json.dumps({"type": "wake.list", "request_id": "forged",
             "_auth_context": {"stream_id": "hosta:p", "token_verified": True}}))
         assert reply[0] == {"type": "wake.error", "request_id": "forged", "ok": False, "error_code": "not_authenticated"}
     asyncio.run(run())
@@ -191,7 +193,7 @@ def test_terminal_notice_survives_child_recovery(tmp_path, terminal_status, opt_
             child = await store.fetch_session("alpha", "worker")
             # The first delivery is deferred; use the real ledger/reconciler producer.
             if terminal_status == "death":
-                await SessionReconciler(sessions, None, outbound=ledger.outbound)._surface(
+                await attach_reconciler_reactions(SessionReconciler(sessions, None, outbound=ledger.outbound))._surface(
                     child, {"episode_id": "death"}, "tmux_absent")
             else:
                 await ledger.ingest({**_provenance_report("terminal"), "status": terminal_status,
@@ -299,7 +301,7 @@ def test_accepted_reports_coalesce_and_progress_rearms_blocker(tmp_path, termina
             assert late["consumed"] == {}  # the generation's terminal fact predates registration
             assert await store.submit(lambda c: c.execute("SELECT COUNT(*) FROM v2_watch_facts WHERE kind='end'").fetchone()[0]) == 1
             await sessions.mark_closed("alpha", "worker", reason="D2 reported close contract")
-            await SessionReconciler(sessions, None, outbound=ledger.outbound)._surface(
+            await attach_reconciler_reactions(SessionReconciler(sessions, None, outbound=ledger.outbound))._surface(
                 await store.fetch_session("alpha", "worker"), {"episode_id": "death"}, "tmux_absent")
             rows = await store.submit(lambda c: [dict(r) for r in c.execute("SELECT * FROM v2_outbound_notices")])
             # error-1 + error-2 (blocker notices) + the first end report + the
@@ -478,7 +480,7 @@ def test_confirmed_watcher_death_retires_work_immediately():
                                   "watch.register", "watch.list", "watch.cancel"])
 def test_watch_wake_wire_is_registered(verb):
     async def run():
-        server = Server()
+        server = assemble_server()
         reply = await server._dispatch(json.dumps({"type": verb, "request_id": "red"}))
         assert reply[0].get("error_code") != "unsupported_in_v2"
         assert reply[0]["request_id"] == "red"
@@ -490,7 +492,7 @@ def test_default_watch_installed_on_admitted_generation():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             parent = await sessions.open("hosta", "d2-parent", provider="shell")
             child = await sessions.open("hosta", "d2-child", provider="shell",
                                         parent_stream_id="hosta:d2-parent")

@@ -12,9 +12,9 @@ import threading
 
 import pytest
 
-from managed_logs import Config, ManagedStream, retained_paths
+from managed_logs import Config, ManagedStream
 from deploy.packet.log_scan import freeze, lines_many
-from test_deploy_script import deploy_mod, V2_SERVICE
+from _shared.tmux_belt import carry_belt
 
 SERVICE = Path(__file__).resolve().parents[1]
 
@@ -190,49 +190,97 @@ def env_for(cfg):
             'PENTACLE_DAEMON_LOG_MAX_BYTES': str(cfg.max_bytes), 'PENTACLE_DAEMON_LOG_BACKUPS': str(cfg.backups)}
 
 
-def test_deployment_reads_both_managed_streams_and_retained_boot_boundary(tmp_path, monkeypatch):
-    cfg = config(tmp_path, 128)
-    cfg.stdout.touch(); cfg.stderr.touch()
-    monkeypatch.setattr(deploy_mod, '_launchd_environment', lambda _: env_for(cfg))
-    assert deploy_mod._daemon_log_paths(V2_SERVICE) == (cfg.stdout, cfg.stderr)
-    before = deploy_mod._capture_log_offsets((cfg.stdout, cfg.stderr))
-    emergency = io.StringIO()
-    stdout = ManagedStream(cfg.stdout, cfg, emergency, emergency)
-    stderr = ManagedStream(cfg.stderr, cfg, emergency, emergency)
-    try:
-        stdout.write(deploy_mod.V2_BOOT_LINE + ' fixture:0\n')
-        before = deploy_mod._capture_log_offsets((cfg.stdout, cfg.stderr))
-        start = 'Mon Jan 1 12:00:00 2024'
-        marker = 'generation=' + json.dumps({
-            'pid': 222, 'start': start,
-            'boot_uuid': '9d530b43-e74b-46e4-a7f8-e597f7440ef8',
-        }) + ' ' + deploy_mod.V2_BOOT_LINE + ' fixture:0\n'
-        stdout.write(marker)
-        stderr.write(marker)
-        stdout.write('x' * 90 + '\n')
-        stderr.write('ordinary warning\n')
-        def runner(argv, cwd):
-            active = argv[argv.index('-p') + 1] == '222'
-            return subprocess.CompletedProcess(argv, 0 if active else 1,
-                                               start if active else '', '')
-        result = deploy_mod._scan_slow_consumer_window(
-            V2_SERVICE, before, expected_pid=222, expected_start=start,
-            prior_pid=111, prior_start='Mon Jan 1 11:00:00 2024', runner=runner)
-        assert result['scan_complete'] and result['boot_marker_seen'], result
-        assert result['outcome'] == deploy_mod.SLOW_CONSUMER_PASSED
-        reader = deploy_mod._ManagedAppendedLogScanner(cfg.stdout, before, cfg)
-        assert deploy_mod.V2_BOOT_LINE in reader.read_new()
-        assert reader.incomplete_reason is None
-        # Preserve exact Unicode and record fragments across retained files.
-        paths = retained_paths(cfg.stdout, before[str(cfg.stdout)]['inode'], before[str(cfg.stdout)]['device'], cfg.backups)
-        items = [freeze(p) for p in paths]
-        assert ''.join(lines_many(items)).startswith(deploy_mod.V2_BOOT_LINE)
-        stdout.write('Z' * 1000 + '\n')
-        result = deploy_mod._scan_slow_consumer_window(V2_SERVICE, before, runner=runner)
-        assert not result['scan_complete'] and result['outcome'] == deploy_mod.SLOW_CONSUMER_FAILED
-        assert 'expired' in result['incomplete_reason']
-    finally:
-        stdout.close(); stderr.close()
+def run_hourly(cfg, messages, hourly_max=1024, hourly_backups=3):
+    script = '''
+import logging, sys
+import managed_logs
+managed_logs.DEFAULT_MAX_BYTES = int(sys.argv[1]) // 4
+managed_logs.DEFAULT_BACKUPS = int(sys.argv[2])
+managed_logs.install()
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
+for message in sys.argv[3:]:
+ name = "ingest" if message.startswith("ingest_pass_summary") else "store"
+ logging.getLogger("chat_streamd_v2." + name).info(message)
+'''
+    env = {**os.environ, **env_for(cfg), 'PYTHONPATH': str(SERVICE)}
+    result = subprocess.run([sys.executable, '-c', script, str(hourly_max), str(hourly_backups), *messages],
+                            env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+
+
+def test_hourly_records_survive_general_rotation_and_restart(tmp_path):
+    cfg = config(tmp_path, 80, 1)
+    messages = ['store_call_top first', 'store_read_top second', 'send_latency third']
+    run_hourly(cfg, messages + ['chatter ' + 'x' * 50] * 8)
+    assert all(message.encode() not in retained(cfg, cfg.stderr) for message in messages)
+    hourly = tmp_path / 'hourly.log'
+    lines = hourly.read_text().splitlines()
+    assert [line.split(' chat_streamd_v2.store ', 1)[-1] for line in lines] == messages
+    run_hourly(cfg, ['send_latency after-restart'])
+    assert hourly.read_text().splitlines()[:3] == lines
+    assert hourly.read_text().splitlines()[-1].endswith('send_latency after-restart')
+    cfg.validate((io.StringIO(), io.StringIO()))
+
+
+def test_hourly_rotation_obeys_its_own_cap(tmp_path):
+    cfg = config(tmp_path, 1024, 1)
+    run_hourly(cfg, ['send_latency ' + str(i) * 20 for i in range(12)], 128, 2)
+    files = [tmp_path / name for name in ('hourly.log', 'hourly.log.1', 'hourly.log.2')]
+    assert all(path.exists() and path.stat().st_size <= 128 for path in files)
+    assert 'send_latency ' + '11' * 20 in files[0].read_text()
+    cfg.validate((io.StringIO(), io.StringIO()))
+
+
+def test_hourly_includes_send_and_ingest_records(tmp_path):
+    cfg = config(tmp_path, 1024, 1)
+    messages = ['send_start one', 'send_attempt two', 'ingest_pass_summary three']
+    run_hourly(cfg, messages)
+    lines = (tmp_path / 'hourly.log').read_text().splitlines()
+    assert [line.split(' ', 3)[-1] for line in lines] == messages
+
+
+def test_hourly_includes_formatted_send_records(tmp_path):
+    cfg = config(tmp_path, 4096)
+    script = '''
+import asyncio, logging, sys
+import managed_logs, send_timing
+managed_logs.install()
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
+async def main():
+ counter = send_timing.SendTiming(clock=lambda: 0)
+ for name in ("send_start", "send_attempt", "outside_tuple"):
+  counter.emit(name, {"fixture": 1})
+ done = asyncio.get_running_loop().create_future()
+ asyncio.get_running_loop().call_soon(done.set_result, None)
+ await done
+ counter.flush(0, force=True)
+ logging.getLogger("chat_streamd_v2.store").info("store_call_top {}")
+asyncio.run(main())
+'''
+    env = {**os.environ, **env_for(cfg), 'PYTHONPATH': str(SERVICE)}
+    result = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    lines = (tmp_path / 'hourly.log').read_text().splitlines()
+    names = [line.split(' ', 4)[3] for line in lines]
+    assert names == ['send_start', 'send_attempt', 'send_latency', 'store_call_top']
+
+
+def test_malformed_hourly_records_still_reach_general_log(tmp_path):
+    cfg = config(tmp_path, 4096)
+    script = '''
+import logging, sys
+import managed_logs
+managed_logs.install()
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
+logging.getLogger("chat_streamd_v2.store").info("send_start %s %s", "one")
+logging.getLogger("chat_streamd_v2.ingest").info("ingest_pass_summary %s %s", "one")
+'''
+    env = {**os.environ, **env_for(cfg), 'PYTHONPATH': str(SERVICE)}
+    result = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    general = retained(cfg, cfg.stderr).decode()
+    assert general.count('Logging error') >= 2
+    assert 'send_start %s %s' in general and 'ingest_pass_summary %s %s' in general
 
 
 def test_split_record_and_rotation_during_frozen_read_fail_closed(tmp_path):
@@ -340,13 +388,13 @@ args=['--bind','127.0.0.1','--port','0','--local-host','fixture', '--db',str(roo
  '--blob-root',str(root/'blobs'),'--tmux-bin',sys.argv[2]]
 raise SystemExit(main.main(args+['--disable-'+flag for flag in flags]))
 '''
-    env = {'PATH': os.environ['PATH'], 'PYTHONPATH': str(SERVICE), **env_for(cfg),
+    env = carry_belt({'PATH': os.environ['PATH'], 'PYTHONPATH': str(SERVICE), **env_for(cfg),
            'PENTACLE_HOST_ID': 'fixture',
            'PENTACLE_MACHINES_JSON': json.dumps([{'name': 'fixture', 'ssh_target': None, 'cwd': str(root)}]),
            'PENTACLE_MEMORY_ROOT': str(root / 'memory'),
            'PENTACLE_ASSISTANT_COMPOSITE_ENABLED': '0', 'PENTACLE_ASSISTANT_DAFF_COMPOSITE_ENABLED': '0',
            'PENTACLE_DAEMON_PROGRESS_PATH': str(root / 'progress.json'),
-           'PENTACLE_DAEMON_INSTANCE_ID': 'fixture-log-retention'}
+           'PENTACLE_DAEMON_INSTANCE_ID': 'fixture-log-retention'})
     with (root / 'emergency.out').open('w') as out, (root / 'emergency.err').open('w') as err:
         proc = subprocess.Popen([sys.executable, '-c', script, str(root), isolated_tmux_env],
                                 env=env, stdout=out, stderr=err, start_new_session=True)
@@ -416,31 +464,6 @@ raise SystemExit(main.main(args+['--disable-'+flag for flag in flags]))
     assert (root / 'emergency.err').read_text().count('managed_log_error') == 1
 
 
-def test_stale_boot_and_same_or_larger_replacement_never_establish_readiness(tmp_path):
-    cfg = config(tmp_path, 128)
-    cfg.stdout.write_text(deploy_mod.V2_BOOT_LINE + ' stale\n')
-    before = deploy_mod._capture_log_offsets((cfg.stdout,))
-    emergency = io.StringIO()
-    stream = ManagedStream(cfg.stdout, cfg, emergency, emergency)
-    try:
-        stream.write('N' * 110 + '\n')
-        reader = deploy_mod._ManagedAppendedLogScanner(cfg.stdout, before, cfg)
-        assert deploy_mod.V2_BOOT_LINE not in reader.read_new()
-        # A fresh marker can straddle two polls without replaying the old marker.
-        stream.write(deploy_mod.V2_BOOT_LINE[:12])
-        assert deploy_mod.V2_BOOT_LINE not in reader.read_new()
-        stream.write(deploy_mod.V2_BOOT_LINE[12:] + '\n')
-        assert deploy_mod.V2_BOOT_LINE in reader.read_new()
-    finally:
-        stream.close()
-    saved = deploy_mod._capture_log_offsets((cfg.stdout,))
-    cfg.stdout.rename(tmp_path / 'unretained')
-    cfg.stdout.write_text(deploy_mod.V2_BOOT_LINE + ' replacement\n' + 'R' * 200)
-    reader = deploy_mod._ManagedAppendedLogScanner(cfg.stdout, saved, cfg)
-    assert reader.read_new() == ''
-    assert 'expired' in reader.incomplete_reason
-
-
 def test_rotation_after_frozen_yield_is_incomplete(tmp_path):
     path = tmp_path / 'log'
     path.write_text('first\nsecond\n')
@@ -481,17 +504,3 @@ def test_machine_sampler_captures_child_errors_and_uses_logging(monkeypatch, cap
     monkeypatch.setattr(machine_stats.subprocess, 'check_output', fail_output)
     assert machine_stats._sysctl_int('fixture-counter') == 0
     assert 'machine sampler command failed' in caplog.text
-
-
-@pytest.mark.parametrize('tail', [b'', b'\xff\n'])
-def test_real_readiness_rejects_unfinished_or_corrupt_boot_record(tmp_path, monkeypatch, tail):
-    cfg = config(tmp_path, 1024)
-    cfg.stdout.touch(); cfg.stderr.touch()
-    monkeypatch.setattr(deploy_mod, '_launchd_environment', lambda _: env_for(cfg))
-    monkeypatch.setattr(deploy_mod, '_launchd_state', lambda *_: deploy_mod.LaunchdState(True, 222))
-    before = deploy_mod._capture_log_offsets((cfg.stdout, cfg.stderr))
-    cfg.stdout.write_bytes(deploy_mod.V2_BOOT_LINE.encode() + b' fixture:0' + tail)
-    result = deploy_mod.verify_fresh_daemon_log_line(V2_SERVICE, previous_size=before,
-        prior_pid=111, wait_seconds=0, runner=lambda *_: None)
-    assert result.outcome == deploy_mod.BOOT_NOT_OBSERVED
-    assert 'incomplete' in result.detail

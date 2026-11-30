@@ -91,15 +91,18 @@ function parseArgs(argv) {
   return args;
 }
 
-function resolveChrome() {
+function resolveChrome({ required = true, absolute = false } = {}) {
   for (const bin of CHROME_CANDIDATES) {
     if (path.isAbsolute(bin)) {
       try { fs.accessSync(bin, fs.constants.X_OK); return bin; } catch { /* next */ }
     } else {
-      try { execFileSync('which', [bin], { stdio: 'ignore' }); return bin; } catch { /* next */ }
+      try {
+        const executable = execFileSync('which', [bin], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        return absolute ? path.resolve(executable) : bin;
+      } catch { /* next */ }
     }
   }
-  throw new Error(`no Chrome/Chromium on PATH (tried ${CHROME_CANDIDATES.join(', ')})`);
+  if (required) throw new Error(`no Chrome/Chromium on PATH (tried ${CHROME_CANDIDATES.join(', ')})`);
 }
 
 function tmux(args, opts = {}) {
@@ -310,7 +313,7 @@ function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = n
   };
   const config = {
     appName: 'Pentacle',
-    features: { mic: !!mic, chatUi: true, inputBar: true, dashboards: true },
+    features: { mic: !!mic, chatUi: true, inputBar: true, dashboards: true, assistantRole: 'web-gate-chat-tools-protected' },
     ...(mic ? { micServerUrl: mic.micServerUrl, hostNames: mic.hostNames } : {}),
     ...(modelerFixtureUrl ? { dashboardHub: { url: modelerFixtureUrl, scraperBotUrl: modelerFixtureUrl } } : {}),
     ...(Object.keys(dashboards).length ? { dashboards } : {}),
@@ -329,6 +332,17 @@ function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = n
   const file = path.join(scratch, 'web_gate_profile.js');
   fs.writeFileSync(file, `'use strict';\nmodule.exports = ${JSON.stringify(config, null, 2)};\n`);
   return file;
+}
+
+function fixtureDaemonEnv(extra) {
+  const env = { ...process.env, ...extra };
+  for (const key of [
+    'PENTACLE_DAEMON_PROGRESS_PATH', 'PENTACLE_DAEMON_INSTANCE_ID',
+    'PENTACLE_DAEMON_STDOUT_PATH', 'PENTACLE_DAEMON_STDERR_PATH',
+    'PENTACLE_DOT_TLS_PORT', 'PENTACLE_DOT_TLS_BINDS',
+    'PENTACLE_DOT_TLS_CERT', 'PENTACLE_DOT_TLS_KEY',
+  ]) delete env[key];
+  return env;
 }
 
 async function startDaemon(args, scratch, runtime, fixtures = [
@@ -378,7 +392,7 @@ async function startDaemon(args, scratch, runtime, fixtures = [
       // Fixture sessions have no pane; the 60 s reconciler would close them mid-gate.
       '--disable-reconciler',
     ], { cwd: ROOT, stdio: ['ignore', daemonLog, daemonLog],
-      env: { ...process.env, ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' } });
+      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' }) });
     runtime.daemonProc = proc;
     let dead = false;
     proc.once('exit', () => { dead = true; });
@@ -412,6 +426,23 @@ async function startDaemon(args, scratch, runtime, fixtures = [
 }
 
 async function run(args) {
+  // These scenarios own their local stores, sandboxed browser and web hosts.
+  // When selected alone they need no POSIX daemon/process group or tmux setup,
+  // so the same fixture command can run on native Windows.
+  if (!args.profile && !args.servedUrl && !process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT &&
+      args.scenarios?.length && args.scenarios.every(name => name.startsWith('next-forge-') || ['model-library-publish', 'model-library-picture'].includes(name))) {
+    const report = new Report(allocateReportDir());
+    const chromeBin = resolveChrome({ required: false, absolute: true });
+    const failed = []; let passed = 0;
+    for (const [name, scenario] of scenarios.SCENARIOS.filter(([name]) => args.scenarios.includes(name))) {
+      console.log(`\n▸ ${name}`);
+      try { await scenario({ report, chromeBin }); passed++; }
+      catch (error) { failed.push(name); report.note(`scenario ${name} FAILED: ${error.message}`); }
+    }
+    const verdict = report.write({ failedScenarios: failed.length, scenarios_passed: passed, scenarios_failed: failed.length, failed_scenarios: failed });
+    console.log(`\n◀ web_gate: ${verdict.status}\n  artifacts: ${report.dir}`);
+    return verdict.status === 'PASS' ? 0 : 1;
+  }
   return withRuntimeDirectory((runtimeDir, cleanupRuntime) => runIsolated(args, runtimeDir, cleanupRuntime));
 }
 
@@ -529,6 +560,9 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       runtime.modelerFixture = await startHostedModelerFixture(scratch, () => hostPort);
       daemon = await startDaemon(args, scratch, runtime);
       if (!args.scenarios.length || args.scenarios.includes('design-gallery')) await require('./lib/design_gallery_fixture.cjs').buildDesignGalleryFixture(scratch);
+      if (!args.scenarios.length || args.scenarios.some(scenario => scenario.startsWith('next-design-'))) {
+        fs.mkdirSync(path.join(scratch, 'design-library'), { recursive: true });
+      }
       runtime.fixtureDaemonPort = daemon.port;
       profile = writeProfile(scratch, daemon.port, runtime.modelerFixture.url);
       report.note(`seeded loopback daemon on 127.0.0.1:${daemon.port} (${daemon.seed})`);
@@ -542,7 +576,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       host = await startHostKeepingSignals(['--profile', profile, '--port', '0']);
       hostPort = host.port;
     }
-    const url = args.servedUrl || `http://127.0.0.1:${host.port}/`;
+    const url = args.servedUrl || `http://127.0.0.1:${host.port}/legacy/`;
     report.note(`web host ${url}`);
 
     // Simulate `pentacle-web-start stop && pentacle-web-start`: tear the host
@@ -599,7 +633,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       writeProfile(scratch, daemon.port, runtime.modelerFixture.url, configured === null ? null : catalogFixture);
       hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
       await restartHost();
-      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/' : url });
+      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/legacy/' : url });
     } : null;
     const catalog = catalogFixture ? {
       fixture: catalogFixture,
@@ -668,7 +702,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
           // Fixture sessions have no pane; the 60 s reconciler would close them mid-gate.
           '--disable-reconciler',
         ], { cwd: ROOT, stdio: ['ignore', dlog, dlog],
-          env: { ...process.env, ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' } });
+          env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' }) });
         runtime.daemonProc = proc;
         let dead = false;
         proc.once('exit', () => { dead = true; });
@@ -722,22 +756,22 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       await new Promise((resolve) => setTimeout(resolve, args.timeoutMs));
     }
 
-    const ctx = { session, report, cdp, cdpPort, url, python: args.python, wrapProof: args.wrapProof, timeoutMs: args.timeoutMs, tmux, fixture, runtime, restartHost, stopHost, startHostSamePort, killDaemon, startDaemonSamePort,
+    const ctx = { session, report, cdp, cdpPort, chromeBin: resolveChrome({ absolute: true }), url, python: args.python, wrapProof: args.wrapProof, timeoutMs: args.timeoutMs, tmux, fixture, runtime, restartHost, stopHost, startHostSamePort, killDaemon, startDaemonSamePort,
       configureModeler, configureMic, modelerFixtureUrl: runtime.modelerFixture?.url, catalog };
-    let failed = 0;
+    const failed = []; let passed = 0;
     for (const [name, fn] of scenarios.SCENARIOS.filter(([name]) => !args.scenarios?.length || args.scenarios.includes(name))) {
       if (runtime.stopping) break;
       console.log(`\n▸ ${name}`);
-      if (await dispatchScenario(name, fn, ctx)) failed += 1;
+      if (await dispatchScenario(name, fn, ctx)) failed.push(name); else passed++;
     }
 
     assertNotStopping(runtime);
     fs.writeFileSync(path.join(report.dir, 'chrome.log'), chromeLog.join(''));
     await session.drainConsole();
     fs.writeFileSync(path.join(report.dir, 'console.log'), (session.consoleLines || []).map((entry) => JSON.stringify(entry)).join('\n'));
-    const verdict = report.write({ url, fixture, daemonPort: daemon && daemon.port, failedScenarios: failed });
+    const verdict = report.write({ url, fixture, daemonPort: daemon && daemon.port, failedScenarios: failed.length, scenarios_passed: passed, scenarios_failed: failed.length, failed_scenarios: failed });
     console.log(`\n◀ web_gate: ${verdict.status}\n  artifacts: ${report.dir}`);
-    return verdict.status === 'PASS' && failed === 0 ? 0 : 1;
+    return verdict.status === 'PASS' && failed.length === 0 ? 0 : 1;
   } catch (e) {
     fs.writeFileSync(path.join(report.dir, 'chrome.log'), chromeLog.join(''));
     console.error(`\n◀ web_gate: FAIL — ${e && e.message}`);
@@ -790,4 +824,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { run, parseArgs, FIXTURE, startDaemon, writeProfile, freePort, onceExit, stopOwnedProcess, stopOwnedGroup, allocateReportDir, resolveChrome };
+module.exports = { run, parseArgs, FIXTURE, startDaemon, writeProfile, freePort, onceExit, stopOwnedProcess, stopOwnedGroup, allocateReportDir, resolveChrome, fixtureDaemonEnv };

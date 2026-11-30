@@ -167,22 +167,36 @@ def _machines_from_payload(payload: object) -> tuple[MachineConfig, ...]:
     return machines
 
 
+def machines_source(env: dict[str, str] | None = None, cwd: Path | None = None):
+    """Select inline JSON, a file, or the local-only fallback in daemon order."""
+    env = env or os.environ
+    inline = env.get("PENTACLE_MACHINES_JSON")
+    if inline:
+        return "inline", inline
+    file_name = env.get("PENTACLE_MACHINES_FILE")
+    if file_name:
+        config_path = Path(file_name)
+        if config_path.parts[:1] == ("~",):
+            config_path = Path(env.get("HOME") or str(Path.home())).expanduser().joinpath(*config_path.parts[1:])
+        else:
+            config_path = config_path.expanduser()
+        if cwd is not None and not config_path.is_absolute():
+            config_path = cwd / config_path
+    else:
+        home = Path(env.get("HOME") or str(Path.home())).expanduser()
+        config_path = home.joinpath(*Path(DEFAULT_MACHINES_FILE).parts[1:])
+    return ("file", config_path) if config_path.exists() else ("local", None)
+
+
 def load_machines(env: dict[str, str] | None = None) -> tuple[MachineConfig, ...]:
     """v1's resolution order, verbatim: inline `PENTACLE_MACHINES_JSON`, then
     `PENTACLE_MACHINES_FILE`, then `~/.config/pentacle-stream/machines.json`,
     else a single local machine. No peers configured => v2 is localhost-only."""
-    env = env or os.environ
-    inline = env.get("PENTACLE_MACHINES_JSON")
-    if inline:
-        return _machines_from_payload(json.loads(inline))
-    file_name = env.get("PENTACLE_MACHINES_FILE")
-    if file_name:
-        config_path = Path(file_name).expanduser()
-    else:
-        home = Path(env.get("HOME") or str(Path.home())).expanduser()
-        config_path = home / ".config/pentacle-stream/machines.json"
-    if config_path.exists():
-        return _machines_from_payload(json.loads(config_path.read_text(encoding="utf-8")))
+    source, value = machines_source(env)
+    if source == "inline":
+        return _machines_from_payload(json.loads(value))
+    if source == "file":
+        return _machines_from_payload(json.loads(value.read_text(encoding="utf-8")))
     return (_default_local_machine(),)
 
 
@@ -242,16 +256,27 @@ def _ssh_control_dir() -> Path:
 _CONTROL_PATH_LIMIT = 100
 
 
-def ssh_control_path(ssh_target: str) -> Path | None:
-    """Return the deterministic, target-derived daemon control socket."""
+def resolve_ssh_control_path(ssh_target: str, *, required: bool = False) -> Path | None:
+    """Compute the socket path without changing the control directory."""
     control_dir = _ssh_control_dir()
     prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", ssh_target).strip("._-") or "target"
     digest = hashlib.sha256(ssh_target.encode()).hexdigest()[:16]
     path = control_dir / f"cm-{prefix[:24]}-{digest}.sock"
     if len(os.fsencode(path)) > _CONTROL_PATH_LIMIT:
-        return None
-    control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    control_dir.chmod(0o700)
+        path = control_dir / f"cm-{digest}.sock"
+        length = len(os.fsencode(path))
+        if length > _CONTROL_PATH_LIMIT:
+            if required:
+                raise ValueError(f"SSH control path {path} is {length} bytes (limit {_CONTROL_PATH_LIMIT})")
+            return None
+    return path
+
+
+def ssh_control_path(ssh_target: str) -> Path | None:
+    path = resolve_ssh_control_path(ssh_target)
+    if path is not None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
     return path
 
 

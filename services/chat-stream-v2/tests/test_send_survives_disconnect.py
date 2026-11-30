@@ -20,6 +20,7 @@ import pytest
 
 from server import Server
 from _shared import operator_auth
+from main import assemble_server
 
 
 class _FakeWebSocket:
@@ -89,7 +90,7 @@ def test_send_survives_submitter_disconnect_v2(tmp_path, verb) -> None:
     """Several accepted sends complete after the client disconnects."""
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         server.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operators.json")
         _, envelope = server.operator_credential_registry.issue("pentacle")
         credential = operator_auth.decode_envelope(envelope)
@@ -145,7 +146,7 @@ def test_held_connection_send_still_delivers_result_v2(tmp_path) -> None:
     asserted here.)"""
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         server.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operators.json")
         _, envelope = server.operator_credential_registry.issue("pentacle")
         credential = operator_auth.decode_envelope(envelope)

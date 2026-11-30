@@ -45,11 +45,17 @@ async def main():
     # empty fixture schema before the strict guard; never read its contents.
     with sqlite3.connect(root / "sessions.db") as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+        # The rollback rehearsal's predecessor source defines no such index.
+        if hasattr(store_module, "QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL"):
+            conn.execute(store_module.QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL)
     guard = install(root)
     store_capacity_retry.load = lambda conn, sid: None
     store = Store(str(root / "sessions.db"))
     store.start()
     sessions = Sessions(store, local_host="fixture")
+    if hasattr(sessions, "hooks"):  # since D5 P2 assembly attaches the routing overlay
+        from routing_integrity import overlay_inventory_episode
+        sessions.hooks.on_row_rebuilt = lambda sid, row: overlay_inventory_episode(store, sid, row)
     await sessions.refresh()
     if await store.fetch_session("fixture", "replay") is None:
         await sessions.open("fixture", "replay", provider=provider, jsonl_path=str(transcript),
@@ -65,6 +71,9 @@ async def main():
     pump = Ingest(store, sessions, None, broadcast, local_host="fixture", recent_limit=10000,
                   routing_integrity=routing, provenance=provenance,
                   config=IngestConfig(max_events_per_pass=4096))
+    if hasattr(pump, "hooks"):  # since D5 P9 assembly attaches the ingest reactions
+        from main import attach_ingest_reactions
+        attach_ingest_reactions(pump)
     calls = Counter()
     injected = []
     writes = []

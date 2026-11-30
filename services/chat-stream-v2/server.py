@@ -57,8 +57,10 @@ except ImportError:  # pragma: no cover
 
 from _shared import operator_auth
 from _shared.asset_schema import hosted_dashboard_policy
-from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, validate_send_attachments
+from _shared.report_payload_v1 import is_advisor_rule_report
+from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
 from tmux_transport import sanitize_injectable
+from ingest import BROADCAST_FAILED
 import store_lifecycle_authority as lifecycle_authority
 from loop_watchdog import RequestTiming, request_timing
 import store_consent as consent
@@ -74,10 +76,13 @@ from seat_token_telemetry import (
     TOKEN_REASON_WRONG_SEAT,
 )
 from sessions import VerbError, _finish_despite_cancel, with_bootstrap_state
-from store import STREAM_TOKEN_HASH_VERSION, role_source_for
+from design_links import validate_design_link
+from store import SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
+from daemon_identity import (
+    MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
+)
 from machine_stats import validate_machine_stats
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
-from assistant_lane_rulings import AssistantLaneRulings
 from v2_runtime import primary_assistant_name
 
 log = logging.getLogger("chat_streamd_v2.server")
@@ -223,6 +228,9 @@ class _AuthDiagnostic:
 
 
 import report_producer
+
+_ProducerConfigs = tuple[report_producer.ReportProducer | None, wmi_brief_producer.BriefProducer | None]
+_ProducerInputs = tuple[_ProducerConfigs, dict[str, str | None], dict[Path, str | None]]
 
 SYSTEM_PRODUCER_STREAM_TOKEN_ENV = "PENTACLE_SYSTEM_PRODUCER_STREAM_TOKEN"
 SYSTEM_PRODUCER_STREAM_TOKEN_FILE_ENV = "PENTACLE_SYSTEM_PRODUCER_STREAM_TOKEN_FILE"
@@ -449,19 +457,39 @@ class _RequestCredit:
 
 Handler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
+
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class ServerHooks:
+    """Facts the server just recorded; `main.assemble_server` attaches the
+    reactions. Each runs at its stage with the caller's await and handling."""
+    on_broadcast_failed: Callable[[str], Awaitable[None]] = _ignore_async
+    on_scoped_blob_uploaded: Callable[[str, str], Awaitable[None]] = _ignore_async
+    on_token_checked: Callable[..., None] = _ignore
+    on_spawn_unfrozen: Callable[[], Awaitable[None]] = _ignore_async
+    on_assistant_rebound: Callable[[Any], None] = _ignore
+
+
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
 # coalesces full state; append-only chat events on a stuck client disconnect it.
 CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "256"))
 CLIENT_SEND_QUEUE_WARN_RATIO = 0.80
 COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
     "host.status", "session.inventory", "working.state",
-    "schedule.inventory",
+    "schedule.inventory", "work_lanes.inventory",
     "hosts.stats",
     # A complete replacement: a slow client only needs the newest limits frame.
     "limits.update",
 })
 EARLY_COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
-    "session.inventory", "working.state", "hosts.stats",
+    "session.inventory", "working.state", "hosts.stats", "work_lanes.inventory",
 })
 #: Bounded backfill clamp (lifted): a client can never pull more than this many
 #: recent events in one `request_stream_events`. Env-overridable like v1.
@@ -474,6 +502,9 @@ STREAM_EVENTS_PAGE_MAX = 8
 # resumable frame is assembled to this fixed wire budget; unlike the retired
 # whole-reply cap, no oversized history is fetched and then trimmed.
 STREAM_EVENTS_FRAME_BUDGET_BYTES = 900 * 1024
+# Compact session fields a mobile summary client does not consume. Keeping them
+# off its inventory keeps that frame at its slim size.
+_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity", "summary_source_event"})
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -492,6 +523,8 @@ class _EncodedFrame:
 
     frame_type: str
     payload: str
+    event_count: int = 0
+    wire_bytes: int = 0
 
 
 def _encode_frame(payload: Any) -> str:
@@ -510,6 +543,7 @@ def _event_frame_parts(
     request_id: Any,
     stream_id: str,
     complete: bool,
+    session_generation: str | None = None,
 ) -> tuple[bytes, bytes]:
     """Return the JSON prefix/suffix around the events array.
 
@@ -523,6 +557,8 @@ def _event_frame_parts(
         "events": [],
         "complete": complete,
     }
+    if session_generation:
+        envelope["session_generation"] = session_generation
     if request_id is not None:
         envelope["request_id"] = request_id
     encoded = _json_bytes(envelope)
@@ -616,6 +652,7 @@ def _assemble_event_frames(
     request_id: Any,
     stream_id: str,
     force_chunks: bool,
+    session_generation: str | None = None,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
 
@@ -631,6 +668,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=True,
+        session_generation=session_generation,
     )
     direct_size = len(direct_prefix) + len(direct_suffix)
     direct_size += sum(len(item) for item in event_json) + max(0, len(event_json) - 1)
@@ -638,6 +676,7 @@ def _assemble_event_frames(
         return [_EncodedFrame(
             direct_type,
             (direct_prefix + b",".join(event_json) + direct_suffix).decode("utf-8"),
+            len(events), direct_size,
         )]
 
     chunk_type = "request_stream_events.chunk"
@@ -646,6 +685,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=False,
+        session_generation=session_generation,
     )
     base_size = len(chunk_prefix) + len(chunk_suffix)
     frames: list[_EncodedFrame] = []
@@ -659,7 +699,7 @@ def _assemble_event_frames(
         payload = chunk_prefix + b",".join(ordered) + chunk_suffix
         if len(payload) > STREAM_EVENTS_FRAME_BUDGET_BYTES:  # pragma: no cover
             raise RuntimeError("request_stream_events chunk exceeded its byte budget")
-        frames.append(_EncodedFrame(chunk_type, payload.decode("utf-8")))
+        frames.append(_EncodedFrame(chunk_type, payload.decode("utf-8"), len(ordered), len(payload)))
 
     for event, encoded_event in zip(reversed(events), reversed(event_json)):
         if base_size + len(encoded_event) > STREAM_EVENTS_FRAME_BUDGET_BYTES:
@@ -688,7 +728,8 @@ def _encoded_stream_events_error(request_id: Any, error: str) -> _EncodedFrame:
     }
     if request_id is not None:
         payload["request_id"] = request_id
-    return _EncodedFrame("request_stream_events.error", _json_bytes(payload).decode("utf-8"))
+    encoded = _json_bytes(payload)
+    return _EncodedFrame("request_stream_events.error", encoded.decode("utf-8"), wire_bytes=len(encoded))
 
 # v1 handshake parity: the daemon SPEAKS FIRST with an unsolicited `welcome`
 # frame the instant a client connects (v1 chat_streamd.py:19120-19139). The
@@ -704,6 +745,11 @@ def _welcome_frame(*, nonce: str, expires_at: float, runtime_sha: str = "") -> d
     return {
         "type": "welcome",
         "runtime_sha": runtime_sha,
+        "release_sha": runtime_sha,
+        "schema_version": SCHEMA_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        "min_protocol_version": MIN_PROTOCOL_VERSION,
+        "max_protocol_version": MAX_PROTOCOL_VERSION,
         "auth_required": True,
         "auth": {
             "operator": {
@@ -716,8 +762,17 @@ def _welcome_frame(*, nonce: str, expires_at: float, runtime_sha: str = "") -> d
     }
 
 
+#: Verbs that put input into a pane or commit an answer. An admitted one
+#: outlives its submitting connection and is drained at shutdown; once the
+#: drain begins, a new one is refused before anything is recorded.
+_INPUT_VERBS = frozenset({
+    "send", "tell", "compact", "notification.resolve", "notification.resolve_by_dedup", "prompt.answer",
+    "voice_answer.answer",
+})
+
+
 def _is_send_frame(raw: Any) -> bool:
-    """Cheap pre-dispatch peek for send and answer mutations. Used to
+    """Cheap pre-dispatch peek for input verbs (`_INPUT_VERBS`). Used to
     let accepted durable work outlive the submitting connection
     (spec_example_2026_01). Any
     parse failure falls through to the normal (connection-scoped) path."""
@@ -725,10 +780,7 @@ def _is_send_frame(raw: Any) -> bool:
         msg = json.loads(raw)
     except (TypeError, ValueError):
         return False
-    return isinstance(msg, dict) and str(msg.get("type") or "") in {
-        "send", "compact", "notification.resolve", "notification.resolve_by_dedup", "prompt.answer",
-        "voice_answer.answer",
-    }
+    return isinstance(msg, dict) and str(msg.get("type") or "") in _INPUT_VERBS
 
 
 class Server:
@@ -782,11 +834,7 @@ class Server:
         self.store = store
         self.sessions = sessions
         self.spawnctl = spawnctl
-        self.token_telemetry = (
-            token_telemetry
-            or getattr(spawnctl, "token_telemetry", None)
-            or SeatTokenTelemetry()
-        )
+        self.token_telemetry = token_telemetry or getattr(spawnctl, "token_telemetry", None)
         self.comms = comms
         # Attached by main after the durable store is available.  Keeping it
         # optional makes old deployments and focused unit servers unchanged.
@@ -795,7 +843,7 @@ class Server:
         # only the single alias, so the resolver below falls back to it.
         self.assistant_composite: Any = None
         self.assistant_composites: dict[str, Any] = {}
-        self.lane_rulings = AssistantLaneRulings(self) if store is not None else None
+        self.lane_rulings = None
         #: The peer probe pool. When present, `hello`/`snapshot` serves its live
         #: hosts dict (local entry + every peer's binary reachability); absent,
         #: the snapshot carries the local-only entry (unit tests).
@@ -814,11 +862,15 @@ class Server:
         #: its verb handlers are merged into the dispatch table.
         self.notify: Any = None
         self.work_lanes: Any = None
+        self._lane_detail_history: dict[str, dict[str, dict[str, str]]] = {}
         #: Assigned by `main.py` after construction. The blob store owns partial
         #: upload state; the server tears down a closed connection's uploads
         #: through it (spec: the connection is an upload's one owning path).
         self.blobs: Any = None
         self.error_alerts: Any = None
+        self.hooks = ServerHooks()
+        #: Monotonic time of the last broadcast-failure close, daemon-wide.
+        self._broadcast_failure_closed_at: float | None = None
         #: Assigned by `main.py` after construction. Its fixed-order cache is
         #: projected into subscribed hello snapshots as `limits`.
         self.limits: Any = None
@@ -851,6 +903,8 @@ class Server:
         #: gone client). Durable receipt queryability is supplied separately by
         #: the append-only receipt log, never by this task registry.
         self._detached_send_tasks: set[asyncio.Task] = set()
+        #: Set by `drain_input` at the start of shutdown; refuses new input.
+        self._input_stopping = False
         self._admission_connections = 0
         self._admission_connection_limit = max(1, int(os.environ.get("PENTACLE_ADMIT_CONNECTIONS", 32)))
         self._admission_pools = {name: _RequestPool(name, limits)
@@ -1072,17 +1126,10 @@ class Server:
             "reconcile.status": self._on_reconcile_status,
         }
         self.local_host = local_host
-        from host_transfer import HostTransfer
-        self.host_transfer = HostTransfer(self)
+        self.host_transfer: Any = None
+        self.watch_wake: Any = None
         if self.sessions is not None:
-            self.sessions.actor_effect_lock = self.host_transfer.actor_lock
-        self.handlers['assistant.transfer'] = self.host_transfer.operation
-        from watch_wake import WatchWake
-        self.watch_wake = WatchWake(getattr(self.sessions, "store", None), self.sessions)
-        self.handlers.update(self.watch_wake.wire_handlers())
-        # Operator-only adapter to the Cosmo household store (Pentacle Personal).
-        from household import Household
-        self.handlers.update(Household().wire_handlers())
+            self.sessions.retry_self_close_intent = self._retry_self_close_intent
         self.runtime_sha = ""
         self._host_stats: dict[str, dict[str, Any]] = {}
         self._host_stats_order_lock = asyncio.Lock()
@@ -1219,6 +1266,27 @@ class Server:
     async def serve_forever(self) -> None:
         assert self._ws_server is not None, "bind() must be called before serve_forever()"
         await self._ws_server.serve_forever()
+
+    def begin_stopping(self) -> None:
+        """The stop transition, the one place the stopping flag is set: input
+        verbs are refused retryably from here on and spawn admission closes.
+        Synchronous, so the signal handler runs it the instant a stop is
+        requested, even mid-boot; boot never reopens either once it is set."""
+        self._input_stopping = True
+        self.spawn_ready.clear()
+
+    @property
+    def stopping(self) -> bool:
+        return self._input_stopping
+
+    async def drain_input(self, timeout: float) -> int:
+        """Wait up to `timeout` for admitted input (each may already have
+        committed its pre-input record) to finish its paste and outcome record
+        while the Store still runs. Returns how many are still running; `close`
+        keeps its own bounded wait for them."""
+        if self._detached_send_tasks:
+            await asyncio.wait(tuple(self._detached_send_tasks), timeout=max(0.0, timeout))
+        return len(self._detached_send_tasks)
 
     async def close(self, *, deadline: float | None = None) -> None:
         """Stop serving. `deadline` (monotonic) is the daemon's shutdown
@@ -1961,9 +2029,12 @@ class Server:
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
-        queued_policy = getattr(self, "queued_send_now", None)
-        if queued_policy is not None and frame_type == "chat.event":
-            queued_policy.request_tick()
+        if frame_type == BROADCAST_FAILED:
+            await self._close_failed_broadcast_stream(frame)
+            return
+        chat_wake = getattr(self, "chat_commit_wake", None)
+        if chat_wake is not None and frame_type == "chat.event":
+            chat_wake.wake()
         if frame_type == 'notification' and str((frame.get('notification') or {}).get('producer') or '').startswith('consent.'):
             await self._publish_consent()
             return
@@ -1974,7 +2045,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, str | None], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, str | None, bool], list[Any],
         ] = {}
         for websocket in tuple(recipients):
             if websocket in self._client_system_producers:
@@ -1997,6 +2068,7 @@ class Server:
                 bool(self._client_assistant_composite_v1.get(websocket, False)),
                 bool(self._client_work_lanes_v1.get(websocket, False)),
                 self._scoped_stream_for(websocket),
+                frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():
@@ -2250,14 +2322,34 @@ class Server:
                 self._evict_superseded_queue_frames(queue)
         return True
 
-    def _drop_slow_consumer(self, websocket: Any) -> None:
+    def _drop_slow_consumer(self, websocket: Any, reason: str = "slow_consumer") -> None:
         state = self._connection_diagnostics.get(websocket)
         if state is not None:
             state.local_close = True
-        self._diag_force(websocket, initiator="server", cause="slow_consumer",
-                         cause_source="server_policy", code=1011, reason="slow_consumer")
+        self._diag_force(websocket, initiator="server", cause=reason,
+                         cause_source="server_policy", code=1011, reason=reason)
         self._unregister_client(websocket)
-        asyncio.create_task(self._close_ws(websocket, 1011, "slow_consumer"))
+        asyncio.create_task(self._close_ws(websocket, 1011, reason))
+
+    async def _close_failed_broadcast_stream(self, frame: dict[str, Any]) -> None:
+        """Drop the subscribers of every listed stream (1011) to refetch, at most once per 60 s daemon-wide; then alert."""
+        stream_ids, site = [str(s) for s in frame.get("stream_ids") or ()], str(frame.get("site") or "")
+        now, last = _monotonic(), self._broadcast_failure_closed_at
+        if last is None or now - last >= 60:
+            self._broadcast_failure_closed_at = now
+            probes = [{"event": {"stream_id": s}} for s in stream_ids]
+            for websocket in tuple(self._clients):
+                # The recipients `broadcast` would choose; the sync filter after the await rechecks rejection.
+                if websocket in self._client_system_producers or not (
+                        self._is_loopback_client(websocket) or self._operator_authenticated(websocket)
+                        or (await self._auth_context(websocket, {})).get("token_verified")):
+                    continue
+                if any(self._frame_for_client(websocket, "chat.event", p) is not None for p in probes):
+                    self._drop_slow_consumer(websocket, "broadcast_failed")
+        try:
+            await self.hooks.on_broadcast_failed(site)
+        except Exception as exc:  # noqa: BLE001 - a stopping Store must not mask the caller's failure
+            log.error("broadcast failure alert failed streams=%s: %s", ",".join(stream_ids), exc)
 
     @staticmethod
     async def _close_ws(websocket: Any, code: int, reason: str) -> None:
@@ -2405,6 +2497,20 @@ class Server:
 
         verb = str(msg.get("type") or "")
         request_id = msg.get("request_id")
+        # A declared protocol outside this daemon's compatibility window is
+        # rejected before recording client identity, authentication state, or
+        # any hello side effect. Legacy peers omit the field and retain the v2
+        # handshake behavior.
+        if verb == "hello" and "protocol_version" in msg:
+            peer_protocol = msg.get("protocol_version")
+            if (type(peer_protocol) is not int
+                    or not MIN_PROTOCOL_VERSION <= peer_protocol <= MAX_PROTOCOL_VERSION):
+                return [{
+                    "type": "hello.error", "request_id": request_id,
+                    "error_code": "unsupported_protocol",
+                    "supported_protocol_min": MIN_PROTOCOL_VERSION,
+                    "supported_protocol_max": MAX_PROTOCOL_VERSION,
+                }]
         if websocket is not None:
             first_proof_hello = (verb == "hello" and msg.get("client") == "fast-contact-proof-v1"
                                  and websocket not in self._client_identities
@@ -2549,10 +2655,7 @@ class Server:
             auth = dispatch_msg["_auth_context"]
             code = None
             if verb not in {"ping", "pong", "hello", "enroll", "event.push", "host.stats"}:
-                if not any(auth.get(key) for key in (
-                    "operator_authenticated", "token_verified", "service_authenticated",
-                    "scoped_principal",
-                )) and not self._independent_recovery_admitted(verb, dispatch_msg, auth):
+                if not self._positively_authenticated(auth) and not self._independent_recovery_admitted(verb, dispatch_msg, auth):
                     code = "authentication_required"
             # Every transport requires authentication. Local-admin recovery
             # cannot mint credentials or change spawn admission; a verified seat
@@ -2630,23 +2733,44 @@ class Server:
             if decision is not None and decision.websocket is websocket:
                 self._diag_auth_finish(decision)
         actor_reset = None
+        ingress_reset = None
+        account_runtime = getattr(self, "account_runtime", None)
         try:
+            if self._input_stopping and verb in _INPUT_VERBS:
+                # Nothing is recorded, so the same id delivers once after boot.
+                raise VerbError("daemon_stopping", "daemon is restarting; nothing was sent; retry with the same id",
+                                retryable=True, action_committed=False, submission_confirmed=False,
+                                phase="not_started")
             auth = dispatch_msg.get('_auth_context') or {}
+            if (account_runtime is not None and verb in {"tell", "send", "spawn"} and websocket is not None
+                    and self._recovery_ingress(auth, dispatch_msg)):
+                ingress_reset = account_runtime.mint_ingress(verb)
             if (auth.get('token_verified') and auth.get('session_generation')
                     and not auth.get('dot_principal') and verb not in {'assistant.transfer','hello','ping'}):
                 actor = (auth.get('stream_id'), auth.get('session_generation'))
                 await self.store.require_current_actor(*actor)
                 actor_reset = host_transfer.actor_context.set(actor)
-            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events'}:
+            # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
+            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
+                                                        'event.push'}:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
                         return [self._auth_error_frame(verb, request_id, "authentication_required")]
-                    reply = await handler(dispatch_msg)
+                    if (handler == self._on_report and websocket in self._clients
+                            and is_advisor_rule_report(dispatch_msg)):
+                        reply = await self._on_report(dispatch_msg, connected_seat=True)
+                    else:
+                        reply = await handler(dispatch_msg)
             else:
                 if self._rejected_rpc(websocket, verb):
                     return [self._auth_error_frame(verb, request_id, "authentication_required")]
-                reply = await handler(dispatch_msg)
+                if websocket is not None and handler == self._on_send:
+                    reply = await self._on_send(
+                        dispatch_msg, admit_operator=lambda: self._registered_operator_admission(websocket, auth),
+                    )
+                else:
+                    reply = await handler(dispatch_msg)
         except (VerbError, StatusCardError, host_transfer.TransferError) as exc:  # expected business failures
             reply = {"type": f"{verb}.error", "error_code": exc.code, "error": str(exc),
                      **getattr(exc, "extra", {})}
@@ -2654,6 +2778,8 @@ class Server:
             log.error("handler failed")
             reply = {"type": f"{verb}.error", "error_code": "internal_error", "error": str(exc)}
         finally:
+            if ingress_reset is not None:
+                account_runtime.reset_ingress(ingress_reset)
             if actor_reset is not None:
                 host_transfer.actor_context.reset(actor_reset)
         # A streaming handler returns an async iterator; it sets `request_id` on
@@ -2669,9 +2795,7 @@ class Server:
                 and frames[0].get("type") == "upload_blob.ok" and frames[0].get("blob_sha")):
             cred = str(dispatch_msg.get("_auth_context", {}).get("credential_id") or "")
             if cred:
-                await self.store.record_scoped_owner(
-                    kind="blob", key=str(frames[0]["blob_sha"]), credential_id=cred,
-                )
+                await self.hooks.on_scoped_blob_uploaded(str(frames[0]["blob_sha"]), cred)
         if any(frame.get("error_code") == "unsupported_in_v2" for frame in frames):
             # Some lifted handlers reject a supported wire verb with the same
             # capability-gap code instead of falling through the dispatch table.
@@ -2792,6 +2916,9 @@ class Server:
                 "credential_id": trust.credential_id,
             })
             return self._diag_auth_result(websocket, msg, context, started)
+        configs = report_producer.load(), wmi_brief_producer.load()
+        file_sources = self._file_token_sources(configs)
+        producer_inputs: _ProducerInputs = (configs, file_sources, {})
         bound_system_actor = self._client_system_producers.get(websocket)
         if bound_system_actor is not None:
             claim = str(msg.get("from_stream_id") or "").strip()
@@ -2799,20 +2926,20 @@ class Server:
             credentials_changed = bool(
                 (claim and claim != bound_system_actor)
                 or (token_was_supplied and not self._verify_system_producer_token(
-                    msg.get("stream_token"), bound_system_actor
+                    msg.get("stream_token"), bound_system_actor, producer_inputs
                 ))
             )
-            if (bound_system_actor in self._file_token_sources()
+            if (bound_system_actor in file_sources
                     or wmi_brief_producer.is_actor(bound_system_actor)):
                 # Re-read the credential even on tokenless bound connections.
                 # Removal/rotation must revoke old sockets as well as new ones.
-                expected = self._system_producer_token(bound_system_actor)
+                expected = self._system_producer_token(bound_system_actor, producer_inputs)
                 credentials_changed = credentials_changed or not expected or (
                     hashlib.sha256(expected.encode("utf-8")).hexdigest()
                     != self._client_token_hashes.get(websocket)
                 )
             if wmi_brief_producer.is_actor(bound_system_actor):
-                configured = wmi_brief_producer.load()
+                configured = configs[1]
                 credentials_changed = credentials_changed or configured is None or (
                     configured != self._client_brief_configs.get(websocket)
                 )
@@ -2829,10 +2956,9 @@ class Server:
         # On asset.list `producer` is a row filter (report boards list a spec
         # by its producer id), not an identity claim.
         producer = "" if msg.get("type") == "asset.list" else str(msg.get("producer") or "").strip()
-        cd_token_matches = self._verify_system_producer_token(msg.get("stream_token"))
-        file_sources = self._file_token_sources()
+        cd_token_matches = self._verify_system_producer_token(msg.get("stream_token"), inputs=producer_inputs)
         file_token_matches = {
-            actor: self._verify_system_producer_token(msg.get("stream_token"), actor)
+            actor: self._verify_system_producer_token(msg.get("stream_token"), actor, producer_inputs)
             for actor in file_sources
         }
         producer_ids = {FIXED_SYSTEM_PRODUCER_STREAM_ID, *file_sources}
@@ -2852,12 +2978,12 @@ class Server:
             authenticated = bool(
                 enabled and claim == configured_id
                 and msg.get("type") == "hello"
-                and self._valid_system_producer_hello(msg, configured_id)
+                and self._valid_system_producer_hello(msg, configured_id, producer_inputs)
             )
             if authenticated:
                 self._client_system_producers[websocket] = configured_id
                 if wmi_brief_producer.is_actor(configured_id):
-                    self._client_brief_configs[websocket] = wmi_brief_producer.load()
+                    self._client_brief_configs[websocket] = configs[1]
                 if configured_id in file_sources:
                     self._client_token_hashes[websocket] = hashlib.sha256(
                         msg["stream_token"].encode("utf-8")
@@ -2945,20 +3071,12 @@ class Server:
                     self._client_token_hashes[websocket] = token_hash
 
         if reason_code == TOKEN_REASON_VERIFIED:
-            self.token_telemetry.record_verification(
-                reason_code=TOKEN_REASON_VERIFIED,
-                stream_id=owner or claim,
-                operation=operation,
-            )
+            checked = {"reason_code": TOKEN_REASON_VERIFIED, "stream_id": owner or claim}
         else:
             self._client_authenticated_streams.pop(websocket, None)
             self._client_token_hashes.pop(websocket, None)
-            telemetry_stream_id = ""
-            self.token_telemetry.record_verification(
-                reason_code=reason_code or TOKEN_REASON_INTERNAL_ERROR,
-                stream_id=telemetry_stream_id,
-                operation=operation,
-            )
+            checked = {"reason_code": reason_code or TOKEN_REASON_INTERNAL_ERROR, "stream_id": ""}
+        self.hooks.on_token_checked(**checked, operation=operation)
         token_verified = reason_code == TOKEN_REASON_VERIFIED
         context.update(
             {
@@ -2999,7 +3117,7 @@ class Server:
         return producer.stream_id if producer is not None else None
 
     @staticmethod
-    def _file_token_sources() -> dict[str, str | None]:
+    def _file_token_sources(configs: _ProducerConfigs | None = None) -> dict[str, str | None]:
         """Fixed principals whose credential is a user-owned 0600 token file,
         re-read on every RPC (removal/rotation revokes bound sockets too)."""
         sources = {
@@ -3011,57 +3129,61 @@ class Server:
         }
         from provider_accounts import watcher_sources
         sources.update(watcher_sources())
-        producer = report_producer.load()
+        producer, brief = configs if configs is not None else (report_producer.load(), wmi_brief_producer.load())
         if producer is not None:
             sources[producer.stream_id] = producer.token_file
-        brief = wmi_brief_producer.load()
         if brief is not None:
             sources[brief.stream_id] = brief.token_file
         return sources
 
     @staticmethod
-    def _system_producer_token(actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID) -> str | None:
+    def _system_producer_token(
+        actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID, inputs: _ProducerInputs | None = None
+    ) -> str | None:
         # Fixed principals only; no registry or generic service authority.
+        if inputs is None:
+            configs = report_producer.load(), wmi_brief_producer.load()
+            inputs = configs, Server._file_token_sources(configs), {}
+        (report, brief), sources, reads = inputs
         if wmi_brief_producer.is_actor(actor):
-            brief = wmi_brief_producer.load()
-            report = report_producer.load()
             if brief is None or brief.stream_id != actor or (report is not None and report.stream_id == actor):
                 return None
-        sources = Server._file_token_sources()
         if actor in sources:
-            expected = Server._read_token_path(sources[actor], strict=True)
+            expected = Server._read_token_path(sources[actor], reads, strict=True)
             if not expected:
                 return None
             # A file principal never shares a credential with the CD producer
             # or with another file principal: a shared value is refused.
-            others = [Server._system_producer_token(FIXED_SYSTEM_PRODUCER_STREAM_ID)]
-            others += [Server._read_token_path(path, strict=False) for other, path in sources.items() if other != actor]
+            others = [Server._system_producer_token(FIXED_SYSTEM_PRODUCER_STREAM_ID, inputs)]
+            others += [Server._read_token_path(path, reads, strict=False) for other, path in sources.items() if other != actor]
             for other in others:
                 if other and hmac.compare_digest(expected.encode("utf-8"), other.encode("utf-8")):
                     return None
             return expected
         if actor == FIXED_SYSTEM_PRODUCER_STREAM_ID:
-            return Server._read_token_path(os.environ.get(SYSTEM_PRODUCER_STREAM_TOKEN_FILE_ENV), strict=False)
+            return Server._read_token_path(os.environ.get(SYSTEM_PRODUCER_STREAM_TOKEN_FILE_ENV), reads, strict=False)
         return None
 
     @staticmethod
-    def _read_token_path(token_file: str | None, *, strict: bool) -> str | None:
+    def _read_token_path(token_file: str | None, reads: dict[Path, str | None], *, strict: bool) -> str | None:
         if not token_file:
             return None
         try:
             path = Path(token_file).expanduser()
             if strict and not report_producer.private_file(path):
                 return None
-            expected = path.read_text(encoding="utf-8").strip()
+            if path not in reads:
+                reads[path] = None  # Remember a failed read too.
+                reads[path] = path.read_text(encoding="utf-8").strip() or None
+            return reads[path]
         except (OSError, ValueError, UnicodeError):
             return None
-        return expected or None
 
     @staticmethod
     def _verify_system_producer_token(
-        token: Any, actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID
+        token: Any, actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID, inputs: _ProducerInputs | None = None
     ) -> bool:
-        expected = Server._system_producer_token(actor)
+        expected = Server._system_producer_token(actor, inputs)
         return bool(expected and isinstance(token, str) and hmac.compare_digest(expected.encode("utf-8"), token.encode("utf-8")))
 
     @staticmethod
@@ -3072,12 +3194,12 @@ class Server:
         return frame
 
     def _valid_system_producer_hello(
-        self, msg: dict[str, Any], actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID
+        self, msg: dict[str, Any], actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID, inputs: _ProducerInputs | None = None
     ) -> bool:
         subscribe = msg.get("subscribe")
         return bool(
             msg.get("from_stream_id") == actor
-            and self._verify_system_producer_token(msg.get("stream_token"), actor)
+            and self._verify_system_producer_token(msg.get("stream_token"), actor, inputs)
             and isinstance(subscribe, dict)
             and subscribe.get("snapshot") is False
             and subscribe.get("mode") == "rpc"
@@ -3456,13 +3578,25 @@ class Server:
         websocket = msg.get("_client_websocket")
         return bool(websocket is not None and self._client_assistant_composite_v1.get(websocket, False))
 
+    def _uses_mobile_summary(self, websocket: Any) -> bool:
+        state = self._connection_diagnostics.get(websocket)
+        return (
+            state is not None
+            and state.client_metadata_source == "verified_credential"
+            and state.client_kind == "mobile"
+            and self._client_events_mode.get(websocket) == "summary"
+        )
+
     @staticmethod
-    def _summary_snapshot_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _summary_snapshot_sessions(
+        sessions: list[dict[str, Any]], *, mobile: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return v1-compatible compact session rows for summary-mode hello.
 
         The full inventory stays authoritative for normal subscribers.  Summary
         subscribers receive the sidebar fields, but never persistence-only
         columns such as token hashes, transcript paths, or reopen bookkeeping.
+        A mobile summary client also skips fields it does not consume.
         """
         fields = (
             "stream_id", "host", "session_name", "provider", "display_name",
@@ -3483,7 +3617,10 @@ class Server:
             "turn_state_since", "turn_state_sources", "host_status",
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
+            "summary_source_event",
         )
+        if mobile:
+            fields = tuple(field for field in fields if field not in _MOBILE_SUMMARY_OMITTED_FIELDS)
         legacy = frozenset({
             "stream_id", "host", "session_name", "provider", "display_name", "role",
             "phase", "visibility", "online", "pending", "working", "working_label",
@@ -3585,7 +3722,9 @@ class Server:
             # broadcast. Full-size inventory frames head-of-line-block the
             # focused-liveness pong on a slow link (focused_heartbeat churn).
             if self._client_events_mode.get(websocket) == "summary":
-                projected = self._summary_snapshot_sessions(projected)
+                projected = self._summary_snapshot_sessions(
+                    projected, mobile=self._uses_mobile_summary(websocket),
+                )
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
             event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -3605,6 +3744,8 @@ class Server:
                 return None
         if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
             return None
+        if frame_type == "working.state" and self._uses_mobile_summary(websocket):
+            return {key: value for key, value in payload.items() if key != "assistant_activity"}
         return dict(payload)
 
     def _scoped_credential_revoked(self, credential_id: str, client_kind: str) -> bool:
@@ -3682,6 +3823,44 @@ class Server:
             and trust.client_kind in operator_auth.CLIENT_KINDS
             and not self._scoped_credential_revoked(trust.credential_id, trust.client_kind)
         )
+
+    def _registered_operator_admission(self, websocket, auth):
+        """Mint an in-process capability whose socket must still be trusted at INSERT."""
+        trust = self._connection_trust.get(websocket)
+        if (websocket not in self._clients or not self._operator_authenticated(websocket)
+                or trust is None or not trust.credential_id
+                or auth.get("token_verified") or auth.get("service_attempted")
+                or auth.get("local_admin_verified")):
+            return None
+        principal = f"operator:{trust.credential_id}"
+        if auth.get("operator_principal") != principal:
+            return None
+
+        def current_principal():
+            if (websocket in self._clients and self._operator_authenticated(websocket)
+                    and self._connection_trust.get(websocket) is trust):
+                return principal
+            return None
+
+        return current_principal
+
+    @staticmethod
+    def _positively_authenticated(auth: dict[str, Any]) -> bool:
+        """The per-request principal proof; a loopback bootstrap supplies none."""
+        return any(auth.get(key) for key in (
+            "operator_authenticated", "token_verified", "service_authenticated",
+            "scoped_principal",
+        ))
+
+    @classmethod
+    def _recovery_ingress(cls, auth: dict[str, Any], msg: dict[str, Any]) -> bool:
+        if not cls._positively_authenticated(auth):
+            return False
+        if auth.get("token_verified") is True:
+            sender = str(auth.get("stream_id") or "")
+            supplied = msg.get("from_stream_id") or msg.get("actor_stream_id")
+            return bool(sender) and (supplied is None or str(supplied) == sender)
+        return True
 
     @staticmethod
     def _is_loopback_client(websocket: Any) -> bool:
@@ -3939,8 +4118,11 @@ class Server:
                 }
                 for row in snapshot_sessions
             ]
+        mobile_summary = self._uses_mobile_summary(websocket)
         if events_mode == "summary":
-            snapshot_sessions = self._summary_snapshot_sessions(snapshot_sessions)
+            snapshot_sessions = self._summary_snapshot_sessions(
+                snapshot_sessions, mobile=mobile_summary,
+            )
         snapshot: dict[str, Any] = {
             "type": "snapshot",
             "events_mode": events_mode,
@@ -3948,8 +4130,11 @@ class Server:
             # A client must not infer this from a version stamp: it needs an
             # explicit wire guarantee before it can safely close a same-name
             # target after a reconnect. Old daemons simply omit this field.
+            # The same holds for the additive history and preview identities.
             "capabilities": {
                 "close_expected_generation": True,
+                "history_session_generation": True,
+                **({} if mobile_summary else {"summary_source_event": True}),
                 **({"error_alerts_v1": True,
                     **({"outbound_commit_v1": True} if self.error_alerts.finisher is not None else {})}
                    if self.error_alerts is not None
@@ -3975,7 +4160,10 @@ class Server:
             "updates": [],
             "hosts": hosts,
             "working_states": {
-                stream_id: state
+                stream_id: (
+                    {key: value for key, value in state.items() if key != "assistant_activity"}
+                    if mobile_summary else state
+                )
                 for stream_id, state in working_states.items()
                 if "working.state" not in exclude_event_types
                 and self._stream_is_visible_to_client(
@@ -4012,8 +4200,10 @@ class Server:
         if self._any_composite_enabled():
             hello["capabilities"] = {"assistant_composite_v1": True}
         if self._work_lanes_capable_for_message(msg):
-            # The hello bootstrap carries the same projection as the push frame.
-            snapshot["work_lanes"] = await self.work_lanes.current()
+            # The hello bootstrap carries the same projection as the push frame;
+            # on a busy advisory reader the next frame is sent even if unchanged.
+            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True)
+            except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
         frames: list[dict[str, Any]] = [hello, snapshot]
@@ -4076,7 +4266,8 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            reply["work_lanes"] = await self.work_lanes.current()
+            try: reply["work_lanes"] = await self.work_lanes.current(read=True)
+            except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
     @staticmethod
@@ -4282,8 +4473,7 @@ class Server:
             if any(k in msg for k in ("maintenance_id","expected_maintenance_digest","expected_hold_digest","recover_expired_maintenance")):
                 raise VerbError("provider_cli_maintenance_unavailable","account runtime required")
             receipt = await self.spawnctl.clear_spawn_freeze(host)
-        if self.lane_rulings is not None:
-            await self.lane_rulings.tick()
+        await self.hooks.on_spawn_unfrozen()
         return receipt
 
     async def _on_reparent(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -4414,6 +4604,9 @@ class Server:
         return composite
 
     async def _on_tell(self, msg: dict[str, Any]) -> dict[str, Any]:
+        if "advisor_rule_message_id" in msg:
+            return await self.comms.tell_advisor_rule(
+                msg, composite=self._front_desk_composite(), lane_rulings=self.lane_rulings)
         if _is_primary_alias(msg.get("to_stream_id")):
             return await self._alias_tell(msg)
         host, name = await self.sessions.resolve(msg)
@@ -4429,7 +4622,7 @@ class Server:
                                               {**msg, "_fd_requested_to": target_stream_id})
         # Suppression is applied by Comms.tell, after its route/body/Codex guards
         # and under the tell_id idempotency ledger.
-        return await self.comms.tell(msg)
+        return await self.comms.tell({**msg, _INGRESS_ROUTE: True})
 
     async def _composite_tell(
         self, composite: Any, composite_stream_id: str, msg: dict[str, Any],
@@ -4462,7 +4655,7 @@ class Server:
             composite, composite_stream_id, from_stream_id, body, tell_id, str(msg.get("request_id") or ""),
             service_ingress_body=msg.get("_wmi_brief_ingress_body"),
             requested_to=str(msg.get("_fd_requested_to") or msg.get("to_stream_id") or composite_stream_id),
-            auth=auth,
+            auth=auth, ingress=True,
         )
         if delivered is not None:
             return delivered
@@ -4483,7 +4676,7 @@ class Server:
         self, composite: Any, composite_stream_id: str, from_stream_id: str,
         body: str, tell_id: str, request_id: str,
         *, service_ingress_body: str | None = None, requested_to: str | None = None,
-        auth: dict[str, Any] | None = None,
+        auth: dict[str, Any] | None = None, ingress: bool = False,
     ) -> dict[str, Any] | None:
         """Deliver one composite tell to the current bound pane.
 
@@ -4517,6 +4710,9 @@ class Server:
             logical = {"name": composite.config.name, "requested": requested_to or composite_stream_id,
                        "binding_revision": binding.get("revision"), "sender": verified or from_stream_id,
                        "aliases": await self.store.front_desk_aliases()}
+        if ingress and getattr(self, "account_runtime", None) is not None:
+            # Only the fresh external route, never a queue flush or notice.
+            self.account_runtime.arm_ingress("tell", target)
         reply = await self.comms.tell({
             "type": "tell", "to_stream_id": target, "host": host, "session_name": name,
             "from_stream_id": from_stream_id or composite_stream_id, "message": body,
@@ -4728,13 +4924,19 @@ class Server:
         return {**result, "type": "compact.error" if result.get("delivery") == "not_landed" else "compact.ok",
                 "request_id": request_id, "send_request_id": send_request_id}
 
-    async def _on_send(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_send(self, msg: dict[str, Any], *,
+                       admit_operator: Callable[[], Callable[[], str | None] | None] | None = None) -> dict[str, Any]:
         from provider_accounts import AccountError, reject_overrides
         try: reject_overrides(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
-        original_msg = msg
-        msg = desk_stamp.stamp_message(msg)
-        desk_dispatch = msg is not original_msg
+        msg, desk_label, desk_map_ok = desk_stamp.stamp_with_label(msg)
+        desk_dispatch = desk_label is not None
+        # Desk credentials are identified by the map. Before rollout, verify
+        # PENTACLE_DESK_STAMP_CONFIG is set and loads. Unset keeps legacy admission
+        # because the credential registry has no desk flag.
+        operator_admission = None
+        if admit_operator is not None and desk_map_ok and not desk_dispatch:
+            operator_admission = admit_operator()
         if _is_primary_alias(msg.get("to_stream_id")):
             return await self._alias_send(msg)
         host, name = await self.sessions.resolve(msg)
@@ -4775,12 +4977,16 @@ class Server:
                 }
             if auth.get("operator_authenticated") is not True:
                 raise VerbError("assistant_send_unauthorized", "assistant composite send requires authenticated caller")
+            literal = msg.get("text") if "text" in msg else msg.get("message")
+            admission = (operator_admission if composite is self.assistant_composite
+                         and (literal is None or isinstance(literal, str)) else None)
             try:
                 attachments = await self._validate_assistant_input_attachments(msg.get("attachments"))
                 accepted = await composite.accept_input(
                     {**msg, "attachments": attachments},
                     operator_principal=str(auth.get("operator_principal") or "") or None,
                     desk_dispatch=desk_dispatch,
+                    operator_admission=admission,
                 )
             except ValueError as exc:
                 raise VerbError(str(exc), str(exc)) from exc
@@ -4816,6 +5022,7 @@ class Server:
         # reaches ``Comms.send_assistant_backend`` directly.
         direct_msg = dict(msg)
         direct_msg.pop("_assistant_composite_backend_dispatch", None)
+        direct_msg[_INGRESS_ROUTE] = True
         # Routine backend-ingress suppression applies to a composite's hidden
         # backend seats (the primary's astra/luna); resolve the owning composite for the
         # target.  A direct-primary assistant (daff) has no such backends.
@@ -5227,7 +5434,8 @@ class Server:
         return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
-        from store_work_lanes import WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse
+        from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
+                                      WorkLaneMemberInUse, WorkLanePauseRefused)
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):
@@ -5236,7 +5444,8 @@ class Server:
             composite.ruling_hook = self.lane_rulings.request_composite
         try:
             if msg.get("operation") == "work_lane.set_members":
-                shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""))
+                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True)
+                except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
                         and isinstance(msg.get("payload"), dict)):
@@ -5247,10 +5456,11 @@ class Server:
                     existing = set(shown["lane"]["members"])
                     specs = self.work_lanes.specs if self.work_lanes is not None else None
                     for identity in members:
-                        if identity not in existing and (specs is None or specs.resolution_for(identity) != "resolved"):
+                        if identity not in existing and (
+                                specs is None or await asyncio.to_thread(specs.resolution_for, identity) != "resolved"):
                             raise VerbError("work_lane_member_unresolved", f"{identity} is not a resolved spec")
             return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
-        except WorkLaneCloseBlocked as exc:
+        except (WorkLaneCloseBlocked, WorkLanePauseRefused) as exc:
             raise VerbError(exc.code, str(exc), **exc.details) from exc
         except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
@@ -5283,12 +5493,14 @@ class Server:
             "type", "request_id", "report_id", "from_stream_id", "stream_token",
         } for key in msg):
             raise VerbError("invalid_report_lookup", "report_id is the only lookup argument")
+        from _shared.advisor_rule import ACCEPT_KEY
         if not isinstance(report_id, str) or not report_id.strip() or len(report_id) > 200:
             raise VerbError("invalid_report_id", "report_id must be a nonempty string of at most 200 characters")
         # Only ingestion is authoritative. Rejection history and live reporter
         # sessions have no bearing on this immutable accepted row.
         try:
-            report = await self.store.get_report(report_id)
+            report = (await self.store.get_report(report_id, include_advisor_rule=True)
+                      if service_reader else await self.store.get_report(report_id))
         except Exception as exc:
             raise VerbError("unavailable", "report store is unavailable") from exc
         if report is None:
@@ -5298,6 +5510,8 @@ class Server:
         )}}
         if report.get("completion_kind") == "seat_only":
             response.update(completion_kind="seat_only", provenance_qualified_spec_ids=[])
+        if service_reader and ACCEPT_KEY in report:
+            response.update({ACCEPT_KEY: report[ACCEPT_KEY], "session_generation": report["session_generation"]})
         # The dedicated reader may verify protected releases. Other metadata
         # readers retain their original response, and opaque payload stays private.
         extras = report.get("extras")
@@ -5346,19 +5560,24 @@ class Server:
         before_lane_id = msg.get("before_lane_id")
         if before_lane_id is not None and not isinstance(before_lane_id, str):
             raise VerbError("work_lanes_list_invalid", "before_lane_id must be a string")
-        return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
-                                          before_updated_at=before, before_lane_id=before_lane_id)
+        try: return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
+                                               before_updated_at=before, before_lane_id=before_lane_id)
+        except StoreReadBusy: raise VerbError("work_lanes_busy", "Lanes are busy; retry", retryable=True, action_committed=False) from None
 
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
         lane_id = str(msg.get("lane_id") or "")
-        shown = await self.store.get_work_lane(lane_id) if lane_id else None
-        if shown is None:
+        # A known cursor answers as a .delta, which reads only the events from events_after on.
+        after, event_after = msg.get("changed_after"), msg.get("events_after")
+        known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
+                 and after in self._lane_detail_history.get(lane_id, {}))
+        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None) if lane_id else None
+        except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
+        if shown is None or shown["_projection_row"] is None:
+            self._lane_detail_history.pop(lane_id, None)
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
         from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
         row = shown["_projection_row"]
-        if row is None:
-            raise VerbError("work_lane_not_found", "no first-class lane with that id")
         open_sessions = presence_index(self.sessions.list_open())
         questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
         projected = project_lane(row, open_sessions.get(str(row.get("bound_stream_id") or "")), _iso_now(),
@@ -5366,10 +5585,63 @@ class Server:
                                  worked_by_spec=self.work_lanes.worked.values if self.work_lanes is not None else None,
                                  questions_by_spec=questions)
         try:
-            return page_lane_detail(shown, projected, members_limit=msg.get("members_limit", 32),
-                                    members_after=msg.get("members_after"), goal_filter=msg.get("goal_id"),
-                                    sessions_by_stream=open_sessions, questions_by_spec=questions)
+            options = dict(members_limit=msg.get("members_limit", 32), members_after=msg.get("members_after"),
+                           goal_filter=msg.get("goal_id"), sessions_by_stream=open_sessions, questions_by_spec=questions)
+            full = page_lane_detail(shown, projected, **options)
+            full["events_total"] = shown["events_total"]
+            event_after = msg.get("events_after")
+            if event_after is not None and (not isinstance(event_after, str) or not event_after):
+                raise ValueError("work_lane_events_after_invalid")
+            if "changed_after" not in msg:
+                return full
+            after = msg["changed_after"]
+            if not isinstance(after, str) or (after and not re.fullmatch(r"[0-9a-f]{64}", after)):
+                raise ValueError("work_lane_changed_after_invalid")
+            all_options = {**options, "members_after": None, "goal_filter": None, "_all_members": True}
+            all_rows = page_lane_detail(shown, projected, **all_options)
+            live_fields = ("worked", "status_behind", "lead_seat", "open_questions", "observation")
+            def digest(value):
+                return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                                 separators=(",", ":"), default=str).encode()).hexdigest()
+            hashes = {member["spec_id"]: digest({k: v for k, v in member.items() if k not in live_fields})
+                      for member in all_rows["members"]}
+            lane_header = {k: v for k, v in full["lane"].items() if k != "members"}
+            cursor = digest([hashes, all_rows["explicit_member_positions"], full["updates"],
+                             full["work_index"], lane_header])
+            history = self._lane_detail_history.setdefault(lane_id, {})
+            prior = history.get(after)
+            history.pop(cursor, None)
+            history[cursor] = hashes
+            while len(history) > 8:
+                history.pop(next(iter(history)))
+            full["cursor"] = cursor
+            if prior is None or msg.get("members_after") is not None:
+                return full
+            events = shown["events"]
+            if event_after is not None:
+                position = next((i for i, event in enumerate(events) if event.get("event_id") == event_after), None)
+                if position is None:
+                    return full
+                events = events[position + 1:]
+            else:
+                events = full["events"]
+            goal = msg.get("goal_id")
+            members = [member for member in all_rows["members"] if goal is None or member.get("goal_id") == goal]
+            selected_ids = {member["spec_id"] for member in members}
+            delta = {"type": "work_lanes.show.delta", "lane_id": lane_id, "base_cursor": after, "cursor": cursor,
+                     "detail_revision": full["detail_revision"], "lane": lane_header,
+                     "projection": {k: v for k, v in full["projection"].items() if k not in {"members", "members_total", "members_next"}},
+                     "member_ids": [member["spec_id"] for member in members],
+                     "members": [member for member in members if prior.get(member["spec_id"]) != hashes[member["spec_id"]]],
+                     "live": {member["spec_id"]: {k: member.get(k) for k in live_fields} for member in members},
+                     "explicit_member_positions": {k: v for k, v in all_rows["explicit_member_positions"].items()
+                                                   if k in selected_ids},
+                     "updates": full["updates"], "work_index": full["work_index"],
+                     "events": events, "events_total": full["events_total"]}
+            size_frame = {**delta, **({"request_id": msg["request_id"]} if "request_id" in msg else {})}
+            return full if len(json.dumps(size_frame).encode("utf-8")) > WS_MAX_SIZE else delta
         except ValueError as exc:
+            log.warning("work_lanes.show refused lane=%s error=%s", lane_id, exc)
             raise VerbError(str(exc), "invalid lane detail request or oversized source projection") from None
 
     async def _on_work_lanes_adopt_preview(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -5462,7 +5734,7 @@ class Server:
             # old pane was dead must now replay to the new binding.  The route
             # worker does not observe a rebind on its own.
             try:
-                composite.wake_route_worker()
+                self.hooks.on_assistant_rebound(composite)
             except Exception:  # noqa: BLE001 - a wake failure must not fail the rebind
                 log.exception("composite route-worker wake failed after rebind stream=%s", composite.config.stream_id)
         return receipt
@@ -5546,6 +5818,7 @@ class Server:
         request_id = str(msg.get("request_id") or "").strip()
         if not request_id:
             raise VerbError("bad_request", "request_id is required")
+        dashboard_link = validate_design_link(msg["dashboard_link"]) if "dashboard_link" in msg else None
         return await self.comms.post_self_image(
             stream_id=stream_id,
             raw_attachments=msg.get("attachments"),
@@ -5553,6 +5826,7 @@ class Server:
             request_id=request_id,
             broadcast=self.broadcast,
             recent_limit=RECENT_LIMIT,
+            dashboard_link=dashboard_link,
         )
 
     async def _on_contact_dispatch_proof(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -5643,10 +5917,13 @@ class Server:
     async def _on_inbound_audit(self, msg: dict[str, Any]) -> dict[str, Any]:
         return await self.ledger.inbound_audit(msg)
 
-    async def _on_report(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_report(self, msg: dict[str, Any], *, connected_seat: bool = False) -> dict[str, Any]:
         # Snapshot the authenticated generation before persistence can yield to
         # a close/reopen. The current session is not a replacement credential.
         auth = dict(msg.get("_auth_context") or {})
+        if is_advisor_rule_report(msg):
+            binding_conn = self.lane_rulings.binding_conn if connected_seat and self.lane_rulings else None
+            return await self.ledger.report(msg, advisor_binding_conn=binding_conn)
         extras = msg.get("extras")
         correlation = extras.get("assistant_composite") if isinstance(extras, dict) else None
         composite = self._composite_for(
@@ -5724,12 +6001,14 @@ class Server:
         if requested_chunk_limit:
             page_size = min(page_size, requested_chunk_limit)
 
+        connection = self._connection_diagnostics.get(msg.get("_client_websocket"))
         return self._stream_request_stream_events(
             stream_id=stream_id,
             request_id=msg.get("request_id"),
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
+            client_kind=connection.client_kind if connection is not None else "unknown",
             **({"generation": history_generation} if recovered_history else {}),
         )
 
@@ -5759,22 +6038,55 @@ class Server:
         before_daemon_seq: int | None,
         page_size: int,
         generation: str | None = None,
+        client_kind: str = "unknown",
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
         cursor = before_daemon_seq
         sent_frame = False
         sent_chunks = False
+        timing = RequestTiming()
+        pages = events = wire_bytes = 0
+        frame_s = 0.0
+        # Every success frame is labelled with the lifecycle the first page's
+        # snapshot read; each later page must read that same lifecycle.
+        lifecycle: tuple[Any, str] | None = None
+
+        async def read_page(query_limit):
+            nonlocal lifecycle
+            token = request_timing.set(timing)
+            try:
+                rows = await self.store.fetch_session_event_page(
+                    stream_id, before_daemon_seq=cursor, limit=query_limit, history=True,
+                    **({"generation": generation} if generation is not None else {}),
+                )
+            finally:
+                request_timing.reset(token)
+            if hasattr(rows, "session_generation"):
+                read = (rows.session_created_at, rows.session_generation)
+                if lifecycle is None:
+                    lifecycle = read
+                elif read != lifecycle:
+                    raise RuntimeError("request_stream_events session lifecycle changed")
+            return rows
+
+        async def assemble(page, *, force_chunks):
+            nonlocal frame_s
+            started = _monotonic()
+            try:
+                return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
+                                               stream_id=stream_id, force_chunks=force_chunks,
+                                               session_generation=lifecycle[1] if lifecycle else None)
+            finally:
+                frame_s += _monotonic() - started
+
         try:
+            if limit <= 0 or page_size <= 0:
+                await read_page(0)
             while remaining > 0 and page_size > 0:
                 quota = min(page_size, remaining)
                 query_limit = quota + (1 if remaining > quota else 0)
-                rows = await self.store.fetch_session_event_page(
-                    stream_id,
-                    before_daemon_seq=cursor,
-                    limit=query_limit,
-                    **({"generation": generation} if generation is not None else {}),
-                )
+                rows = await read_page(query_limit)
                 has_more = remaining > quota and len(rows) > quota
                 page = rows[-quota:] if has_more else rows[:quota]
                 if not page:
@@ -5783,18 +6095,15 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
-                frames = await asyncio.to_thread(
-                    _assemble_event_frames,
-                    page,
-                    request_id=request_id,
-                    stream_id=stream_id,
-                    force_chunks=sent_chunks or has_more,
-                )
+                frames = await assemble(page, force_chunks=sent_chunks or has_more)
                 for frame in frames:
                     sent_frame = True
                     if frame.frame_type == "request_stream_events.chunk":
                         sent_chunks = True
                     yield frame
+                    events += frame.event_count
+                    wire_bytes += frame.wire_bytes
+                pages += 1
 
                 remaining -= len(page)
                 if not has_more:
@@ -5809,17 +6118,22 @@ class Server:
                 cursor = next_cursor
 
             if sent_chunks or not sent_frame:
-                terminal = await asyncio.to_thread(
-                    _assemble_event_frames,
-                    [],
-                    request_id=request_id,
-                    stream_id=stream_id,
-                    force_chunks=False,
-                )
+                terminal = await assemble([], force_chunks=False)
                 yield terminal[0]
+                wire_bytes += terminal[0].wire_bytes
         except Exception as exc:
             log.exception("request_stream_events failed stream_id=%s", stream_id)
-            yield await asyncio.to_thread(_encoded_stream_events_error, request_id, str(exc))
+            error = await asyncio.to_thread(_encoded_stream_events_error, request_id, str(exc))
+            yield error
+            wire_bytes += error.wire_bytes
+        finally:
+            timing.closed = True
+            request_hash = hashlib.sha256(json.dumps(request_id).encode()).hexdigest()[:16]
+            log.info("wire_history_timing %s", json.dumps({
+                "request_hash": request_hash, "client_kind": client_kind, "pages": pages,
+                "events": events, "bytes": wire_bytes, "frame_ms": round(frame_s * 1000, 3),
+                **timing.fields(),
+            }, separators=(",", ":")))
 
     def _admission_snapshot(self) -> dict[str, Any]:
         """Current holders only; no await, request data, raw identities or history."""
@@ -5903,7 +6217,7 @@ class Server:
         payload = await self.reconciler.status(host=host)
         return {"type": "reconcile.status.ok", **payload}
 
-    async def _on_close(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_close(self, msg: dict[str, Any], *, retry_self_close: bool = False) -> dict[str, Any]:
         if "progeny_stream_id" in msg:
             log.info("close refused subsystem=sessions "
                      "bug_ref=spec_pentacle__remote_self_close_progeny_2026_09 "
@@ -6029,6 +6343,10 @@ class Server:
             actor_kind, auth_kind = "parent", "token_verified"
         else:
             actor_kind, auth_kind = "self", "token_verified"
+        direct_self = actor_kind == "self" and msg.get("_ruling_release") is None
+        requires_idle = bool(msg.get("requires_idle") or msg.get("reap"))
+        if direct_self and not requires_idle:
+            defer_if_working = True
         # `closed_by` names the caller; an operator connection carries no seat
         # stream id, so fall back to its authenticated principal.
         closed_by = caller_stream_id or str(auth.get("operator_principal") or "")
@@ -6059,14 +6377,15 @@ class Server:
             str(msg.get("reason") or ""),
             expected_generation=expected_generation,
             close_kind=close_kind,
-            requires_idle=bool(msg.get("requires_idle") or msg.get("reap"))
-            or manager_generation is not None,
+            requires_idle=requires_idle or manager_generation is not None,
             operator_override=bool(msg.get("operator_override"))
             and (operator_authenticated or coordinator_authorized)
             and manager_generation is None,
             operator_confirm=msg.get("operator_confirm") is True
             and manager_generation is None,
             defer_if_working=defer_if_working,
+            audit_deferred=not retry_self_close,
+            allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
             # Only an explicit own-busy-child force request may use recovery;
             # ordinary FD closes use the same disposition guard as parents.
@@ -6093,10 +6412,18 @@ class Server:
         # non-error deferral (not a kill, not a generic failure) — intercept it
         # before the `already_closed` read below.
         if result.get("deferred"):
+            generation = auth.get("session_generation")
+            intent_saved = bool(direct_self and generation and not retry_self_close)
+            if intent_saved:
+                key = SELF_CLOSE_INTENT_PREFIX + json.dumps([target_stream_id, generation])
+                await self.store.put(key, json.dumps({
+                    "request_id": attribution["request_id"], "reason": str(msg.get("reason") or ""),
+                }))
             return {
                 "type": "close.deferred", "ok": False, "host": host,
                 "session_name": name, "deferred": True,
                 "reason": result.get("reason"), "session": result.get("session"),
+                **({"intent_saved": True} if intent_saved else {}),
                 **_claim_wire_fields(claim_verified, claim_mismatch),
             }
         # The close ladder replaced `close.degraded` (2026-08-05 ruling): a kill
@@ -6122,6 +6449,48 @@ class Server:
             "warnings": result.get("warnings", []),
             **_claim_wire_fields(claim_verified, claim_mismatch),
         }
+
+    async def _retry_self_close_intent(self, key: str, value: str) -> None:
+        try:
+            parts = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
+            if not isinstance(parts, list) or not all(isinstance(part, str) and part for part in parts):
+                raise ValueError("invalid self-close intent key")
+            stream_id, generation = parts
+            host, name = stream_id.split(":", 1)
+            if not host or not name:
+                raise ValueError("invalid self-close stream ID")
+        except (ValueError, RecursionError):
+            await self.store.settle_self_close_intent(key, value)
+            return
+        actor = (stream_id, generation)
+        try:
+            await self.store.require_current_actor(*actor)
+            actor_reset = host_transfer.actor_context.set(actor)
+            try:
+                async with self.host_transfer.actor_lock(actor):
+                    await self.store.require_current_actor(*actor)
+                    intent = json.loads(value)
+                    reply = await self._on_close({
+                        "type": "close", "host": host, "session_name": name,
+                        "request_id": intent["request_id"], "reason": intent["reason"],
+                        "expected_generation": generation, "defer_if_working": True,
+                        "_auth_context": {"token_verified": True, "stream_id": stream_id,
+                                          "session_generation": generation},
+                    }, retry_self_close=True)
+            finally:
+                host_transfer.actor_context.reset(actor_reset)
+        except (VerbError, host_transfer.TransferError) as exc:
+            reply = {"type": "close.error", "error_code": exc.code, "error": str(exc)}
+        except Exception:  # recovery settles an unexpected route error
+            log.exception("deferred self-close replay failed")
+            reply = {"type": "close.error", "error_code": "internal_error"}
+        code = reply.get("error_code")
+        if reply["type"] == "close.deferred" or code in {"authority_prepared", "work_observation_changed"}:
+            return
+        if reply["type"] in {"close.ruling_refused", "close.ruling_release_blocked"}:
+            code = reply["type"]
+        refusal = f"{code}: {reply.get('error') or reply.get('reason') or code}" if code else None
+        await self.store.settle_self_close_intent(key, value, refusal=refusal)
 
     async def _seat_close_admission(self, auth, caller, target, row):
         # Runs after acquiring the target lifecycle and graph locks, directly
@@ -6162,7 +6531,8 @@ class Server:
         """
         actor_kind = actor_kind or self.sessions.assistant.manager_kind
         revision = (await self.store.lifecycle_authority_current())["revision"]
-        await self.store.lifecycle_authority_audit(
+        await lifecycle_authority.append_audit(
+            self.store,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,
@@ -6345,22 +6715,47 @@ class Server:
         return self._consent_expiry_task
 
     async def consent_expiry_loop(self) -> None:
-        while True:
-            await asyncio.sleep(1)
+        # Each timer's probe runs on the feature reader before authority_lock is taken, never under it.
+        # Only a clear no within the bound skips the writer step, which asks the same probe again.
+        # The loop keeps at most one probe outstanding: while a stalled one is pending, every timer is
+        # unknown and runs its writer step without a read. Leaving the loop cancels that probe.
+        probe_bound_s = 2.0
+        outstanding: asyncio.Future | None = None
+
+        async def has_work(probe) -> bool:
+            nonlocal outstanding
+            if outstanding is not None and not outstanding.done():
+                return True
+            read = outstanding = asyncio.ensure_future(self.store.read_feature(probe))
+            read.add_done_callback(lambda done: done.cancelled() or done.exception())
             try:
-                async with self.sessions.assistant.authority_lock:
-                    expired = await _finish_despite_cancel(self.store.consent_expire(self.operator_credential_registry, self.sessions.assistant.role))
-                if expired:
-                    await self._publish_consent()
-                # Transport occurs outside authority_lock; no remote I/O holds admission.
-                async with self.sessions.assistant.authority_lock:
-                    jobs = await _finish_despite_cancel(self.store.consent_push_due(self.operator_credential_registry, self.sessions.assistant.role))
-                import consent_push
-                for job in jobs:
-                    outcome = await consent_push.send(job)
-                    await self.store.consent_push_finish(job, outcome)
+                return await asyncio.wait_for(asyncio.shield(read), probe_bound_s) is not False
             except Exception:
-                log.exception("consent expiry failed", extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
+                return True
+
+        try:
+            while True:
+                await asyncio.sleep(1)
+                try:
+                    expired, jobs = [], []
+                    if await has_work(self.store.consent_expire_probe):
+                        async with self.sessions.assistant.authority_lock:
+                            expired = await _finish_despite_cancel(self.store.consent_expire(self.operator_credential_registry, self.sessions.assistant.role))
+                    if expired:
+                        await self._publish_consent()
+                    # Transport occurs outside authority_lock; no remote I/O holds admission.
+                    if await has_work(self.store.consent_push_due_probe):
+                        async with self.sessions.assistant.authority_lock:
+                            jobs = await _finish_despite_cancel(self.store.consent_push_due(self.operator_credential_registry, self.sessions.assistant.role))
+                    import consent_push
+                    for job in jobs:
+                        outcome = await consent_push.send(job)
+                        await self.store.consent_push_finish(job, outcome)
+                except Exception:
+                    log.exception("consent expiry failed", extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
+        finally:
+            if outstanding is not None:
+                outstanding.cancel()
 
     @staticmethod
     def _log_close_unauthorized(auth: dict[str, Any]) -> None:

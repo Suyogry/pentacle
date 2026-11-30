@@ -16,7 +16,7 @@ The sidebar lanes view (the header lane count and the **Lanes (N)** section) is 
 
 ## What the operator sees
 
-The classic sidebar and the Lanes card at `/next/` use the same activity labels. A row can show **Working** or **Waiting on you** with **Lead offline**. Parked or paused rows keep their lifecycle label and show known active work or waits below it. A blocked row keeps its blocker. The Next row opens its lane's existing placed questions. The classic row offers **Open lane questions** separately from its ordinary chat action.
+The classic sidebar and the Lanes card in the new web at `/` use the same activity labels. A row can show **Working** or **Waiting on you** with **Lead offline**. Parked or paused rows keep their lifecycle label and show known active work or waits below it. A blocked row keeps its blocker. The Next row opens its lane's existing placed questions. The classic row offers **Open lane questions** separately from its ordinary chat action.
 
 After a connection drops, both views show **Connection lost** and label the retained lifecycle state **Last known**. Current activity, lead health and question routes return after the client receives a fresh connected inventory.
 
@@ -44,7 +44,7 @@ The inventory's existing eight inline members carry optional display facts:
 
 - `worked`: elapsed hours, a censoring flag, active hours, seat and QA-round
   counts, and the observation time. The daemon batches all lane-member specs
-  in one background usage-rollup pass per ten minutes. The batch includes done
+  in one background usage-rollup pass per thirty minutes. The batch includes done
   lanes returned by `show`; its full lane census also runs only when the cache
   is due. A missing ledger,
   unattributed usage or a sixty-second timeout yields null. Active hours sum

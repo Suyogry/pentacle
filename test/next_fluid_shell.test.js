@@ -1,0 +1,970 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { createRequire } = require('node:module');
+const test = require('node:test');
+const { JSDOM } = require('jsdom');
+const entry = require.resolve('../renderer/next/entry');
+const entryRequire = createRequire(entry);
+const laneCore = require('../pentacle-chat-core/src/services/workLanes.ts');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function openShell(t, width = 1440, storedRail = null, storageUnavailable = false, configure = () => {}, wire = null) {
+  const dom = new JSDOM('<main id="app"></main>', { url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true });
+  const { window } = dom;
+  t.after(() => window.close());
+  window.innerWidth = width;
+  window.Map = Map; // CommonJS modules and the evaluated browser entry share one realm in production.
+  window.fetch = async () => { throw new Error('offline shell makes no network requests'); };
+  if (storedRail) window.localStorage.setItem('pentacle.next.rail', storedRail);
+  if (storageUnavailable) Object.defineProperty(window, 'localStorage', {
+    get() { throw new window.DOMException('Storage unavailable', 'SecurityError'); },
+  });
+  configure(window);
+  window.requestAnimationFrame = fn => setImmediate(fn);
+  window.ResizeObserver = class { observe() {} disconnect() {} };
+  if (!window.HTMLElement.prototype.setPointerCapture) {
+    window.HTMLElement.prototype.setPointerCapture = function () {};
+    window.HTMLElement.prototype.hasPointerCapture = function () { return false; };
+  }
+  const rows = [
+    { stream_id: 'fixture:assistant', title: 'Fixture Assistant', assistant_display_name: 'Fixture Assistant', visibility: 'default', session_kind: 'assistant_composite' },
+    ...['a','b','c'].map(id => ({ stream_id: 'fixture:'+id, title: id, visibility: 'default', session_kind: 'session', session_name: id, host: 'local', status_card: { goal: 'Goal '+id } })),
+  ];
+  const calls = [];
+  const rendered = [];
+  const activity = {};
+  const elapsed = {};
+  const wireDrafts = {};
+  let notify = () => {}, frame = () => {};
+  let sendNowAllowed = false, sendStage = '';
+  let onData;
+  let ptyData = null;
+  const focused = [];
+  const unread = new Set(); // chats whose messages the store does not hold yet
+  class Term {
+    cols = 72;
+    rows = 24;
+    unicode = {};
+    loadAddon() {}
+    open(mount) { this.element = window.document.createElement('i'); mount.append(this.element); }
+    attachCustomKeyEventHandler() {}
+    onData(fn) { this.type = fn; }
+    write(content) { this.element.textContent += content; }
+    dispose() { this.element.remove(); }
+  }
+  class Addon { fit() {} onContextLoss() {} }
+  window.PentacleChatCore = { ...laneCore, MAX_CHAT_ATTACHMENTS: 5 };
+  window.PentacleChatView = {
+    renderTranscriptTimelineHtml: (id, unused, options) =>
+      `<p>Transcript for ${id}</p>` + (sendStage ? `<div class="slot-chat-send-status is-${sendStage}">${sendStage === 'sending' ? 'sending…' : 'Queued'}${sendStage === 'queued' && options?.allowQueuedSendNow ?
+        `<button class="slot-chat-send-now" data-stream-id="${id}" data-optimistic-id="receipt">Send now</button>`: ''}</div>` : ''),
+    hydrateFileAttachments: async () => {},
+  };
+  window.PentacleChatStore = {
+    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [], subscribe(fn) { notify = fn; },
+    getTurnPhase: id => activity[id] ?? 'idle',
+    getTurnState: id => ({ phase: activity[id] ?? 'idle' }),
+    getWorkingElapsedMs: id => elapsed[id] ?? null,
+    canSendQueuedNow: (id, oid) => id === 'fixture:a' && oid === 'receipt' && sendNowAllowed,
+    sendQueuedNow: (...args) => calls.push(['queued-now', ...args]),
+    // A detail that holds a message and prints as its stream, so history counts as read.
+    selectSessionDetail: id => { rendered.push(id); return { transcriptItems: unread.has(id) ? [] : [{ id: 'row' }], toString: () => id }; }, applyFrame() {},
+    setFocusedChatStreams: ids => focused.push([...ids]),
+    sendTurn: (...args) => calls.push(['send', ...args]),
+  };
+  window.cc = {
+    getChatStreamState: async () => ({ connected:true, sessions: rows }), promptList: async () => ({ok:true,questions:[]}),
+    onChatStreamFrame(fn) { frame = fn; }, onPtyData(fn) { ptyData = fn; }, // the bridge keeps only the latest listener
+    requestStreamEvents: async args => { calls.push(['history', args.streamId]); return { ok:true }; },
+    createPty: async (...args) => { calls.push(['create', ...args]); return 'pty:'+args[0]; },
+    killPty: async (...args) => { calls.push(['kill', ...args]); },
+    exitCopyMode() {}, writePty: (...args)=>calls.push(['write', ...args]),
+    chatSpawnCatalog: async () => ({ok:false,error:'test-only catalog'}),
+    chatRename: async (...args) => { calls.push(['rename', ...args]); return {ok: false}; },
+    chatClose: async (...args) => { calls.push(['close', ...args]); return {ok: true}; },
+    getBuild: async () => window.servedBuild || null, reloadApp: () => calls.push(['reload']),
+  };
+  if (wire) { rows.length = 0; Object.assign(window.cc, wire); }
+  onData = (slot, data) => ptyData?.(slot, data);
+  window.Function('require', fs.readFileSync(entry,'utf8'))(id => {
+    if (id === '../web_cc') return { installWebCc() {} };
+    if (id.startsWith('@xterm/')) return { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
+    return entryRequire(id);
+  });
+  const $ = css => window.document.querySelector(css);
+  const choose = id => { $("button[aria-label^=Chats]").click(); $(`.popover [data-stream-id="fixture:${id}"]`).click(); };
+  return { $, window, calls, rendered, onData, choose, rows, activity, elapsed, wireDrafts, focused, unread,
+    update: () => notify(),
+    frame: f => frame(f),
+    inventory: () => { frame({type:'session.inventory', sessions:rows}); notify(); },
+    sendState: (stage, allowed) => { sendStage = stage; sendNowAllowed = allowed; notify(); },
+    shown: () => [...window.document.querySelectorAll('.chat-card:not([hidden])')] };
+}
+
+// jsdom lays nothing out: give a pane in view 400 of height over 2000 of messages.
+// The returned function scrolls it as a reader does, scroll event included.
+function reader(shell, thread) {
+  const inView = () => !thread.closest('[hidden]');
+  Object.defineProperty(thread, 'clientHeight', { configurable: true, get: () => inView() ? 400 : 0 });
+  Object.defineProperty(thread, 'scrollHeight', { configurable: true, get: () => inView() ? 2000 : 0 });
+  return top => { thread.scrollTop = top; thread.dispatchEvent(new shell.window.Event('scroll')); };
+}
+
+function draft(shell, section, text) {
+  const input = shell.$(`${section} [data-next-message]`);
+  input.value = text;
+  input.dispatchEvent(new shell.window.Event('input', { bubbles:true }));
+  return input;
+}
+
+test('fluid shell uses two actual card controllers and preserves draft and scroll, but starts in thread on replacement', async t => {
+  const s = openShell(t);
+  await flush();
+  s.choose('a'); s.choose('b');
+  assert.equal(s.shown().length, 2, 'production entry actually mounts two cards');
+  assert.match(s.$('[data-pane=chat] .thread-inner').textContent, /fixture:a/);
+  assert.match(s.$('[data-pane=chat2] .thread-inner').textContent, /fixture:b/);
+  draft(s, '[data-pane=chat]', 'A only').dispatchEvent(new s.window.KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true}));
+  draft(s, '[data-pane=chat2]', 'B draft').focus();
+  await flush();
+  assert.ok(s.calls.some(([name,id,value])=>name==='send'&&id==='fixture:a'&&value==='A only'));
+  const scroll = reader(s, s.$('[data-pane=chat] .thread'));
+  scroll(1600); scroll(37);
+  s.$('[data-pane=chat] [aria-label=Status]').click();
+  assert.equal(s.$('[data-pane=chat] .status').hidden,false);
+  s.choose('c');
+  assert.equal(s.$('[data-pane=chat] .thread-inner').dataset.streamId,'fixture:c');
+  assert.equal(s.$('[data-pane=chat2] [data-next-message]').value,'B draft');
+  s.$('[data-pane=chat2] [data-next-message]').focus();
+  s.choose('a');
+  assert.equal(s.$('[data-pane=chat] .status').hidden,true, 'the returning stream starts in thread mode');
+  assert.equal(s.$('[data-pane=chat] .thread').scrollTop,37);
+  assert.equal(s.$('[data-pane=chat2] [data-next-message]').value,'B draft');
+  for (let i=0;i<2;i++) { s.$('button[aria-label=Chats]').click(); s.$('.popover [aria-label="New chat"]').click(); }
+  assert.equal(s.window.document.querySelectorAll('.chat-card:not([hidden]) .new-chat-host:not([hidden])').length,1);
+});
+
+test('fluid terminal controllers own two independent bridge slots and preserve the surviving terminal', async t => {
+  const s = openShell(t);
+  await flush();
+  s.choose('a'); s.choose('b');
+  assert.equal(s.shown().length,2);
+  s.$('[data-pane=chat] [aria-label=Terminal]').click();
+  s.$('[data-pane=chat2] [aria-label=Terminal]').click();
+  for (let i=0;i<5;i++) await flush();
+  assert.deepEqual(s.calls.filter(c=>c[0]==='create').map(c=>c.slice(1,3)), [[0,'a'],[1,'b']]);
+  s.onData(0,'alpha'); s.onData(1,'beta');
+  assert.equal(s.$('[data-pane=chat] .terminal').textContent,'alpha');
+  assert.equal(s.$('[data-pane=chat2] .terminal').textContent,'beta');
+  s.$('[data-pane=chat] [aria-label=Close]').click();
+  await flush();
+  assert.deepEqual(s.calls.filter(c=>c[0]==='kill'),[['kill',0]]);
+  s.onData(1,' stays');
+  assert.equal(s.$('[data-pane=chat2] .terminal').textContent,'beta stays');
+});
+
+test('fluid shell sidebar reads storage and mark preserves the hidden chat beneath its overlay', async t => {
+  const s = openShell(t, 1440, 'top');
+  await flush();
+  assert.equal(s.window.document.documentElement.dataset.rail,'top');
+  s.$('[aria-label=Settings]').click(); s.$('[aria-label=Left]').click();
+  assert.equal(s.window.localStorage.getItem('pentacle.next.rail'),'left');
+  s.choose('a'); s.choose('b');
+  const mark = s.$('.rail .brand');
+  mark.click();
+  assert.equal(mark.getAttribute('aria-pressed'),'true');
+  assert.equal(s.$('.assistant-overlay').hidden,false);
+  assert.equal(s.shown().length,2);
+  s.$('[aria-label="Keep Fixture Assistant on screen"]').click();
+  assert.equal(s.shown().length,1);
+  assert.equal(s.shown()[0].querySelector('.thread-inner').dataset.streamId,'fixture:b');
+});
+
+
+test('returning to a chat that last used terminal starts in thread in a single card', async t => {
+  const s = openShell(t, 440);
+  await flush();
+  s.choose('a');
+  s.$('[data-pane=chat] [aria-label=Terminal]').click();
+  for (let i=0;i<5;i++) await flush();
+  assert.deepEqual(s.calls.filter(row => row[0]==='create').map(row => row.slice(1,3)), [[0,'a']]);
+  s.choose('b');
+  s.choose('a');
+  for (let i=0;i<5;i++) await flush();
+  assert.equal(s.$('[data-pane=chat] .terminal').hidden,true);
+  assert.equal(s.$('[data-pane=chat] .thread').hidden,false);
+  assert.deepEqual(s.calls.filter(row => row[0]==='create').map(row => row.slice(1,3)), [[0,'a']],
+    'selecting A again did not open a second PTY');
+});
+
+test('narrow Keep puts Assistant on stage without losing the session in Chats', async t => {
+  const s = openShell(t, 640);
+  await flush();
+  s.choose('a');
+  s.$('.rail .brand').click();
+  assert.equal(s.$('.assistant-overlay').hidden, false);
+  s.$('[aria-label="Keep Fixture Assistant on screen"]').click();
+  assert.equal(s.$('[data-pane=assistant]').hidden, false);
+  assert.equal(s.shown().length, 0);
+  s.choose('a');
+  assert.equal(s.shown()[0].querySelector('.thread-inner').dataset.streamId,'fixture:a');
+});
+
+test('storage denial falls back to a left rail and still starts the workspace', async t => {
+  const s = openShell(t, 1440, null, true);
+  await flush();
+  assert.equal(s.$('html').dataset.rail, 'left');
+  assert.equal(s.$('[data-pane=assistant]').hidden, false);
+  s.choose('a');
+  assert.equal(s.shown()[0].querySelector('.thread-inner').dataset.streamId, 'fixture:a');
+});
+
+test('the chats on screen are the store\'s focused streams and each is read once, again after it returns', async t => {
+  const s = openShell(t);
+  await flush();
+  const reads = () => s.calls.filter(c => c[0] === 'history').map(c => c[1]);
+  assert.deepEqual(s.focused.at(-1), ['fixture:assistant']);
+  assert.deepEqual(reads(), ['fixture:assistant']);
+  const assistantShown = () => !s.$('[data-pane=assistant]').hidden;
+  s.choose('a');
+  await flush();
+  assert.equal(assistantShown(), true);
+  assert.deepEqual(s.focused.at(-1), ['fixture:assistant', 'fixture:a']);
+  s.choose('b');
+  await flush();
+  assert.equal(assistantShown(), false, 'two cards leave no room for the Assistant');
+  assert.deepEqual(s.focused.at(-1), ['fixture:a', 'fixture:b'], 'a pane off screen is not held for it');
+  s.update(); s.update();
+  assert.deepEqual(reads(), ['fixture:assistant', 'fixture:a', 'fixture:b'], 'a render does not read a chat again');
+  s.$('[data-pane=chat] [aria-label=Close]').click();
+  await flush();
+  assert.equal(s.focused.at(-1).includes('fixture:a'), false, 'a closed card releases its chat');
+  assert.equal(assistantShown(), true);
+  assert.equal(reads().filter(id => id === 'fixture:assistant').length, 2, 'the Assistant is read again when it returns');
+  s.choose('a');
+  await flush();
+  assert.equal(reads().filter(id => id === 'fixture:a').length, 2, 'a chat that left the screen is read again');
+  s.update();
+  assert.equal(reads().filter(id => id === 'fixture:a').length, 2, 'and only once');
+});
+
+test('a chat covered by a full-screen card is released and read again when it comes back', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  await flush();
+  const reads = id => s.calls.filter(c => c[0] === 'history' && c[1] === id).length;
+  assert.equal(reads('fixture:a'), 1);
+  s.$('[data-pane=chat2] [aria-label="Full screen"]').click();
+  await flush();
+  assert.equal(s.$('[data-pane=chat]').closest('.chat-card').hidden, true);
+  assert.equal(s.focused.at(-1).includes('fixture:a'), false, 'the covered chat is not held for the screen');
+  assert.equal(s.focused.at(-1).includes('fixture:b'), true);
+  s.$('[data-pane=chat2] [aria-label="Leave full screen"]').click();
+  await flush();
+  assert.equal(s.focused.at(-1).includes('fixture:a'), true);
+  assert.equal(reads('fixture:a'), 2, 'the chat that came back is read again');
+  assert.equal(reads('fixture:b'), 1, 'the chat that stayed on screen is not');
+});
+
+test('with a store that notifies at once, a covered chat is released once and read only when it returns', async t => {
+  const s = openShell(t);
+  // The real store tells its subscribers inside setFocusedChatStreams.
+  const pin = s.window.PentacleChatStore.setFocusedChatStreams;
+  s.window.PentacleChatStore.setFocusedChatStreams = ids => { pin(ids); s.update(); };
+  await flush(); s.choose('a'); s.choose('b'); await flush();
+  const reads = id => s.calls.filter(c => c[0] === 'history' && c[1] === id).length;
+  assert.equal(reads('fixture:a'), 1);
+  const hid = s.focused.length;
+  s.$('[data-pane=chat2] [aria-label="Full screen"]').click();
+  await flush();
+  assert.deepEqual(s.focused.slice(hid), [['fixture:b']], 'one pin change, never back to the covered chat');
+  assert.equal(reads('fixture:a'), 1, 'a covered chat is not read');
+  const back = s.focused.length;
+  s.$('[data-pane=chat2] [aria-label="Leave full screen"]').click();
+  await flush();
+  assert.deepEqual(s.focused.slice(back), [['fixture:a', 'fixture:b']]);
+  assert.equal(reads('fixture:a'), 2, 'read once on return');
+  assert.equal(reads('fixture:b'), 1);
+});
+
+test('an earlier-messages request from before a chat switch cannot move the pane that came back', async t => {
+  const s = openShell(t);
+  const pending = [];
+  let older = 0;
+  s.window.cc.requestStreamEvents = args => {
+    s.calls.push(['history', args.streamId, args.beforeDaemonSeq ?? null]);
+    if (!args.beforeDaemonSeq) return Promise.resolve({ ok: true, received: 500, nextBeforeDaemonSeq: 900 });
+    return new Promise(resolve => pending.push(resolve));
+  };
+  let shown = 0;
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  s.window.PentacleChatStore.selectSessionDetail = (id, options) => {
+    if (id !== 'fixture:a') return select(id, options);
+    shown = Math.min(120 + older, options.visibleCount);
+    return { transcriptItems: Array.from({ length: shown }, (_, i) => ({ id: 'm' + i })), remainingCount: 120 + older - shown };
+  };
+  s.window.PentacleChatView.renderTranscriptTimelineHtml = detail => `<p>${detail?.transcriptItems?.length ?? 0} rows</p>`;
+  await flush(); s.choose('a'); await flush();
+  const show = id => { s.$('[data-pane=chat] .next-chat-title').click(); s.$(`.popover:not([hidden]) [data-stream-id="fixture:${id}"]`).click(); };
+  const earlier = () => s.$('[data-pane=chat] .next-history-earlier');
+  earlier().click();
+  await flush();
+  assert.equal(pending.length, 1, 'the first older page is on its way');
+  show('b'); await flush();
+  show('a'); await flush();
+  earlier().click();
+  await flush();
+  assert.equal(pending.length, 2, 'the returning chat asks again');
+  older = 60;
+  pending[0]({ ok: true, received: 500, nextBeforeDaemonSeq: 400 });
+  await flush(); await flush();
+  assert.equal(shown, 120, 'the old request does not reveal rows in the new pane');
+  assert.match(s.$('[data-pane=chat] .thread-inner').textContent, /Loading earlier messages/, 'the new request still shows its loading line');
+  pending[1]({ ok: true, received: 500, nextBeforeDaemonSeq: 400 });
+  await flush(); await flush();
+  assert.equal(shown, 168, 'the request the reader is waiting on reveals 48 more');
+});
+
+test('a running time on a card showing its terminal schedules no redraws and is current when the thread returns', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const clock = controlClock(t, s);
+  const a = s.rows[1]; a.working = true;
+  s.elapsed[a.stream_id] = 7000;
+  s.update();
+  assert.equal(s.$('[data-pane=chat] .next-working').hidden, false, 'the time shows in the thread');
+  clock.advance(5);
+  s.$('[data-pane=chat] button[aria-label="Terminal"]').click();
+  await flush();
+  const realTimeout = s.window.setTimeout;
+  const scheduled = [];
+  s.window.setTimeout = (fn, ms, ...rest) => { if (fn?.name === 'paintWorking') scheduled.push(ms); return realTimeout.call(s.window, fn, ms, ...rest); };
+  s.update();
+  s.window.setTimeout = realTimeout;
+  clock.release();
+  assert.deepEqual(scheduled, [], 'the working row is hidden behind the terminal');
+  assert.equal(s.$('[data-pane=chat] .next-working').hidden, true, 'no stale time is left showing beside the terminal');
+  s.elapsed[a.stream_id] = 20000;
+  s.$('[data-pane=chat] button[aria-label="Terminal"]').click();
+  assert.equal(s.$('[data-pane=chat] .next-working-time').textContent, '20s', 'leaving the terminal brings the time up to date');
+  a.working = false; s.update();
+});
+
+test('a daemon reconnect reads the open chats again even with no disconnect frame', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  await flush();
+  const reads = () => s.calls.filter(c => c[0] === 'history').map(c => c[1]);
+  assert.deepEqual(reads(), ['fixture:assistant', 'fixture:a']);
+  s.frame({ type: '__reconnect', generation: 1, next_generation: 2 });
+  s.frame({ type: 'snapshot', connected: true, sessions: s.rows });
+  await flush();
+  assert.deepEqual(reads().slice(2).sort(), ['fixture:a', 'fixture:assistant']);
+});
+
+// A controlled clock for working-time tests: the paint that covers a pane comes
+// a moment after its last visible paint, as it does for a reader.
+function controlClock(t, s) {
+  const realNow = s.window.Date.now;
+  let now = realNow.call(s.window.Date);
+  s.window.Date.now = () => now;
+  t.after(() => { s.window.Date.now = realNow; });
+  return { advance(ms) { now += ms; }, release() { s.window.Date.now = realNow; } };
+}
+
+test('a running time behind a full-screen card schedules no redraws', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const clock = controlClock(t, s);
+  const a = s.rows[1]; a.working = true;
+  s.elapsed[a.stream_id] = 7000;
+  s.update();
+  clock.advance(5);
+  s.$('[data-pane=chat2] [aria-label="Full screen"]').click();
+  const realTimeout = s.window.setTimeout;
+  const scheduled = [];
+  s.window.setTimeout = (fn, ms, ...rest) => { if (fn?.name === 'paintWorking') scheduled.push(ms); return realTimeout.call(s.window, fn, ms, ...rest); };
+  s.update();
+  assert.deepEqual(scheduled, [], 'nothing on screen is counting');
+  s.window.setTimeout = realTimeout;
+  clock.release();
+  s.$('[data-pane=chat2] [aria-label="Leave full screen"]').click();
+  assert.equal(s.$('[data-pane=chat] .next-working-time').textContent, '7s', 'the time is current when the card returns');
+  a.working = false; s.update();
+});
+
+test('a chat opens on its latest 120 rows and each earlier step adds 48 above the reader', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); await flush();
+  const total = 300; let shown = 0;
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  s.window.PentacleChatStore.selectSessionDetail = (id, options) => {
+    if (id !== 'fixture:a') return select(id, options);
+    shown = Math.min(total, options.visibleCount);
+    return { transcriptItems: Array.from({ length: shown }, (_, i) => ({ id: 'm' + (total - shown + i) })), remainingCount: total - shown };
+  };
+  s.window.PentacleChatView.renderTranscriptTimelineHtml = detail => `<p>${detail?.transcriptItems?.length ?? 0} rows</p>`;
+  const thread = s.$('[data-pane=chat] .thread');
+  Object.defineProperty(thread, 'clientHeight', { configurable: true, get: () => 400 });
+  Object.defineProperty(thread, 'scrollHeight', { configurable: true, get: () => shown * 20 });
+  s.update();
+  assert.equal(shown, 120);
+  assert.match(s.$('[data-pane=chat] .thread-inner').textContent, /120 rows/);
+  thread.scrollTop = 500; thread.dispatchEvent(new s.window.Event('scroll'));
+  const earlier = () => s.$('[data-pane=chat] .next-history-earlier');
+  earlier().click();
+  assert.equal(shown, 168, 'one step reveals 48 more');
+  assert.equal(thread.scrollTop, 500 + 48 * 20, 'the rows the reader was looking at stay where they were');
+  earlier().click(); earlier().click(); earlier().click();
+  assert.equal(shown, total);
+  assert.equal(earlier(), null, 'nothing earlier is offered once all of it is shown and the daemon has no more');
+});
+
+test('a reader who moved up keeps their place through a hidden card and a chat switch', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const thread = s.$('[data-pane=chat] .thread');
+  const scroll = reader(s, thread);
+  scroll(1600); scroll(300);
+  s.$('[data-pane=chat2] [aria-label="Full screen"]').click();
+  assert.equal(thread.closest('.chat-card').hidden, true);
+  s.sendState('sending', false);
+  s.$('[data-pane=chat2] [aria-label="Leave full screen"]').click();
+  assert.equal(thread.scrollTop, 300, 'the card comes back where its reader left it');
+  s.sendState('queued', false);
+  assert.equal(thread.scrollTop, 300, 'a message that arrived out of view did not move the reader to the end');
+
+  const show = id => { s.$('[data-pane=chat] .next-chat-title').click(); s.$(`.popover:not([hidden]) [data-stream-id="fixture:${id}"]`).click(); };
+  show('c');
+  assert.equal(s.$('[data-pane=chat] .thread-inner').dataset.streamId, 'fixture:c');
+  show('a');
+  assert.equal(thread.scrollTop, 300, 'the returning chat opens at its saved place');
+  s.sendState('sending', false);
+  assert.equal(thread.scrollTop, 300, 'and stays there when the next message arrives');
+  scroll(1600);
+  s.sendState('queued', false);
+  assert.equal(thread.scrollTop, 2000, 'a reader back at the latest message follows new ones');
+
+  show('c'); show('a');
+  s.sendState('sending', false);
+  assert.equal(thread.scrollTop, 2000, 'a reader who left at the latest message still follows after the chat comes back');
+
+  scroll(300); show('c');
+  s.unread.add('fixture:a');
+  show('a');
+  assert.match(s.$('[data-pane=chat] .thread-inner').textContent, /Loading messages/);
+  s.unread.delete('fixture:a'); s.update();
+  assert.equal(thread.scrollTop, 300, 'the saved place waits for the messages it belongs to');
+
+  const paints = s.rendered.length;
+  s.window.dispatchEvent(new s.window.Event('resize'));
+  assert.equal(s.rendered.length, paints, 'a resize with no place to restore repaints no transcript');
+});
+
+test('a running time steps to the next second on its own, with no new report', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const a = s.rows[1]; a.working = true;
+  s.elapsed[a.stream_id] = 7000;
+  s.update();
+  const timer = () => s.$('[data-pane=chat] .next-working-time').textContent;
+  assert.equal(timer(), '7s');
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal(timer(), '8s');
+  a.working = false; s.update();
+});
+
+test('U1: the Next working time uses authoritative elapsed, then the carried start, a label or zero', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const a = s.rows[1]; a.working = true;
+  const timer = () => s.$('[data-pane=chat] .next-working-time')?.textContent ?? '';
+  s.elapsed[a.stream_id] = 3725000;
+  s.update();
+  assert.equal(timer(), '1h 02m', 'a real working chat renders the long time');
+  for (const [ms, want] of [[7000,'7s'], [64000,'1m 04s']]) {
+    s.elapsed[a.stream_id] = ms; s.update(); assert.equal(timer(), want);
+  }
+  delete s.elapsed[a.stream_id];
+  a.working_label = '7s'; s.update(); assert.equal(timer(), '1m 04s');
+  a.working = false; s.update(); assert.equal(timer(), '');
+  a.working = true; s.update(); assert.equal(timer(), '7s');
+  a.session_generation = 'replacement'; a.working_label = ''; s.update(); assert.equal(timer(), '0s');
+  assert.equal(s.$('[data-pane=chat] .next-working').hidden, false);
+});
+
+test('U2: session, draft, and phase each work independently but the composite trusts its own state', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const [assistant, a] = s.rows;
+  const active = key => s.$(`[data-pane=${key}] .next-working`)?.hidden === false;
+  a.working = true; s.update(); assert.equal(active('chat'), true, 'inventory work shows a real status row');
+  a.working = false; s.update(); assert.equal(active('chat'), false);
+  s.wireDrafts[a.stream_id] = {raw: {working:true}}; s.update(); assert.equal(active('chat'), true);
+  delete s.wireDrafts[a.stream_id]; s.activity[a.stream_id] = 'pending'; s.update(); assert.equal(active('chat'), true);
+  assert.equal(s.$('[data-pane=chat] .next-working-time').textContent, '', 'pending alone leaves the duration blank');
+  s.activity[a.stream_id] = 'working'; s.update();
+  assert.equal(s.$('[data-pane=chat] .next-working-time').textContent, '0s', 'confirmed phase starts the clock');
+  s.activity[a.stream_id] = 'idle'; s.update(); assert.equal(active('chat'), false);
+  s.activity[assistant.stream_id] = 'working';
+  s.wireDrafts[assistant.stream_id] = {raw:{working:true,working_label:'20s'}};
+  s.update(); assert.equal(active('assistant'), false);
+  assistant.working = true;
+  s.elapsed[assistant.stream_id] = 9000;
+  s.update(); assert.equal(active('assistant'), true);
+  assert.equal(s.$('[data-pane=assistant] .next-working-time').textContent, '9s');
+  delete s.elapsed[assistant.stream_id];
+  s.update(); assert.equal(s.$('[data-pane=assistant] .next-working-time').textContent, '', 'no composite fallback');
+});
+
+test('U3: the rail counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
+  const s = openShell(t);
+  const [assistant, a, b, c] = s.rows;
+  c.last_kind = 'ASSIST'; c.last_text = 'First boot';
+  const badge = () => s.$('button[aria-label^=Chats]').getAttribute('aria-label');
+  await flush(); assert.equal(badge(), 'Chats');
+  s.choose('a'); s.choose('b');
+  s.$('[data-pane=chat] [aria-label="Full screen"]').click();
+  b.last_kind = 'ASSIST'; b.last_text = 'Behind solo'; s.update();
+  assert.equal(badge(), 'Chats, 1 unread', 'a hidden stage card does not consume unread');
+  a.last_kind = 'ASSIST'; a.last_text = 'Visible'; s.update(); assert.equal(badge(), 'Chats, 1 unread');
+  Object.defineProperty(s.window.document, 'hidden', { configurable:true, value:true });
+  s.$('[data-pane=chat] [aria-label="Leave full screen"]').click();
+  assert.equal(badge(), 'Chats, 1 unread', 'hidden document does not consume unread');
+  Object.defineProperty(s.window.document, 'hidden', { configurable:true, value:false });
+  s.window.document.dispatchEvent(new s.window.Event('visibilitychange'));
+  assert.equal(badge(), 'Chats');
+  c.last_text = 'An unseen answer'; s.update(); assert.equal(badge(), 'Chats, 1 unread');
+  c.last_kind = 'USER'; s.update(); assert.equal(badge(), 'Chats');
+  assistant.last_kind = 'ASSIST'; assistant.last_text = 'Assistant out of view'; s.update();
+  assert.equal(s.$('.brand').classList.contains('assistant-unread'), true);
+  s.$('.brand').click();
+  assert.equal(s.$('.brand').classList.contains('assistant-unread'), false);
+});
+
+test('U4: effective model and effort appear on a chat card but not in the new form', async t => {
+  const s = openShell(t);
+  const [, a, b] = s.rows;
+  Object.assign(a,{model:'claude-sonnet-5',effort:'low',effective_model:'claude-opus-5-5',effective_effort:'high'});
+  Object.assign(b,{model:'gpt-6-sol',effort:'default'});
+  await flush(); s.choose('a');
+  assert.equal(s.$('[data-pane=chat] .next-chat-model')?.textContent ?? '', 'Opus 5.5 · high');
+  a.effective_effort = 'default'; s.update();
+  assert.equal(s.$('[data-pane=chat] .next-chat-model').textContent, 'Opus 5.5');
+  s.choose('b'); assert.equal(s.$('[data-pane=chat2] .next-chat-model').textContent, '6 Sol');
+  b.model = null; s.update(); assert.equal(s.$('[data-pane=chat2] .next-chat-model').hidden, true);
+  s.$('[aria-label=Chats]').click(); s.$('.popover [aria-label="New chat"]').click();
+  assert.equal(s.$('.chat-card:has(.new-chat-host:not([hidden])) .next-chat-model').hidden, true);
+});
+
+test('U5: send decoration rechecks the capability even when transcript HTML itself did not change', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  s.sendState('sending', false);
+  const status = () => s.$('[data-pane=chat] .slot-chat-send-status');
+  assert.equal(status().textContent, 'Sending', 'Next status words differ from the undecorated shared output');
+  assert.equal(status().querySelectorAll('.stream i').length, 4);
+  s.sendState('queued', false);
+  assert.equal(status().querySelector('.slot-chat-send-now'), null);
+  s.sendState('queued', true);
+  const button = status().querySelector('.slot-chat-send-now');
+  assert.equal(button.hidden, false);
+  button.click(); assert.deepEqual(s.calls.find(r=>r[0]==='queued-now'), ['queued-now','fixture:a','receipt']);
+  s.sendState('queued', false);
+  assert.equal(button.isConnected, false);
+  button.click(); assert.equal(s.calls.filter(r=>r[0]==='queued-now').length, 1, 'stale UI cannot dispatch');
+});
+
+test('title switching trades two sessions with draft and scroll, resetting both seats to thread', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  draft(s,'[data-pane=chat]','draft a'); draft(s,'[data-pane=chat2]','draft b');
+  const scroll = reader(s, s.$('[data-pane=chat2] .thread'));
+  scroll(1600); scroll(71);
+  s.$('[data-pane=chat2] [aria-label=Status]').click();
+  s.$('[data-pane=chat] .next-chat-title')?.click();
+  const other = s.$('.popover:not([hidden]) [data-stream-id="fixture:b"]');
+  assert.ok(other, 'the title opens a list for its own seat'); other.click();
+  assert.equal(s.$('[data-pane=chat] .thread-inner').dataset.streamId, 'fixture:b');
+  assert.equal(s.$('[data-pane=chat2] .thread-inner').dataset.streamId, 'fixture:a');
+  assert.equal(s.$('[data-pane=chat] [data-next-message]').value,'draft b');
+  assert.equal(s.$('[data-pane=chat2] [data-next-message]').value,'draft a');
+  assert.equal(s.$('[data-pane=chat] .status').hidden,true);
+  assert.equal(s.$('[data-pane=chat2] .status').hidden,true);
+  assert.equal(s.$('[data-pane=chat] .thread').scrollTop,71);
+});
+
+test('rename suppresses Escape/blur saves, rejects empty names and rolls back a refusal; confirm closes the right seat', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  s.$('[aria-label=Chats]').click();
+  const row = id => s.$(`.next-chat-row:has([data-stream-id="fixture:${id}"])`);
+  const startRename = () => {
+    row('a').querySelector('.next-chat-rename').click();
+    return s.$('.next-chat-edit');
+  };
+  const key = (el, key) => el.dispatchEvent(new s.window.KeyboardEvent('keydown',{key,bubbles:true}));
+  assert.ok(row('a'), 'shared chat row is mounted');
+  let input = startRename();
+  assert.equal(input.selectionEnd, input.value.length);
+  input.value='cancelled'; key(input,'Escape'); input.blur();
+  input=startRename(); input.value='    '; input.blur();
+  assert.equal(s.calls.filter(c=>c[0]==='rename').length,0);
+  input=startRename(); input.value='optimistic'; key(input,'Enter');
+  assert.equal(s.$('[data-pane=chat] .next-chat-title').textContent,'optimistic');
+  await flush();
+  assert.equal(s.$('[data-pane=chat] .next-chat-title').textContent,'a');
+  assert.deepEqual(s.calls.filter(c=>c[0]==='rename'),[['rename','local','a','optimistic']]);
+  row('a').querySelector('.next-chat-delete').click();
+  s.$('.next-chat-cancel').click();
+  assert.equal(s.calls.filter(c=>c[0]==='close').length,0);
+  row('a').querySelector('.next-chat-delete').click();
+  s.$('.next-chat-confirm').click(); await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(s.calls.filter(c=>c[0]==='close'))),[['close','local','a',{operatorConfirm:true,force:true}]]);
+  assert.equal(row('a'),null);
+  assert.equal(s.$('[data-pane=chat]').hidden,true);
+  assert.equal(s.$('[data-pane=chat2]').hidden,false);
+});
+
+test('an open chat renames and deletes from its header with the list rules and confirm', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const head = pane => s.$(`[data-pane=${pane}] .card-head`);
+  const key = (el, key) => el.dispatchEvent(new s.window.KeyboardEvent('keydown',{key,bubbles:true}));
+  const labels = pane => [...head(pane).querySelectorAll(':scope > button:not([hidden])')].map(b => b.getAttribute('aria-label'));
+  assert.deepEqual(labels('chat'), ['Status', 'Terminal', 'Rename', 'Delete', 'Full screen', 'Close'], 'Rename and Delete sit beside status, terminal, full screen and close');
+  const startRename = () => { head('chat').querySelector('[aria-label=Rename]').click(); return head('chat').querySelector('.next-chat-edit'); };
+  let input = startRename();
+  assert.equal(input.value, 'a'); assert.equal(s.window.document.activeElement, input);
+  input.value = 'cancelled'; key(input, 'Escape'); input.blur();
+  assert.equal(head('chat').querySelector('.next-chat-edit'), null, 'Escape restores the title');
+  assert.equal(s.$('[data-pane=chat] .next-chat-title').hidden, false);
+  input = startRename(); input.value = '   '; input.blur();
+  assert.equal(s.calls.filter(c => c[0] === 'rename').length, 0, 'an empty or cancelled name is not saved');
+  input = startRename(); input.value = 'from header'; key(input, 'Enter');
+  assert.equal(s.$('[data-pane=chat] .next-chat-title').textContent, 'from header', 'the new name shows at once');
+  await flush();
+  assert.deepEqual(s.calls.filter(c => c[0] === 'rename'), [['rename', 'local', 'a', 'from header']]);
+  head('chat').querySelector('[aria-label=Delete]').click();
+  assert.equal(head('chat').querySelector('.next-chat-question').textContent, 'Delete chat?');
+  assert.equal(s.window.document.activeElement, head('chat').querySelector('.next-chat-cancel'), 'the confirm takes focus on Cancel');
+  head('chat').querySelector('.next-chat-cancel').click();
+  assert.equal(s.calls.filter(c => c[0] === 'close').length, 0, 'Cancel closes nothing');
+  assert.equal(head('chat').querySelector('.next-chat-question'), null);
+  assert.deepEqual(labels('chat'), ['Status', 'Terminal', 'Rename', 'Delete', 'Full screen', 'Close'], 'Cancel restores every header control');
+  assert.equal(s.window.document.activeElement, head('chat').querySelector('[aria-label=Delete]'), 'Cancel returns focus to Delete');
+  head('chat').querySelector('[aria-label=Delete]').click();
+  head('chat').querySelector('.next-chat-confirm').click(); await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(s.calls.filter(c => c[0] === 'close'))), [['close', 'local', 'a', {operatorConfirm: true, force: true}]]);
+  assert.equal(s.$('[data-pane=chat]').hidden, true, 'the deleted chat leaves the screen');
+  assert.equal(s.$('[data-pane=chat2]').hidden, false, 'the other chat stays');
+});
+
+test('a chat closed elsewhere leaves the screen; the other card stays', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const shown = id => [...s.window.document.querySelectorAll('.chat-card:not([hidden]) .thread-inner')].map(el => el.dataset.streamId).includes(id);
+  assert.ok(shown('fixture:a') && shown('fixture:b'));
+  s.inventory(); await flush();
+  assert.ok(shown('fixture:a') && shown('fixture:b'), 'an unchanged inventory closes nothing');
+  const a = s.rows.findIndex(row => row.stream_id === 'fixture:a');
+  const [removed] = s.rows.splice(a, 1);
+  s.inventory(); await flush();
+  assert.ok(!shown('fixture:a'), 'a chat that drops out of the open inventory closes its card');
+  assert.ok(shown('fixture:b'), 'the other chat stays');
+  s.rows.splice(a, 0, removed);
+  s.choose('a');
+  assert.ok(shown('fixture:a') && shown('fixture:b'));
+  s.rows.find(row => row.stream_id === 'fixture:b').status = 'closed';
+  s.inventory(); await flush();
+  assert.ok(!shown('fixture:b'), 'a chat whose row says closed closes its card');
+  assert.ok(shown('fixture:a'));
+  assert.equal(s.calls.filter(c => c[0] === 'close').length, 0, 'closing the card sends no close of its own');
+});
+
+test('a chat missing after a reconnect or in a snapshot is a new view, not a close', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const shown = id => [...s.window.document.querySelectorAll('.chat-card:not([hidden]) .thread-inner')].map(el => el.dataset.streamId).includes(id);
+  s.inventory(); await flush();
+  const others = s.rows.filter(row => row.stream_id !== 'fixture:a');
+  s.frame({ type: '__reconnect', generation: 1, next_generation: 2 });
+  s.frame({ type: 'session.inventory', sessions: others }); s.update(); await flush();
+  assert.ok(shown('fixture:a'), 'the first inventory on a new connection may have a different scope');
+  s.frame({ connected: false, error: 'Stream disconnected' });
+  s.frame({ type: 'session.inventory', sessions: others }); s.update(); await flush();
+  assert.ok(shown('fixture:a'), 'nor after a disconnect');
+  s.frame({ type: 'snapshot', sessions: others }); s.update(); await flush();
+  assert.ok(shown('fixture:a'), 'a snapshot starts a fresh view');
+  s.frame({ type: 'session.inventory', sessions: s.rows }); await flush();
+  s.frame({ type: 'session.inventory', sessions: others }); s.update(); await flush();
+  assert.ok(!shown('fixture:a'), 'two inventories on one connection still close it');
+});
+
+test('the Assistant overlay covering a card cancels its Delete question', async t => {
+  const s = openShell(t, 900);
+  await flush(); s.choose('a'); s.choose('b');
+  const seat = [...s.window.document.querySelectorAll('.chat-card')].find(c => c.querySelector('.thread-inner').dataset.streamId === 'fixture:a').dataset.pane;
+  s.$(`[data-pane=${seat}] .card-head [aria-label=Delete]`).click();
+  assert.ok(s.$(`[data-pane=${seat}] .next-chat-question`), 'Delete is armed');
+  s.$('.rail .brand').click();
+  assert.equal(s.$('.assistant-overlay').hidden, false, 'the Assistant overlay covers the card');
+  s.$('.rail .brand').click();
+  assert.ok(!s.$('.assistant-overlay') || s.$('.assistant-overlay').hidden, 'the overlay is dismissed');
+  assert.equal(s.$(`[data-pane=${seat}] .next-chat-question`), null, 'the question did not survive coverage');
+  assert.equal(s.$(`[data-pane=${seat}] .card-head [aria-label=Delete]`).hidden, false, 'Delete is offered again');
+  assert.equal(s.calls.filter(c => c[0] === 'close').length, 0);
+});
+
+test('after a populated or sessionless snapshot the first inventory omission keeps the card; a real close does not', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const shown = id => [...s.window.document.querySelectorAll('.chat-card:not([hidden]) .thread-inner')].map(el => el.dataset.streamId).includes(id);
+  const others = () => s.rows.filter(row => row.stream_id !== 'fixture:a');
+  for (const snapshot of [{ type: 'snapshot', connected: true, sessions: s.rows }, { type: 'snapshot', connected: true }]) {
+    s.inventory(); await flush();
+    s.frame(snapshot); s.update(); await flush();
+    s.frame({ type: 'session.inventory', sessions: others() }); s.update(); await flush();
+    assert.ok(shown('fixture:a') && shown('fixture:b'),
+      (snapshot.sessions ? 'a populated' : 'a sessionless') + ' snapshot does not let the first omission close an open card');
+  }
+  s.frame({ type: 'session.inventory', sessions: s.rows }); await flush();
+  s.frame({ type: 'session.inventory', sessions: others() }); s.update(); await flush();
+  assert.ok(!shown('fixture:a'), 'two comparable inventories still close the dropped chat');
+  assert.ok(shown('fixture:b'), 'and only that chat');
+  assert.equal(s.calls.filter(c => c[0] === 'close').length, 0);
+});
+
+test('full screen and leaving it use different icons', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const full = () => s.$('[data-pane=chat2] .fullscreen');
+  const enter = full().innerHTML;
+  full().click();
+  assert.equal(full().getAttribute('aria-label'), 'Leave full screen');
+  assert.notEqual(full().innerHTML, enter, 'leaving full screen has its own icon');
+  full().click();
+  assert.equal(full().getAttribute('aria-label'), 'Full screen');
+  assert.equal(full().innerHTML, enter);
+});
+
+test('a card that switches to the new-chat form hides Rename and Delete', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const control = label => s.$(`[data-pane=chat] .card-head [aria-label=${label}]`);
+  const shown = label => !!control(label) && !control(label).hidden;
+  assert.ok(shown('Rename') && shown('Delete'), 'an open chat offers both');
+  s.$('[data-pane=chat] .next-chat-title').click(); s.$('.popover .next-chat-new').click();
+  assert.ok(s.$('[data-pane=chat] .new-chat-host') && !s.$('[data-pane=chat] .new-chat-host').hidden, 'the same card shows the new-chat form');
+  assert.ok(!shown('Rename') && !shown('Delete'), 'the new-chat form offers neither');
+});
+
+test('a Delete question does not outlive full screen or coverage, and Escape answers it', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const key = (el, key) => el.dispatchEvent(new s.window.KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+  const question = pane => s.$(`[data-pane=${pane}] .next-chat-question`);
+  const shown = (pane, label) => { const b = s.$(`[data-pane=${pane}] .card-head [aria-label="${label}"]`); return !!b && !b.hidden; };
+  s.$('[data-pane=chat] .card-head [aria-label=Delete]').click();
+  assert.ok(question('chat'));
+  s.$('[data-pane=chat2] [aria-label="Full screen"]').click();
+  s.$('[data-pane=chat2] [aria-label="Leave full screen"]').click();
+  assert.equal(question('chat'), null, 'covering the card dismisses its question');
+  assert.ok(shown('chat', 'Full screen') && shown('chat', 'Close') && shown('chat', 'Delete'), 'and restores its controls');
+  s.$('[data-pane=chat] [aria-label="Full screen"]').click();
+  s.$('[data-pane=chat] .card-head [aria-label=Delete]').click();
+  key(s.$('[data-pane=chat] .next-chat-cancel'), 'Escape');
+  assert.equal(question('chat'), null, 'Escape answers the question');
+  assert.ok(shown('chat', 'Leave full screen'), 'and does not also leave full screen');
+  assert.equal(s.calls.filter(c => c[0] === 'close').length, 0);
+});
+
+test('U1 Settings applies an exact shared width, keeps focus during renders and restores invalid input', async t => {
+  const s = openShell(t, 1440, null, false, window => window.localStorage.setItem('pentacle.next.read', '640'));
+  await flush();
+  const root = s.$('html');
+  assert.equal(root.style.getPropertyValue('--read'), '640px', 'a stored width reaches the live workspace');
+  s.$('[aria-label=Settings]').click();
+  const field = s.$('#next-text-width');
+  const slider = s.$('.next-width-slider');
+  assert.equal(field.value, '640');
+  assert.equal(field.maxLength, 4);
+  field.focus();
+  assert.ok(root.classList.contains('next-read-guides'));
+  const input = (el, text) => { el.value = text; el.dispatchEvent(new s.window.Event('input', {bubbles:true})); };
+  input(field, '905');
+  assert.equal(root.style.getPropertyValue('--read'), '905px');
+  assert.equal(s.window.localStorage.getItem('pentacle.next.read'), '905');
+  s.update();
+  assert.equal(s.window.document.activeElement, field);
+  input(field, '12a'); assert.equal(root.style.getPropertyValue('--read'), '905px');
+  field.blur(); assert.equal(field.value, '905');
+  assert.ok(!root.classList.contains('next-read-guides'));
+  slider.focus(); input(slider, '1200');
+  assert.equal(field.value, '1200');
+  assert.equal(root.style.getPropertyValue('--read'), '1200px');
+  input(field, '2400');
+  assert.equal(slider.value, '1200');
+  assert.equal(slider.getAttribute('aria-valuetext'), '1200 pixels');
+  assert.equal(field.value, '2400');
+  s.$('[aria-label=Settings]').click();
+  assert.ok(!root.classList.contains('next-read-guides'));
+});
+
+test('U2 Settings lists named physical microphones, preserves a sole selected mic and falls back on device loss', async t => {
+  const d = (deviceId,label) => ({kind:'audioinput',deviceId,label});
+  const alias = d('default','Default');
+  const one = d('a','Input A'), two = d('b','Input B'), three = d('c','Input C');
+  let devices = [alias, one, two];
+  let target, selectionFailure;
+  const requests = [];
+  const s = openShell(t, 1440, null, false, window => {
+    Object.defineProperty(window,'isSecureContext',{value:true});
+    target = new window.EventTarget();
+    target.enumerateDevices = async () => devices;
+    target.getUserMedia = async opts => {
+      requests.push(JSON.parse(JSON.stringify(opts)));
+      throw new window.DOMException('Fixture, no capture', selectionFailure || 'NotAllowedError');
+    };
+    Object.defineProperty(window.navigator,'mediaDevices',{value:target});
+    window.localStorage.setItem('pentacle.next.mic','b');
+  });
+  const store = s.window.localStorage;
+  await flush(); s.choose('a'); s.$('[aria-label=Settings]').click();
+  const current = () => s.$('.next-mic-choice')?.firstElementChild.textContent ?? '';
+  assert.equal(current(), 'Input B', 'a saved microphone restores as a concrete choice');
+  s.$('.next-mic-choice').click();
+  assert.deepEqual([...s.window.document.querySelectorAll('.next-mic-options button')].map(el=>el.textContent),
+    ['System default','Input A','Input B']);
+  s.$('[aria-label=Settings]').click();
+  const record = async pane => {
+    s.$(`[data-pane=${pane}] [data-next-mic]`).click();
+    await flush(); await flush();
+  };
+  await record('chat'); await record('assistant');
+  assert.deepEqual(requests, [{audio:{deviceId:{exact:'b'}}},{audio:{deviceId:{exact:'b'}}}]);
+  assert.equal(store.getItem('pentacle.next.mic'),'b', 'permission refusal is not unplugging');
+  const updateDevices = async rows => { devices=rows; target.dispatchEvent(new s.window.Event('devicechange')); await flush(); };
+  await updateDevices([alias, d('b','')]);
+  s.$('[aria-label=Settings]').click();
+  assert.equal(s.$('.next-mic-setting').hidden,true);
+  assert.equal(store.getItem('pentacle.next.mic'),'b');
+  s.$('[aria-label=Settings]').click();
+  await record('chat');
+  assert.deepEqual(requests.at(-1),{audio:{deviceId:{exact:'b'}}});
+  selectionFailure='NotFoundError';
+  await record('chat');
+  assert.equal(store.getItem('pentacle.next.mic'),null);
+  await updateDevices([alias,one,three]);
+  s.$('[aria-label=Settings]').click();
+  assert.equal(current(),'System default');
+  s.$('[aria-label=Settings]').click();
+  await record('assistant');
+  assert.deepEqual(requests.at(-1),{audio:true});
+});
+
+
+test('only rail and title chat lists opt into the narrow scrollbar', async t => {
+  const s=openShell(t);
+  await flush();
+  const popover=s.$('.popover');
+  s.$('.chats-button').click();
+  assert.ok(popover.classList.contains('next-chat-list-popover'));
+  s.$('.popover [data-stream-id="fixture:a"]').click();
+  s.$('[data-pane=chat] .next-chat-title').click();
+  assert.ok(popover.classList.contains('next-chat-list-popover'));
+  s.$('[aria-label=Settings]').click();
+  assert.equal(popover.classList.contains('next-chat-list-popover'),false);
+  const limits=s.$('[aria-label="Limits and machines"]');
+  limits.click();
+  try { assert.equal(popover.classList.contains('next-chat-list-popover'),false); }
+  finally { limits.click(); }
+});
+
+test('a newer build on the host adds one rail control that reloads, and only while it is newer', async t => {
+  const s = openShell(t, 1440, null, false, window => {
+    window.__PENTACLE_CONFIG__ = { buildId: 'one' };
+    window.servedBuild = { buildId: 'one' };
+  });
+  const look = async () => { s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); await flush(); await flush(); };
+  const names = () => [...s.window.document.querySelectorAll('.rail-button')].map(button => button.getAttribute('aria-label'));
+  await look();
+  assert.equal(s.$('.update-button'), null, 'a page on the served build shows nothing');
+  assert.equal(names().length, 7);
+
+  s.window.servedBuild = { buildId: 'two' };
+  await look();
+  const update = s.$('.rail .update-button');
+  assert.ok(update, 'the page notices the newer build when it becomes visible');
+  assert.equal(update.getAttribute('aria-label'), 'Load the latest version');
+  assert.equal(update.nextElementSibling.getAttribute('aria-label'), 'Limits and machines', 'it sits above Limits');
+  assert.equal(names().length, 8);
+  assert.ok(!s.calls.some(call => call[0] === 'reload'), 'nothing reloads by itself');
+  update.click();
+  assert.deepEqual(s.calls.filter(call => call[0] === 'reload'), [['reload']]);
+
+  s.window.servedBuild = { buildId: 'one' };
+  await look();
+  assert.equal(s.$('.update-button'), null, 'a host rolled back to this build withdraws it');
+  assert.equal(names().length, 7);
+});
+
+
+test('real bridge mismatch reaches open and late tabs and clears after compatible handshake', async t => {
+  const { EventEmitter } = require('node:events');
+  const Module = require('node:module');
+  const { createCcHandlers, createCollector } = require('../main/cc_handlers');
+  const { createWsBridge } = require('../server/ws_bridge');
+  class Socket extends EventEmitter {
+    static OPEN = 1; static instances = [];
+    constructor() { super(); this.readyState = 1; this.sent = []; Socket.instances.push(this); }
+    send(raw) { this.sent.push(JSON.parse(raw)); }
+    terminate() { this.readyState = 3; }
+    ping() {}
+  }
+  const clientPath = require.resolve('../main/chat_stream_client');
+  delete require.cache[clientPath];
+  const original = Module._load;
+  Module._load = function(name, parent, isMain) { return name === 'ws' ? Socket : original.call(this, name, parent, isMain); };
+  let client;
+  try { client = require(clientPath); } finally { Module._load = original; }
+  client._readToken = () => '';
+  t.after(() => client.destroy());
+  const CONFIG = { chatStream: { url: 'fixture' } };
+  const collector = createCollector();
+  const stop = createCcHandlers({ CONFIG, chatStreamClient:client }).register(collector);
+  t.after(() => stop());
+  const bridge = createWsBridge({table:collector.table});
+  const hostSource = fs.readFileSync(require.resolve('../server/index'), 'utf8');
+  const start = hostSource.indexOf('  if (CONFIG.chatStream?.url) {');
+  const end = hostSource.indexOf('\n  }', start);
+  assert.ok(start >= 0 && end > start);
+  Function('CONFIG', 'chatStreamClient', 'bridge', hostSource.slice(start, end + 4))(CONFIG, client, bridge);
+  const tab = () => {
+    let listener = () => {};
+    const receiver = { send(raw) { const message = JSON.parse(raw); if (message.event === 'chat-stream:frame') listener(message.args[0]); } };
+    bridge.addSocket(receiver);
+    const wire = { getChatStreamState: async () => collector.table['chat-stream:get-state'].handler(), onChatStreamFrame(fn) { listener = fn; } };
+    return openShell(t, 390, null, false, () => {}, wire);
+  };
+  const first = tab(); await flush();
+  for (const [version, copy] of [
+    [3, 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.'],
+    [1, 'Your Pentacle daemon is too old for this desktop. Update the daemon.'],
+  ]) {
+    let socket = Socket.instances.at(-1); socket.emit('open');
+    socket.emit('message', JSON.stringify({type:'welcome', min_protocol_version:version, max_protocol_version:version}));
+    assert.equal(socket.sent.length, 0);
+    assert.ok(first.window.document.body.textContent.includes(copy));
+    const late = tab(); await flush();
+    assert.ok(late.window.document.body.textContent.includes(copy));
+    client._connect(); socket = Socket.instances.at(-1); socket.emit('open');
+    socket.emit('message', JSON.stringify({type:'welcome', min_protocol_version:2, max_protocol_version:2}));
+    socket.emit('message', JSON.stringify({type:'snapshot', sessions:[], events:[]}));
+    assert.ok(!first.window.document.body.textContent.includes(copy));
+    assert.ok(!late.window.document.body.textContent.includes(copy));
+    client._connect();
+  }
+});

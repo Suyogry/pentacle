@@ -60,15 +60,33 @@ def _packet_rows(conn, watch_id):
         "SELECT * FROM v2_external_work_packets WHERE watch_id=? ORDER BY tag", (watch_id,))]
 
 
-def current_packets_conn(conn, *, config):
-    """One read-only snapshot, reusable inside lane lifecycle transactions."""
+def current_packets_conn(conn, *, config, snapshot=None, decoded=None, decoded_ids=None):
+    """One read-only snapshot, reusable inside lane lifecycle transactions.
+
+    The coherent lane reader passes the same-transaction identity ``snapshot`` it
+    already resolved, the observation records it already ``decoded`` and the ids
+    it decoded (``decoded_ids``); only packet-only ids are decoded here, against
+    that snapshot, so no second identity resolution runs. The distinction between
+    a queried-but-missing observation and an unqueried one is preserved: a decoded
+    id with no record stays absent (non-terminal), exactly as a fresh decode of
+    it would. Every other caller keeps the defaults and resolves fresh.
+    """
     if config is None or not config.enabled:
         return {"label": "", "packets": []}
     rows = [row for row in _packet_rows(conn, config.watch_id) if row["state"] in OPEN_PACKET_STATES]
     from store_work_index import effective_membership_conn
-    snapshot = effective_membership_conn(conn, spec_ids=[row["spec_id"] for row in rows])
-    if snapshot["state"]["available"]:
-        rows = [row for row in rows if snapshot["members"].get(row["spec_id"], {}).get("terminal")
+    spec_ids = list(dict.fromkeys(row["spec_id"] for row in rows))
+    if snapshot is None:
+        resolved = effective_membership_conn(conn, spec_ids=spec_ids)
+        state, members = resolved["state"], resolved["members"]
+    else:
+        state = snapshot["state"]
+        members = dict(decoded or {})
+        unqueried = [spec_id for spec_id in spec_ids if spec_id not in (decoded_ids or set())]
+        if unqueried:
+            members.update(effective_membership_conn(conn, spec_ids=unqueried, snapshot=snapshot)["members"])
+    if state["available"]:
+        rows = [row for row in rows if members.get(row["spec_id"], {}).get("terminal")
                 not in {"completed", "deprecated"}]
     return {"label": config.label, "packets": rows}
 
@@ -297,10 +315,12 @@ class _ExternalWorkStoreMixin:
         return await self.submit(lambda conn: current_packets_conn(conn, config=config))
 
     async def external_work_packet(self, *, config, env_binding, actor, generation, now,
-                                   op, tag, spec_id=None, state=None):
+                                   op, tag, spec_id=None, state=None, on_change=None):
         tag = validate_tag(tag)
+        changed = []
         def body(conn):
             _authorize_conn(conn, config, env_binding, actor, generation)
+            before = conn.total_changes
             row = conn.execute("SELECT * FROM v2_external_work_packets WHERE watch_id=? AND tag=?",
                                (config.watch_id, tag)).fetchone()
             old = dict(row) if row else None
@@ -338,29 +358,42 @@ class _ExternalWorkStoreMixin:
                 conn.execute("UPDATE v2_external_work_packets SET spec_id=?,state=?,state_at=?,evidence_at=? "
                              "WHERE watch_id=? AND tag=?", (identity, target, now, max(now, old["evidence_at"]), config.watch_id, tag))
             _close_finished_conn(conn, config, now)
+            changed.append(conn.total_changes != before)
             return {"packet": dict(conn.execute("SELECT * FROM v2_external_work_packets WHERE watch_id=? AND tag=?",
                                                 (config.watch_id, tag)).fetchone())}
-        return await self._external_work_txn(body)
+        result = await self._external_work_txn(body)
+        if on_change is not None and changed[-1]:
+            on_change()
+        return result
 
-    async def external_work_mail(self, *, config, tag, mail_id, at, now):
+    async def external_work_mail(self, *, config, tag, mail_id, at, now, on_change=None):
+        changed = []
         def body(conn):
             if not config.enabled:
                 raise PacketError(config.status)
+            before = conn.total_changes
             row = conn.execute("SELECT * FROM v2_external_work_packets WHERE watch_id=? AND tag=?",
                                (config.watch_id, tag)).fetchone()
             if row is not None:
-                if at >= row["evidence_at"]:
+                # A replay of the same mail at the same time changes nothing.
+                if at > row["evidence_at"] or at == row["evidence_at"] and mail_id != row["mail_id"]:
                     conn.execute("UPDATE v2_external_work_packets SET evidence_at=?,mail_id=? WHERE watch_id=? AND tag=?",
                                  (at, mail_id, config.watch_id, tag))
+                changed.append(conn.total_changes != before)
                 return {"linked": row["state"] in OPEN_PACKET_STATES, "stored": True}
             count = conn.execute("SELECT COUNT(*) FROM v2_external_work_packets WHERE watch_id=? AND state='unlinked'",
                                  (config.watch_id,)).fetchone()[0]
             if count >= 32:
+                changed.append(False)
                 return {"linked": False, "stored": False}
             conn.execute("INSERT INTO v2_external_work_packets VALUES (?,?,NULL,'unlinked',?,?,?,?)",
                          (config.watch_id, tag, at, at, at, mail_id))
+            changed.append(True)
             return {"linked": False, "stored": True}
-        return await self._external_work_txn(body)
+        result = await self._external_work_txn(body)
+        if on_change is not None and changed[-1]:
+            on_change()
+        return result
 
     async def external_work_notice_verdict(self, notice_id, *, config, env_binding) -> dict[str, Any]:
         """Whether a queued reminder may still be delivered to its recipient."""

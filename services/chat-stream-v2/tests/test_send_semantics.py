@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
+import time
 from pathlib import Path
 
 import pytest
 
 import comms as comms_module
+import send_timing
 from comms import Comms
+from send_timing import SendTiming
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -124,7 +130,7 @@ def _new_comms(
 ) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(
         store,
         sessions,
@@ -142,6 +148,165 @@ async def _open(comms: Comms, sessions: Sessions, host: str = HOST) -> None:
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+@pytest.mark.parametrize(("markers", "expected_class", "outcome"), [
+    ({}, "ordinary", "landed"),
+    ({"_auth_context": {"operator_authenticated": True, "credential_id": "fixture",
+                        "operator_principal": "operator:fixture"}}, "operator", "landed"),
+    ({"qa_surface": "fixture"}, "qa_commission", "landed"),
+    ({}, "ordinary", "error"),
+    ({}, "ordinary", "not_landed"),
+    ({}, "backend", "landed"),
+])
+def test_send_attempt_logs(tmp_path, monkeypatch, caplog, markers, expected_class, outcome):
+    request_id = "sensitive-request-fixture"
+    body = "sensitive-message-fixture"
+    token = "sensitive-stream-token-fixture"
+    logger = "chat_streamd_v2.store"
+    caplog.set_level(logging.INFO, logger=logger)
+
+    async def no_qa_admission(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(comms_module.qa_dispatch, "admit", no_qa_admission)
+
+    async def go():
+        tmux = FakeTmux(fail_phase="not_started" if outcome == "not_landed" else None)
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        try:
+            await _open(comms, sessions)
+            msg = {"stream_id": f"{HOST}:{NAME}", "text": body,
+                   "request_id": request_id, "stream_token": token, **markers}
+            if outcome == "error":
+                with pytest.raises(VerbError):
+                    await comms.send({**msg, "stream_id": f"{HOST}:missing"})
+            elif expected_class == "backend":
+                assert (await comms.send_assistant_backend(msg))["submission_confirmed"] is True
+            else:
+                assert (await comms.send(msg))["delivery"] == outcome
+        finally:
+            store.stop()
+
+    _run(go())
+    lines = [r.message for r in caplog.records if r.name == logger
+             and r.message.startswith(("send_start ", "send_attempt "))]
+    assert [line.split(" ", 1)[0] for line in lines] == ["send_start", "send_attempt"]
+    assert all(secret not in line for line in lines for secret in (request_id, body, token))
+    start, finish = [json.loads(line.split(" ", 1)[1]) for line in lines]
+    assert start["request_hash"] == finish["request_hash"] == hashlib.sha256(request_id.encode()).hexdigest()[:16]
+    assert finish["class"] == expected_class
+    assert finish["outcome"] == outcome
+    assert finish["submission_confirmed"] is (outcome == "landed")
+    assert finish["proof_polls"] == 0
+    assert "user_append_to_confirm_ms" not in finish
+    assert "user_append_to_confirm_reason" not in finish
+
+
+def test_send_attempt_logs_plan_refusal_code(tmp_path, monkeypatch, caplog):
+    logger = "chat_streamd_v2.store"
+    caplog.set_level(logging.INFO, logger=logger)
+
+    async def no_qa_admission(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(comms_module.qa_dispatch, "admit", no_qa_admission)
+
+    async def go():
+        comms, store, sessions = _new_comms(FakeTmux(), tmp_path)
+        try:
+            await _open(comms, sessions)
+            with pytest.raises(VerbError) as refused:
+                await comms.send({"stream_id": f"{HOST}:{NAME}", "text": "",
+                                  "request_id": "send-plan-refusal-fixture"})
+            return refused.value.code
+        finally:
+            store.stop()
+
+    code = _run(go())
+    [finish] = [json.loads(r.message.split(" ", 1)[1]) for r in caplog.records
+                if r.name == logger and r.message.startswith("send_attempt ")]
+    assert finish["outcome"] == "error"
+    assert finish["code"] == code == "bad_request"
+
+
+@pytest.mark.parametrize("fault", ["classification", "completion_fields"])
+def test_send_timing_fault_preserves_reply_and_counts_failure(tmp_path, monkeypatch, caplog, fault):
+    counter = SendTiming()
+    monkeypatch.setattr(comms_module, "send_counter", counter)
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.store")
+
+    if fault == "classification":
+        classify = comms_module.qa_dispatch.classified
+        fail_once = True
+
+        def classify_with_fault(msg, row):
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise ValueError("fixture classification failure")
+            return classify(msg, row)
+
+        monkeypatch.setattr(comms_module.qa_dispatch, "classified", classify_with_fault)
+    else:
+        def invalid_fields(_timing):
+            raise ValueError("fixture completion fields failure")
+
+        monkeypatch.setattr(send_timing.SendAttempt, "fields", invalid_fields)
+
+    async def go():
+        tmux = FakeTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        try:
+            await _open(comms, sessions)
+            result = await comms.send({"stream_id": f"{HOST}:{NAME}", "text": "fixture message",
+                                       "request_id": "fixture-timing-fault"})
+            assert result["type"] == "send.result"
+            assert result["delivery"] == "landed"
+            assert result["submission_confirmed"] is True
+            assert tmux.pastes == ["fixture message"]
+        finally:
+            store.stop()
+
+    _run(go())
+    assert counter.failures == 1
+    completions = [json.loads(line.split(" ", 1)[1]) for line in caplog.messages
+                   if line.startswith("send_attempt ")]
+    if fault == "classification":
+        [completion] = completions
+        assert completion["class"] == "unknown"
+        assert completion["request_hash"] == hashlib.sha256(b"fixture-timing-fault").hexdigest()[:16]
+    else:
+        assert completions == []
+
+
+def test_send_attempt_emits_after_comms_returns_and_counts_log_failure(tmp_path, monkeypatch):
+    counter = SendTiming()
+    monkeypatch.setattr(comms_module, "send_counter", counter)
+    log_info = send_timing.log.info
+
+    async def go():
+        emitted = asyncio.Event()
+        comms, store, sessions = _new_comms(FakeTmux(), tmp_path)
+
+        def fail_completion(fmt, *args, **kwargs):
+            if fmt == "%s %s" and args[0] == "send_attempt":
+                emitted.set()
+                raise OSError("fixture logging failure")
+            log_info(fmt, *args, **kwargs)
+
+        monkeypatch.setattr(send_timing.log, "info", fail_completion)
+        try:
+            await _open(comms, sessions)
+            result = await comms.send({"stream_id": f"{HOST}:{NAME}", "text": "fixture message"})
+            assert result["submission_confirmed"] is True
+            assert not emitted.is_set()
+            await asyncio.wait_for(emitted.wait(), timeout=1)
+            assert counter.failures == 1
+        finally:
+            store.stop()
+
+    _run(go())
 
 
 @pytest.mark.parametrize("bootstrap_state", ["queued", "starting", "failed", "ready", None, "started"])
@@ -179,8 +344,11 @@ def test_claude_first_send_requires_bootstrap_ready(tmp_path: Path, bootstrap_st
     _run(go())
 
 
-def test_composite_backend_send_reuses_transport_without_ordinary_qa_progress(tmp_path: Path, monkeypatch) -> None:
+def test_composite_backend_send_reuses_transport_without_ordinary_qa_progress(tmp_path: Path, monkeypatch, caplog) -> None:
     """Only the daemon-only wrapper suppresses ordinary QA admission."""
+    timing = SendTiming()
+    monkeypatch.setattr(comms_module, "send_counter", timing)
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.store")
 
     async def go() -> None:
         tmux = FakeTmux()
@@ -207,6 +375,11 @@ def test_composite_backend_send_reuses_transport_without_ordinary_qa_progress(tm
             })
             assert direct["submission_confirmed"] is True
             assert len(admitted) == 1
+            timing.flush(time.monotonic(), force=True)
+            [line] = [message for message in caplog.messages if message.startswith("send_latency ")]
+            window = json.loads(line.removeprefix("send_latency "))
+            assert window["attempts"] == 1
+            assert window.get("backend_attempts") == 1
         finally:
             store.stop()
 
@@ -648,37 +821,11 @@ def test_stale_history_does_not_confirm_identical_active_draft(
     try:
         _run(sessions.open(HOST, NAME, provider="codex"))
         result = _run(comms.send({"stream_id": f"{HOST}:{NAME}", "message": "repeat"}))
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "active_draft"
-        assert result["attempts"] == 2
+        assert result["attempts"] == 1
         assert tmux.pastes == ["repeat"]
-        assert tmux.enters == 1
-    finally:
-        store.stop()
-
-
-def test_enter_retry_never_repastes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import comms
-
-    monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
-
-    async def go() -> tuple[dict, FakeTmux, Store]:
-        tmux = FakeTmux(submit_on_paste=False, submit_on_retry=True)
-        tmux.screen = "⏵⏵ bypass permissions on\n❯ retry me"
-        comms_obj, store, sessions = _new_comms(tmux, tmp_path)
-        await _open(comms_obj, sessions)
-        result = await comms_obj.send({"stream_id": f"{HOST}:{NAME}", "message": "retry me"})
-        return result, tmux, store
-
-    result, tmux, store = _run(go())
-    try:
-        assert result["delivery"] == "landed"
-        assert result["submission_confirmed"] is True
-        assert result["attempt"] == 2
-        assert tmux.pastes == ["retry me"]
-        assert tmux.enters == 1
+        assert tmux.enters == 0
     finally:
         store.stop()
 
@@ -704,7 +851,8 @@ def test_unexpected_injection_failure_stays_durably_pending(tmp_path: Path) -> N
         store.stop()
 
 
-def test_unconfirmed_never_landed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unconfirmed_send_stays_pending_without_an_enter_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S2: no draft check and no Enter-only retry; an unproven paste is pending."""
     import comms
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -723,12 +871,12 @@ def test_unconfirmed_never_landed(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     result, tmux, store = _run(go())
     try:
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "active_draft"
-        assert result["attempts"] == 2
+        assert result["reason"] == "submit_unconfirmed"
+        assert result["attempts"] == 1
         assert tmux.pastes == ["never landed"]
-        assert tmux.enters == 1
+        assert tmux.enters == 0
     finally:
         store.stop()
 
@@ -782,14 +930,12 @@ def test_claude_native_queue_is_committed_pending_not_failed(
         store.stop()
 
 
-def test_claude_active_draft_still_not_landed(
+def test_claude_active_draft_is_pending_and_not_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Guard against over-broadening the queue fix: a claude brief left UNSUBMITTED in the
-    active draft box (genuinely not committed to the target) still classifies not_landed
-    with reason active_draft, so a truly-undelivered send still fails with retry.
-    spec_pentacle__mobile_send_status_reconcile_2026_09 (bug_ref: send-status-reconcile).
-    """
+    """S2: a claude brief still in the draft box is not inspected or re-entered; the
+    paste's own Enter is the only submission, so the send answers pending (the S3
+    sweep ends a receipt that can no longer be delivered)."""
     import comms
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -808,28 +954,24 @@ def test_claude_active_draft_still_not_landed(
 
     result, tmux, store = _run(go())
     try:
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "active_draft"
+        assert result["reason"] == "submit_unconfirmed"
+        assert tmux.enters == 0
         projected = asyncio.run(
             store.get_send_receipt(f"{HOST}:{NAME}", "send-claude-active-draft")
         )
-        assert projected is not None and projected["state"] == "not_landed"
+        assert projected is not None and projected["state"] == "accepted"
     finally:
         store.stop()
 
 
-def test_claude_no_live_composer_is_not_landed_not_silently_committed(
+def test_claude_dead_pane_send_is_pending_until_the_seat_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Positive-evidence gate: when the brief has left the composer but the pane is
-    NOT a live claude composer (no ❯ caret — a stale/dead or non-provider pane), the
-    send is a genuine non-delivery and must classify not_landed (reason
-    no_claude_composer), never a silent committed_pending_proof. Absence of an active
-    draft alone is not proof of commit.
-    spec_pentacle__mobile_send_status_reconcile_2026_09 (bug_ref: send-status-reconcile),
-    QA finding: false-positive commit branch.
-    """
+    """S2 removes the no_claude_composer commit-mode gate: a paste into a pane with no
+    live composer answers committed_pending_proof, and the S3 sweep ends it as not
+    delivered once the seat closes (0 no_claude_composer outcomes since Nov 13)."""
     import comms
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -850,13 +992,13 @@ def test_claude_no_live_composer_is_not_landed_not_silently_committed(
 
     result, tmux, store = _run(go())
     try:
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "no_claude_composer"
+        assert result["reason"] == "submit_unconfirmed"
         projected = asyncio.run(
             store.get_send_receipt(f"{HOST}:{NAME}", "send-claude-no-composer")
         )
-        assert projected is not None and projected["state"] == "not_landed"
+        assert projected is not None and projected["state"] == "accepted"
     finally:
         store.stop()
 

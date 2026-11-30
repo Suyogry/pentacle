@@ -41,11 +41,10 @@ import logging
 import os
 import re
 import uuid
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
-
-from voice_uploads import VoiceUploadStore
 
 from chat_attachment_types import (
     AttachmentError, ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, sanitized_filename,
@@ -82,6 +81,17 @@ class _Upload:
         self.purpose, self.filename, self.identity, self.max_bytes = purpose, filename, identity, max_bytes
 
 
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class BlobHooks:
+    """Uploads the store just committed; `main.assemble_blobs` attaches the reactions."""
+    on_blob_committed: Callable[[dict, str], Awaitable[None]] = _ignore_async
+    on_voice_upload_committed: Callable[[tuple, str], Awaitable[None]] = _ignore_async
+
+
 class BlobStore:
     """Content-addressed blob store with the v1 wire protocol.
 
@@ -109,7 +119,8 @@ class BlobStore:
         #: reaper, no deadline timer: the socket close IS the bound.
         self._by_conn: dict[Any, set[str]] = {}
         self.error_alerts = None
-        self.voice_uploads = VoiceUploadStore(self)
+        self.hooks = BlobHooks()
+        self.voice_uploads: Any = None
         #: Set once the store dirs exist; a blob verb in the boot window parks on
         #: it rather than writing under a missing root.
         self._ready = asyncio.Event()
@@ -326,18 +337,15 @@ class BlobStore:
 
     async def _kick_outbound(self, msg, sha):
         """A committed blob may complete a server-owned send; never fails the upload."""
-        finisher = getattr(self.error_alerts, "finisher", None)
-        if finisher is None:
-            return
         try:
-            await finisher.kick_blob(await self.error_alerts.principal(msg), sha)
+            await self.hooks.on_blob_committed(msg, sha)
         except Exception:  # noqa: BLE001 - agents/anonymous callers own no mandate
             pass
 
     async def _finish_voice(self, up):
         sha = await self.attachment_store.complete_unmanaged_upload(
             root=self._root, sha=up.hasher.hexdigest(), materialize=partial(self._finish, up))
-        await self.error_alerts.store.voice_milestone(*up.voice_operation, 'upload_committed', blob_sha=sha)
+        await self.hooks.on_voice_upload_committed(up.voice_operation, sha)
         return sha
 
     async def _finish_managed(self, rid: str, up: _Upload) -> dict:

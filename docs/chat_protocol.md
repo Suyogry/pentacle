@@ -12,9 +12,45 @@ Malformed input produces a transport error:
 |---|---|
 | invalid JSON | `protocol.error` with `error_code: "bad_json"` |
 | JSON that is not an object | `protocol.error` with `error_code: "bad_envelope"` |
-| unknown `type` | `<type>.error` with `error_code: "unsupported"` |
+| unknown `type` | `<type>.error` with `error_code: "unsupported_in_v2"` |
 
 Handler failures retain the requested verb. Expected failures use stable error codes; unexpected failures use `internal_error`.
+
+## Protocol versions
+
+| Version | Introduced | What a client must handle | Status |
+|---|---|---|---|
+| 2 | PR 663, commit `8fa5cf28`, 2026-11-24 | The wire contract described in this guide. | supported |
+
+Earlier daemons spoke version 2 without advertising a protocol version. To add a
+version, raise the maximum, add a table row and its contract test, and add a
+CHANGELOG line in one PR. To drop one, raise the minimum, mark its row `dropped`,
+remove its contract test, and add a CHANGELOG line in one PR.
+
+Changes within version 2 are additive. Old daemons omit these fields, and old
+clients may ignore them:
+
+- `session_generation` on `request_stream_events` success frames
+  ([Event backfill](#event-backfill)), advertised by the snapshot capability
+  `history_session_generation: true`.
+- `summary_source_event` on session rows
+  ([Session message previews](#session-message-previews)), advertised by the
+  snapshot capability `summary_source_event: true`.
+
+## Frame sizes and client allowance
+
+Inventory, lane and snapshot frames are complete replacements. Measurements as
+of 2026-11-28 show session inventory at about 85–110 KB before the mobile slim
+and about 10 KB after it, lane inventory at about 140 KB, and authenticated
+hello at about 480 KB before the slim and about 169 KB after it. The post-slim
+figures are design samples or projections; read steady-state bytes by frame type
+from the nightly soak receipt.
+
+The daemon intends steady-state frames to a phone to stay under 256 KB. This is
+not yet enforced; it will be bound once inventory sends changes only. Assuming
+a 0.5 Mbps design floor (link capacity has not been measured), clients should
+allow at least about 4.2 seconds for a complete 256 KB frame, and longer for the
+first snapshot after connecting.
 
 ## Handshake
 
@@ -24,12 +60,23 @@ The server sends `welcome` first:
 {
   "type": "welcome",
   "runtime_sha": "<checkout-sha-or-empty>",
+  "schema_version": 2,
+  "protocol_version": 2,
+  "min_protocol_version": 2,
+  "max_protocol_version": 2,
   "auth_required": false,
-  "auth": {"protocol_version": 2}
+  "auth": {"operator": {
+    "protocol_version": 2, "scheme": "hmac-sha256-v2",
+    "nonce": "<challenge>", "expires_at": 0
+  }}
 }
 ```
 
-The client then sends `hello`:
+The nonce is fresh per connection and `expires_at` is a Unix timestamp (shown
+as a placeholder above). Do not use the legacy `auth_required` field to decide
+whether the endpoint requires proof.
+
+A native loopback client may use the legacy `hello` without operator proof:
 
 ```json
 {
@@ -40,7 +87,10 @@ The client then sends `hello`:
 }
 ```
 
-The optional subscription controls visibility and event detail. Invalid event modes fall back to `full`; `snapshot: false` requests RPC-only mode. A successful handshake returns a typed `hello` result and, when requested, a snapshot of the caller's visible sessions.
+The optional subscription controls visibility and event detail. Invalid event modes fall back to `full`; `snapshot: false` or `mode: "rpc"`
+opts out of the snapshot and the server replies `ready`. With a snapshot
+subscription, a successful handshake sends the correlated `hello` and then a
+separate `snapshot` of the caller's visible sessions.
 
 ## Event backfill
 
@@ -63,6 +113,18 @@ ordinary events and cursor ordering are unchanged. This bound covers backfill,
 not live pushes or `inspect_stream` replies, and assumes valid bounded identity
 and request-envelope fields.
 
+Every `request_stream_events.chunk` and `request_stream_events.ok` carries
+`session_generation`: the lifecycle generation its events were read from. It is
+the same value as the session row's `session_generation` for that lifecycle,
+including on an empty or zero-limit reply. An authorized historical read
+(`generation`) is labelled with the generation actually read; a work-lane read
+without a recovered checkpoint reads, and is labelled with, the current
+lifecycle. The first page's read fixes the generation for the request. If a
+later page finds that the stream has moved to another lifecycle, the request
+ends with `request_stream_events.error` rather than a `complete` reply, so one
+request never mixes generations. Errors carry no generation, and the field is
+absent when no generation is known. It counts toward the 900 KiB frame budget.
+
 ## Session message previews
 
 `list_sessions`, summary-mode hello snapshots and `session.inventory` carry
@@ -72,6 +134,16 @@ status, system and sidechain events do not replace it. Registered USER message
 envelopes reuse their render policy: only `chat_prose` qualifies. Notice cards
 remain in the transcript. `last_event_at` still advances for other durable
 activity, so its timestamp can be newer than the preview message.
+
+The same rows carry `summary_source_event: {"daemon_seq": <positive integer>}`,
+the durable sequence of the event that supplied `last_text` and `last_kind`.
+Both come from one preview decision, including after the startup rebuild, and
+a new lifecycle clears all three. The member is absent when there is no preview
+or the selected event has no durable sequence; absent and null mean the same.
+The daemon never substitutes an older event. A client that restores a preview
+after discarding a message uses its own transcript and this sequence. A mobile
+summary client's compact rows omit the field, and its snapshot omits the
+`summary_source_event` capability.
 
 Visible messages are ordered by event timestamp, then durable `daemon_seq`.
 The assistant composite stream's rows reach the store without a provider ingest
@@ -117,6 +189,126 @@ Authentication is optional for a loopback fixture daemon. A deployment that enab
 
 Session ownership tokens are separate from operator credentials. A caller stream may include a short-lived token supplied through its process environment or a protected local file. The server derives authorization context from the verified token and ignores client-supplied private fields.
 
+## Independent client walkthrough
+
+Use a disposable daemon and its private credential registry. From the checkout
+root, point `FIXTURE_REGISTRY` at the **same disposable registry** the daemon
+uses. Set `FIXTURE_KEY_FILE` and `FIXTURE_CREDENTIAL_ID_FILE` to two different,
+unused paths in your private fixture directory. The
+[issuer](../services/chat-stream-v2/tools/operator_auth_cli.py) returns JSON;
+the example's key file must contain only the raw envelope from `code`.
+
+<!-- fixture-credential-issuance -->
+```bash
+(
+  set -euo pipefail
+  umask 077
+  test "$FIXTURE_KEY_FILE" != "$FIXTURE_CREDENTIAL_ID_FILE"
+  test ! -e "$FIXTURE_KEY_FILE" && test ! -L "$FIXTURE_KEY_FILE" || exit 1
+  test ! -e "$FIXTURE_CREDENTIAL_ID_FILE" && test ! -L "$FIXTURE_CREDENTIAL_ID_FILE" || exit 1
+  python services/chat-stream-v2/tools/operator_auth_cli.py \
+    --registry "$FIXTURE_REGISTRY" issue --client-kind pentacle |
+    python -c '
+import json, sys
+issued = json.load(sys.stdin)
+with open(sys.argv[2], "x", encoding="utf-8") as receipt:
+    receipt.write(issued["credential_id"] + "\n")
+with open(sys.argv[1], "x", encoding="utf-8") as key:
+    key.write(issued["code"] + "\n")
+' "$FIXTURE_KEY_FILE" "$FIXTURE_CREDENTIAL_ID_FILE"
+)
+```
+
+This creates mode-0600 files without printing the envelope. The separate ID
+file is for revocation, not authentication. This is enrollment by an authorized
+operator, not public self-registration. When finished, revoke using the saved
+ID (only the ID, never the envelope, is passed as an argument):
+
+```sh
+python services/chat-stream-v2/tools/operator_auth_cli.py \
+  --registry "$FIXTURE_REGISTRY" revoke "$(cat "$FIXTURE_CREDENTIAL_ID_FILE")"
+```
+
+See [network access](REMOTE_AUTH.md) for trust boundaries.
+
+1. On every connection, receive `welcome` and answer its `auth.operator`
+   challenge before it expires. Send `hello` with a unique `request_id`, the
+   envelope's `client_kind` in **`client`**, and `auth_v2` containing exactly
+   `scheme`, `credential_id`, and `proof`. Use the
+   [existing proof helper](../services/_shared/operator_auth.py), which binds
+   the HMAC to the nonce, credential ID and registered kind. The two accepted
+   wire labels are `pentacle` and `pentacle-mobile`; “Example Presentation”
+   is a local display name, not a wire label or a grant.
+2. Use `hello.subscribe` to select the event projection (for example,
+   `{"events_mode":"summary","include_subagents":false}`). Inspect
+   `snapshot.sessions` or send `list_sessions` and read
+   `list_sessions.ok.active`; use the visible row's `stream_id`, not its
+   title. Do not dispatch unsolicited pushes as replies. Match `request_id`
+   on replies and history chunks; handle a matching `*.error` separately
+   and do not display its raw contents in logs.
+3. If the daemon advertises `snapshot.capabilities.work_lanes_v1: true`,
+   offer `capabilities: {"work_lanes_v1":true}` in hello to receive
+   `snapshot.work_lanes` and subsequent `work_lanes.inventory` pushes.
+   Read-only RPC example: send
+   `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
+   read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the
+   server's lane projection plus an operator or eligible verified seat (or
+   trusted native loopback); scoped credentials do not qualify. Hello's
+   capability opt-in controls projection delivery, not authorization.
+4. Read the newest `request_stream_events` page for the fixture stream, then
+   a second one with the exclusive `before_daemon_seq` cursor described
+   below. To exercise input, send one `send` with `to_stream_id`, `text`,
+   and unique `request_id` and `optimistic_id`. Check its `send.result`,
+   including the resolved target and `submission_confirmed`; an accepted or
+   pending result is not proof of a durable echo. Observe the durable
+   `chat.event.event` for the fixture turn (with `stream_id`, `daemon_seq`,
+   `kind` and `timestamp`). Before disconnecting persist
+   the greatest observed sequence with its stream and session generation.
+5. Reconnect and subscribe first, then fetch history from newest backward
+   until it includes the saved anchor. Combine history and buffered live rows
+   by `(stream_id, daemon_seq)`, sort by sequence, and keep each identity
+   once. Sequences need not be contiguous. If the anchor is no longer
+   retained, fail gap-free recovery rather than silently advancing. A new
+   subscription alone does not replay what arrived while it was offline.
+
+| Client or change | Compatibility |
+|---|---|
+| Independent trusted native client or server-side host | Keep the long-lived operator secret here. A valid unscoped credential grants broad operator rights (including operator RPCs and visible inventory), subject to daemon policy; do not give it to arbitrary code or browser JavaScript. On a proof-required endpoint, missing or invalid proof receives `hello.error`, not a protected inventory. A revoked credential cannot authenticate a new socket. |
+| Stream-scoped credential | Confined to its configured assistant stream and a small verb allowlist; hello has no fleet inventory, and lane reads and cross-stream history/send are not granted. A seat token is a separate principal, not this operator credential. |
+| First-party browser, optional native features | The shipping web host's RPC bridge and server-side credential serve its own UI; the bridge is not this public API. Provider launch, local pane control, OS notifications, device approval keys, and OS audio capture are outside this subset. Keep proof and keys on the trusted host or native side. |
+| Old clients and future evolution | Existing projections and defaults are unchanged. Ignore additive fields and unknown unsolicited event kinds, but not mismatched request IDs, errors, or missing required identities. Incompatible changes to this subset require a major release and a migration note in the [release manifest](../releases/manifest.json) and [changelog](../CHANGELOG.md). |
+
+**Run it.** With the service requirements installed, use the standalone
+[example](../services/chat-stream-v2/tools/independent_client_example.py)
+against an owned loopback fixture daemon. Provision a fresh, non-forwarding
+`fixture:v2-client-contract-<32 lowercase hex digits>` stream, its generation,
+at least four history events, a provider fixture that echoes the synthetic turn
+and a capable lane projection. No other process should replace or forward this
+session: the generation comparison is an admission check, not an atomic wire
+fence for `send`. Use a private temporary directory and a new checkpoint file.
+Set `FIXTURE_URL`, `FIXTURE_KEY_FILE`, `FIXTURE_STREAM`, `FIXTURE_GENERATION`
+and `FIXTURE_CHECKPOINT` to the resources your fixture owns:
+
+```sh
+probe=services/chat-stream-v2/tools/independent_client_example.py
+python "$probe" start --url "$FIXTURE_URL" --credential-file "$FIXTURE_KEY_FILE" \
+  --stream "$FIXTURE_STREAM" --generation "$FIXTURE_GENERATION" --checkpoint "$FIXTURE_CHECKPOINT"
+# While disconnected, have the fixture append and confirm an event on this stream.
+python "$probe" resume --url "$FIXTURE_URL" --credential-file "$FIXTURE_KEY_FILE" \
+  --stream "$FIXTURE_STREAM" --generation "$FIXTURE_GENERATION" --checkpoint "$FIXTURE_CHECKPOINT"
+```
+
+The example prints counts only and persists identities, not transcript content
+or credentials. Do not rerun `start` after an ambiguous send. Revoke and remove
+only your fixture's credential, session and files after the run. Public checks
+run this same example against the real socket/server and a durable Store with a
+synthetic provider. From `services/chat-stream-v2`, run
+`python -m pytest -q tests/test_client_contract_probe.py -k independent_client_contract`.
+The test checks proof denial and revocation, exact cursor recovery and the
+live-only failure control; it does not prove native provider behavior or
+deployment access. A trusted-host repeat runs the same fixture and example on
+that host, not against its live chats or credentials.
+
 ## Public request families
 
 The public service may expose the following generic families:
@@ -128,7 +320,7 @@ The public service may expose the following generic families:
 | `spawn`, `send`, `close`, `rename` | session lifecycle and input |
 | `compact` | authenticated self-only context compaction through ordinary input; see the [CLI contract](../services/agent-orch/README.md#request-context-compaction) |
 | `send_image` | attach an already-uploaded image to the caller's OWN conversation as an agent-authored transcript event |
-| `subscribe`, `unsubscribe` | event visibility controls |
+| `hello.subscribe` | event visibility controls on the connection |
 | `watch`, `wake` | optional local notifications |
 | `household.*` | operator-only adapter to the Cosmo household store (see below) |
 
@@ -490,3 +682,35 @@ notice and, after 300 seconds, an `unanswered` chat event tied to the input.
 Desk-originated dispatches receive neither. `inspect_stream` reports the setting
 and source. Set `assistant.strict_publication.enabled` to `off` in kv to restore
 legacy mirroring and untyped notes without a restart.
+
+### Typed Design links
+
+The agent image send and proactive `assistant.publish` paths accept
+`dashboard_link` for a Design target with one PNG attachment. The daemon
+writes it as `raw.dashboard_link` on the same transcript event as the
+ordinary caption and attachment. Authorization and request-ID deduplication
+use the same rules as the underlying image publication. A new Design post
+requires this shape:
+
+```json
+{
+  "dashboard": "design",
+  "target": { "project_id": "sample", "design_id": "orders", "view_id": "phone" },
+  "title": "Phone",
+  "subtitle": "Orders",
+  "revision_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+Omit `view_id` to target a board. IDs have 1–80 lowercase ASCII letters or
+digits, with hyphens allowed after the first character. The shared reader
+also accepts an omitted `target` for the Design Home chip. A null or malformed
+target, or an unknown dashboard, leaves the caption and attachment in the
+ordinary transcript.
+
+`revision_id` pins the preview image only. Web and mobile open the current
+target at `/next/design` and `/next/embed/design` respectively, followed by
+`/<project>/<design>[/<view>]` for a target. A missing or invalid optional
+preview field leaves the link actionable. New web tries the recorded
+revision's authenticated media first and then the PNG attachment. Older
+clients show the caption and attachment.

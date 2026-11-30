@@ -6,6 +6,7 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from sessions import VerbError
+import store_lifecycle_authority
 from _shared.work_goals import derive_lane_id
 from test_lifecycle_authority import HOST, OPERATOR, Env, _refused, _until, scenario
 from test_work_lanes import seed_pending_goal
@@ -141,13 +142,13 @@ def test_fd_cannot_force_a_working_target():
 
 
 @pytest.mark.parametrize("failure", ["audit", "lanes", "binding"])
-def test_unavailable_authoritative_state_never_kills(failure):
+def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
     async def run(env):
         auth = await setup(env)
         async def broken(*args, **kwargs):
             raise sqlite3.OperationalError("synthetic unavailable read/write")
         if failure == "audit":
-            env.store.lifecycle_authority_audit = broken
+            monkeypatch.setattr(store_lifecycle_authority, "append_audit", broken)
         elif failure == "lanes":
             env.store.work_lane_rows = broken
         else:
@@ -387,8 +388,10 @@ async def swap(env):
     env.sessions.assistant.front_desk = composite
     await env.open("front-desk-b", role="lead", provider="codex", effective_model="fixture-model",
                    effective_effort="medium")
+    from test_assistant_hot_rebind import record_handoff_proof
+    await record_handoff_proof(env.store, B, FD)
     await composite.rebind({"type": "assistant.rebind", "request_id": "a-to-b", "expected_revision": 0,
-                            "target_stream_id": B}, actor_stream_id=FD)
+                            "target_stream_id": B}, actor_stream_id=B)
     await composite.load_binding()
     return auth_a, await env.seat("front-desk-b")
 
@@ -466,9 +469,9 @@ def test_rebind_audits_one_transition_and_replay_adds_none():
         await swap(env)
         changes = await fd_changes(env)
         assert [(r["prior_stream_id"], r["target_stream_id"], r["actor_identity"], r["request_id"], r["reason"])
-                for r in changes] == [(FD, B, FD, "a-to-b", "assistant rebind")]
+                for r in changes] == [(FD, B, B, "a-to-b", "managed handoff")]
         replay = await env.server.assistant_composite.rebind({"type": "assistant.rebind", "request_id": "a-to-b",
-            "expected_revision": 0, "target_stream_id": B}, actor_stream_id=FD)
+            "expected_revision": 0, "target_stream_id": B}, actor_stream_id=B)
         assert replay["duplicate"] is True and len(await fd_changes(env)) == 1
     scenario(run)
 

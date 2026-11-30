@@ -1,7 +1,7 @@
 """store.py — the ONLY module that touches SQLite.
 
 Contract (v2_design.md module table):
-  owns: SQLite in one worker thread, WAL, write queue.
+  owns: SQLite writer and advisory reader workers, WAL, bounded queues.
   notes: **only** module touching the DB; the daemon's bounded retention job
          archives eligible history on a cadence so the hot set stays
          O(open).
@@ -24,9 +24,12 @@ stored). v2-only auxiliary tables are prefixed `v2_` and are invisible to v1.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from collections import deque
+from contextlib import asynccontextmanager, closing, suppress
+from contextvars import ContextVar
 import copy
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 import hashlib
 import json
 import logging
@@ -41,13 +44,15 @@ import uuid
 
 from retention import (HistoryConnection, prepare_history_schema, history_query,
                        next_receipt_rowid, bind_history_archive, default_archive_path,
-                       migrate_route_batch_archive, DELIVERY_PROOF_VALID,
-                       DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE)
+                       migrate_route_batch_archive, ROUTE_ADDITIVE_COLUMNS, DELIVERY_PROOF_VALID,
+                       DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
+                       committed_history_binding, _history_identity_conflict)
 from send_metadata import normalize_send_meta
 from loop_watchdog import StoreProgress, request_timing
 import store_call_diag
 from prockill import canonical_start
 from session_summary import SUMMARY_TAIL_LIMIT, apply_message_summary
+from daemon_identity import SCHEMA_VERSION
 
 import attachment_locks
 import store_exchange
@@ -88,6 +93,7 @@ from store_routing import (
     ASSISTANT_COMPOSITE_ROUTES_DDL,
     ASSISTANT_COMPOSITE_ROUTES_DUE_INDEX_DDL,
     ASSISTANT_COMPOSITE_TERMINAL_REPORTS_DDL,
+    HOOK_POSITIONS_DDL,
     OUTBOUND_NOTICE_DDL,
     OUTBOUND_NOTICE_INDEX_DDL,
     ROUTING_INTEGRITY_AUDIT_DDL,
@@ -113,19 +119,34 @@ from store_specs import (
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
+from receipt_proof import SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
 
 log = logging.getLogger("chat_streamd_v2.store")
 
+_WRITER_CACHE_KIB = 64 * 1024
+# The reader whose callback is running; a task bridged from that callback inherits it.
+_READER_CALLBACK: ContextVar[Any] = ContextVar("store_reader_callback", default=None)
+
 EVENT_PUSH_TARGET_SHA_KEY = "event_push.target_sha"
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
+# Runnable Queued Send now rows. Keep this text identical in the partial index
+# and queued_send_now's drain; CASE keeps unrelated non-JSON kv values writable.
+QUEUED_SEND_NOW_RUNNABLE = (
+    "CASE WHEN k GLOB 'queued-send-now.operation.*' AND json_valid(v) THEN "
+    "json_extract(v,'$.state') NOT IN ('completed','cancelled','indeterminate','queued') "
+    "OR (json_extract(v,'$.state')='indeterminate' "
+    "AND json_extract(v,'$.reason') IN ('key_dispatch_uncertain','key_dispatch_crash')) END"
+)
+QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL = (
+    f"CREATE INDEX IF NOT EXISTS idx_kv_queued_send_now_runnable ON kv(k) WHERE {QUEUED_SEND_NOW_RUNNABLE}"
+)
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _RECEIPT_ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 _SEND_REQUEST_ID_RE = re.compile(r"send-[A-Za-z0-9_-]{1,123}\Z")
 _PROVENANCE_ID_MAX = 256
 #: 2 adds the usage provenance tables (store_usage.DDL); older daemons ignore both.
-SCHEMA_VERSION = 2
 _TRUSTED_STATUS_NOTICE_KINDS = frozenset({"status_card", "status_card_combined"})
 _TRUSTED_NOTIFICATION_ANSWER_METADATA_KEYS = frozenset({
     "canonical_intent",
@@ -428,11 +449,16 @@ def _decode_spawn_outcome(row: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _spawn_cancelled(conn: sqlite3.Connection, host: str, name: str, request_id: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM v2_spawn_cancellations WHERE host=? "
-        "AND COALESCE(request_id, '')=? AND (request_id != '' OR session_name=?)",
-        (host, request_id, name),
-    ).fetchone() is not None or conn.execute(
+    # A nonempty request is cancelled on every name (raw equality on the
+    # partial request index); a legacy empty request only on its own name.
+    tombstone = conn.execute(
+        "SELECT 1 FROM v2_spawn_cancellations WHERE host=? AND request_id=? AND request_id != ''",
+        (host, request_id),
+    ) if request_id else conn.execute(
+        "SELECT 1 FROM v2_spawn_cancellations WHERE host=? AND session_name=? "
+        "AND COALESCE(request_id, '')=''", (host, name),
+    )
+    return tombstone.fetchone() is not None or conn.execute(
         "SELECT 1 FROM v2_spawn_outcomes WHERE host=? AND session_name=? "
         "AND COALESCE(request_id, '')=? AND state='cancelled'",
         (host, name, request_id),
@@ -541,14 +567,15 @@ def _upsert_spawn_outcome(
     return True
 
 
-def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str) -> sqlite3.Row | None:
+def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str, *,
+                                receipt_stream: str | None = None) -> sqlite3.Row | None:
     """Canonical retained receipt row, shared by readers and transactional drain."""
     from receipt_proof import epoch, proved_pending_precedence
     rows = history_query(conn,
         """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
            WHERE to_stream_id=? AND request_id=?
            ORDER BY rowid""",
-        (target, request),
+        (target, request), receipt_stream=receipt_stream,
     ).fetchall()
     if not rows:
         return None
@@ -715,21 +742,176 @@ def _project_session_events_conn(
     return projected
 
 
+# -- S3 sweep (S2 PR 3) --------------------------------------------------------
+
+#: `_terminate_pane` ok / carcass, a pane confirmed gone at entry, or a remote
+#: pane confirmed gone. Offline, reconciler and rollback closes carry none.
+DEATH_EVIDENCE = frozenset({"terminated", "carcass", "absent_confirmed", "remote_absent"})
+#: These terminate the pane through the generic close, yet are not a seat death.
+NO_EVIDENCE_CLOSE_KINDS = frozenset({"handed_off", "spawn_rollback"})
+SWEEP_LIMIT = 64
+SWEEP_NOTICE_KIND = "send_swept"
+SWEEP_NOTICE_TEXT = ("Send {request} to {target} was not delivered: the seat closed before delivery "
+               "was proven; the message may or may not have been read.")
+
+# Requests to this stream whose latest row is still pending and was pasted
+# into this generation (`_input_proof`); newest first.
+_SWEEP_CANDIDATES = (
+    "FROM v2_send_receipts r JOIN (SELECT request_id, MAX(rowid) AS rid FROM v2_send_receipts "
+    "WHERE to_stream_id=? GROUP BY request_id) x ON x.rid=r.rowid "
+    "WHERE r.state='accepted' AND json_valid(r.meta_json) "
+    "AND json_extract(r.meta_json,'$._input_proof.proof_generation')=?")
+
+
+def _sweep_agent_sender(conn: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+    """An agent seat to tell, never a daemon notice's sender or an assistant
+    composite: the composite owns the route and redelivers it (host transfer)."""
+    sender = str(row["from_stream_id"] or "")
+    actor = str(row["actor_stream_id"] or "")
+    if ":" not in sender or sender == row["to_stream_id"] or "daemon:" in (sender[:7], actor[:7]):
+        return None
+    if conn.execute("SELECT 1 FROM sessions WHERE host=? AND session_name=? AND provider='composite'",
+                    tuple(sender.split(":", 1))).fetchone():
+        return None
+    return sender
+
+
+def _sweep_candidate_conn(conn: sqlite3.Connection, target: str, request: str, generation: str,
+                          born: str) -> tuple[sqlite3.Row, dict] | None:
+    """The request's effective row and `_input_proof` when it is pending, has
+    no `landed` row anywhere in its history, and was pasted into this
+    generation and lifecycle; otherwise None."""
+    from receipt_proof import PENDING_DELIVERIES
+
+    row = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
+    if (row is None or row["state"] != "accepted" or row["delivery"] not in PENDING_DELIVERIES
+            or row["reason"] == "front_desk_held"):
+        return None
+    if history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                     "AND state='landed' LIMIT 1", (target, request), receipt_stream=target).fetchone():
+        return None
+    proof = json.loads(row["meta_json"]).get("_input_proof") or {}
+    if proof.get("proof_generation") != generation or proof.get("proof_session_created_at") != born:
+        return None
+    return row, proof
+
+
+def _sweep_row_conn(conn: sqlite3.Connection, target: str, request: str, row: sqlite3.Row) -> None:
+    """Append `not_landed` / `seat_closed_unproven` and tell an agent sender once."""
+    from store_routing import _insert_outbound_notice_conn
+    from outbound_notices import ensure_notice_marker
+
+    _insert_send_receipt_row(
+        conn, to_stream_id=target, request_id=request, receipt_id=row["receipt_id"],
+        state="not_landed", optimistic_id=row["optimistic_id"], wire_digest=row["wire_digest"],
+        display_text=row["display_text"], content_kind=row["content_kind"],
+        attachments_json=row["attachments_json"], delivery="not_landed", submission_confirmed=False,
+        reason=SWEPT_REASON, attempts=row["attempts"], created_at=iso_now(),
+        from_stream_id=row["from_stream_id"], actor_stream_id=row["actor_stream_id"],
+        actor_trusted=bool(row["actor_trusted"]), meta_json=row["meta_json"], commit=False)
+    if sender := _sweep_agent_sender(conn, row):
+        notice_id = f"{SWEEP_NOTICE_KIND}:{target}:{request}:{row['receipt_id']}"
+        _insert_outbound_notice_conn(
+            conn, notice_id=notice_id, kind=SWEEP_NOTICE_KIND, dedupe_key=notice_id,
+            recipient_stream_id=sender, tell_id=notice_id, source_stream_id=target,
+            body=ensure_notice_marker(notice_id, SWEEP_NOTICE_TEXT.format(request=request, target=target)))
+
+
+def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name: str, generation: str | None,
+                               evidence: str, *, limit: int | None = None) -> list[str]:
+    """S3 sweep (S2 PR 3), inside the close CAS's writer transaction and only for
+    a close with death evidence. Store the evidence, then end the dead
+    generation's pasted, unproven sends with `not_landed` / `seat_closed_unproven`
+    and tell an agent sender once, in a SAVEPOINT: a sweep error never fails the
+    close. Nothing reads the dead seat's transcript afterwards, so the reason
+    means unproven; a `landed` row anywhere in a request's history is never
+    touched, and receipt precedence is unchanged.
+
+    A send whose echo ingest already bound (`_input_proof.proof_event_id`) may
+    have been read, so it is skipped here and returned: after the close commits,
+    `Store.mark_closed` runs the existing `late_user_proof` transition for it,
+    off the writer, then `_sweep_after_proof_conn` sweeps it if still pending."""
+    target = f"{host}:{session_name}"
+    conn.execute("UPDATE v2_session_generation_history SET death_evidence=? "
+                 "WHERE host=? AND session_name=? AND generation=?", (evidence, host, session_name, generation))
+    # The history row can be missing (INSERT OR IGNORE): the evidence in hand decides.
+    born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                        (host, session_name)).fetchone()
+    if not generation or born is None:
+        return []
+    limit = SWEEP_LIMIT if limit is None else limit
+    swept, bound = 0, []
+    conn.execute("SAVEPOINT receipt_sweep")
+    try:
+        requests = [r[0] for r in conn.execute(
+            f"SELECT r.request_id {_SWEEP_CANDIDATES} ORDER BY r.rowid DESC LIMIT ?",
+            (target, generation, limit + 1)).fetchall()]
+        if len(requests) > limit:
+            total = conn.execute(f"SELECT COUNT(*) {_SWEEP_CANDIDATES}", (target, generation)).fetchone()[0]
+            log.warning("receipt_sweep_overflow stream=%s generation=%s count=%d", target, generation, total - limit)
+            requests = requests[:limit]
+        for request in requests:
+            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is None:
+                continue
+            row, proof = candidate
+            if proof.get("proof_event_id") is not None:
+                bound.append(request)
+                continue
+            _sweep_row_conn(conn, target, request, row)
+            swept += 1
+    except Exception as exc:  # noqa: BLE001 - the pane is already dead; the close must commit
+        conn.execute("ROLLBACK TO receipt_sweep")
+        conn.execute("RELEASE receipt_sweep")
+        log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
+        return []
+    conn.execute("RELEASE receipt_sweep")
+    if swept or bound:
+        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d bound=%d",
+                 target, generation, evidence, swept, len(bound))
+    return bound
+
+
+def _sweep_after_proof_conn(conn: sqlite3.Connection, target: str, generation: str,
+                            requests: list[str]) -> int:
+    """The sweep's second transaction (S2 PR 3 repair 2): each bound request the
+    existing transition did not promote, and that is still the latest pending
+    row by the same candidate check, is swept with its notice."""
+    host, session_name = target.split(":", 1)
+    born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                        (host, session_name)).fetchone()
+    swept = 0
+    if born is not None:
+        for request in requests:
+            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is not None:
+                _sweep_row_conn(conn, target, request, candidate[0])
+                swept += 1
+    conn.commit()
+    if swept:
+        log.info("receipt_sweep_after_proof stream=%s generation=%s swept=%d", target, generation, swept)
+    return swept
+
+
+def _log_late_proof_after_sweep(target: str, request: str) -> None:
+    """Nothing reads a dead seat's transcript, so this is an incident for the planner."""
+    log.warning("late_proof_after_sweep request_id=%s stream=%s", request, target)
+
+
 def _insert_send_receipt_row(
     conn: sqlite3.Connection, *, to_stream_id: str, request_id: str, receipt_id: str,
     state: str, optimistic_id: str | None, wire_digest: str, display_text: str,
     content_kind: str, attachments_json: str, delivery: str, submission_confirmed: bool,
     reason: str | None, attempts: int | None, created_at: str,
     from_stream_id: str | None, actor_stream_id: str | None, actor_trusted: bool,
-    meta_json: str = "{}",
+    meta_json: str = "{}", commit: bool = True,
 ) -> dict[str, Any]:
     """Append one immutable send-receipt row and return its rowid-bearing projection.
 
     The single authoritative INSERT shared by ``append_send_receipt`` and the
     atomic ``claim_or_coalesce_send`` claim, so both write identical column shapes.
+    ``commit=False`` leaves the caller's transaction (the close's sweep) open.
     """
     try:
-        if not conn.in_transaction:
+        if commit and not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         receipt_rowid = next_receipt_rowid(conn)
         cur = conn.execute(
@@ -750,9 +932,11 @@ def _insert_send_receipt_row(
                 str(meta_json or "{}"),
             ),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except BaseException:
-        conn.rollback()
+        if commit:
+            conn.rollback()
         raise
     row = conn.execute(
         "SELECT rowid AS receipt_rowid, * FROM v2_send_receipts WHERE rowid=?",
@@ -832,13 +1016,39 @@ STREAM_RESERVATION_IDEMPOTENCY_INDEX_DDL = (
 # v2-only. `tell_id` is the caller's idempotency key (QA #6): a retried tell
 # must not inject twice, so the durable delivery envelope is remembered and
 # replayed (including a Codex ``pasted_unsubmitted`` outcome).
-# Bounded by TELL_RETENTION rows — this is a dedupe window, not a ledger.
+# Ordinary delivery evidence has a bounded dedupe window.
 TELL_DELIVERY_DDL = """
 CREATE TABLE IF NOT EXISTS v2_tell_deliveries (
     tell_id TEXT PRIMARY KEY,
     reply TEXT NOT NULL,
     created_at REAL NOT NULL
 )
+"""
+
+# The delete boundary also applies to the prior binary's retention query.
+# Keep only the protected key's retry identity when its delivery expires.
+TELL_ADVISOR_RULE_TOMBSTONE_DDL = """
+CREATE TRIGGER IF NOT EXISTS v2_tell_keep_advisor_rule_key
+AFTER DELETE ON v2_tell_deliveries
+WHEN CASE WHEN json_valid(OLD.reply) THEN
+    json_type(OLD.reply,'$.advisor_rule_intent')='object'
+    OR json_type(OLD.reply,'$.advisor_rule_tombstone')='object'
+END
+BEGIN
+    INSERT INTO v2_tell_deliveries(rowid,tell_id,reply,created_at)
+    VALUES(OLD.rowid, OLD.tell_id,
+        CASE WHEN json_type(OLD.reply,'$.advisor_rule_tombstone')='object' THEN OLD.reply ELSE
+            json_object(
+                'payload_digest', json_extract(OLD.reply,'$.payload_digest'),
+                'advisor_rule_tombstone', json_object(
+                    'fd_stream_id', json_extract(OLD.reply,'$.advisor_rule_intent.fd_stream_id'),
+                    'fd_generation', json_extract(OLD.reply,'$.advisor_rule_intent.fd_generation')
+                ),
+                'reply', json_object('tell_id',OLD.tell_id, 'delivery_status','proof_unavailable',
+                                     'submission_confirmed',json('false'))
+            )
+        END, OLD.created_at);
+END
 """
 
 # v2-only. Post-hoc role provenance. `role` itself stays on the sessions row —
@@ -1003,6 +1213,14 @@ CREATE TABLE IF NOT EXISTS session_event_tail (
 SESSION_EVENT_TAIL_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_session_event_tail_stream_event "
     "ON session_event_tail(stream_id, session_created_at, event_id DESC)"
+)
+# SQLite assigns ordinary dates a nonnegative Julian day. Keep clock-relative
+# spellings and non-text values out of the indexed date function and evaluate
+# that bucket in the inventory statement, where SQLite supplies its clock.
+EVENT_ACTIVITY_RANK = (
+    "CASE WHEN event_ts IS NULL THEN NULL "
+    "WHEN typeof(event_ts)='text' AND event_ts GLOB '[0-9]*' THEN julianday(event_ts) "
+    "ELSE -1 END"
 )
 SESSION_EVENT_TAIL_IDENTITY_DDL = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_event_tail_identity "
@@ -1268,6 +1486,7 @@ SCHEDULE_DDL = (
 
 #: v1 `STREAM_TOKEN_HASH_VERSION`. grant_token persists only the hash.
 STREAM_TOKEN_HASH_VERSION = "sha256:v1"
+SELF_CLOSE_INTENT_PREFIX = "self_close_intent:"
 
 # v2-only. Durable spawn outcome so `await_spawn` answers from the store and is
 # never indeterminate once the row exists (design § spawn / B9).
@@ -1301,6 +1520,12 @@ SPAWN_CANCELLATION_DDL = SPAWN_OUTCOME_DDL.replace(
 ).replace(
     "PRIMARY KEY (host, session_name)",
     "nonce TEXT,\n    PRIMARY KEY (host, session_name, request_id)",
+)
+# Cross-name precedence for a nonempty request id is a keyed lookup, not a
+# host-range scan. Additive and idempotent; legacy empty ids keep the name key.
+SPAWN_CANCELLATION_REQUEST_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS v2_spawn_cancellations_request "
+    "ON v2_spawn_cancellations (host, request_id) WHERE request_id != ''"
 )
 # Explicit column list for the outcome->cancellation backfill: the cancellation
 # table has one extra column (nonce), so `SELECT *` no longer aligns.
@@ -1509,6 +1734,44 @@ class ReportProvenanceUnavailable(RuntimeError):
         super().__init__("report provenance is unavailable")
 
 
+class SessionEventPage(list):
+    """One history page plus the lifecycle read in the same snapshot.
+
+    A list, so existing page callers are unchanged. ``session_generation`` is
+    ``""`` when the snapshot found no generation for the lifecycle it read.
+    """
+
+    def __init__(self, events=(), *, session_created_at: str | None = None,
+                 session_generation: str = "") -> None:
+        super().__init__(events)
+        self.session_created_at = session_created_at
+        self.session_generation = session_generation
+
+
+def _history_lifecycle_conn(
+    conn: sqlite3.Connection, stream_id: str, generation: str | None,
+) -> tuple[str | None, str]:
+    """Return the page reader's lifecycle: current, or the authorized checkpoint."""
+    host, _, session_name = str(stream_id or "").partition(":")
+    if generation is None:
+        row = conn.execute(
+            "SELECT s.created_at, g.generation FROM sessions s "
+            "LEFT JOIN v2_session_generations g ON g.host=s.host AND g.session_name=s.session_name "
+            "WHERE s.host=? AND s.session_name=?",
+            (host, session_name),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT c.session_created_at, c.generation FROM v2_chat_checkpoints c "
+            "JOIN v2_session_generation_history h USING(host,session_name,generation) "
+            "WHERE c.host=? AND c.session_name=? AND c.generation=? LIMIT 1",
+            (host, session_name, generation),
+        ).fetchone()
+    if row is None:
+        return None, ""
+    return row[0], str(row[1] or "")
+
+
 class ReportProvenanceChanged(RuntimeError):
     """The source session changed after its report provenance was observed."""
 
@@ -1555,16 +1818,53 @@ def _iso_epoch(value: object) -> float | None:
 from store_voice_operations import VoiceOperationsStoreMixin, DDL as VOICE_OPERATIONS_DDL
 
 
+class StoreReadBusy(RuntimeError):
+    """The reader already has four waiting calls."""
+
+
+class _StoreReadExpired(TimeoutError):
+    """An unscoped history callback expired before its writer turn."""
+
+
+#: A feature read's deadline from submit, in seconds; a caller may pass a smaller one.
+FEATURE_READ_DEADLINE_S = 5.0
+
+
+class FeatureReadTimeout(TimeoutError):
+    """A feature read passed its deadline; its caller handles it as a reader error."""
+
+
+def _materialize_history_result(result):
+    if isinstance(result, sqlite3.Cursor):
+        with closing(result):
+            return result.fetchall()
+    return result
+
+
+class _StoreReader:
+    def __init__(self, worker, window_origin):
+        self.diag = store_call_diag.StoreCallDiag(
+            summary_label="store_read_top", flush_send=False, worker=worker, window_origin=window_origin)
+        self.queue = deque()
+        self.thread = None
+        self.active = False  # else the running callable's name
+
+
 class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
-    """SQLite owned by exactly one worker thread; async callers use await."""
+    """Worker-owned SQLite connections; async callers use await."""
 
     def __init__(self, path: str = ":memory:", *, max_pending: int = 10_000,
                  archive_path: str | None = None, daemon_start: bool = False) -> None:
         self._path = path
         self._daemon_start = daemon_start
+        # Process-local; stamped only inside a tell preparation's stored delivery
+        # so a later boot can tell an abandoned preparation from live custody.
+        self.boot_id = uuid.uuid4().hex
         # Shared with Sessions: ownership/binding writes cannot outrun a close
         # between its final authoritative admission and process termination.
         self.session_graph_lock = asyncio.Lock()
+        # A close's bound-send follow-up (S2 PR 3), run with no lock held.
+        self._after_close_tasks: set[asyncio.Task] = set()
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -1593,7 +1893,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # without limit. Past the cap `submit` fails fast rather than growing.
         self._queue: queue.Queue[tuple | None] = queue.Queue(maxsize=max_pending)
         self.progress = StoreProgress()
-        self.call_diag = store_call_diag.StoreCallDiag()
+        window_origin = time.monotonic()
+        self.call_diag = store_call_diag.StoreCallDiag(window_origin=window_origin)
+        self._caller_store_classes = frozenset(cls.__name__ for cls in type(self).__mro__)
         self._thread: threading.Thread | None = None
         # Serializes the start/stop transition against `submit` so no callable is
         # ever enqueued after the stop sentinel — such a future would never run
@@ -1601,6 +1903,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._lock = threading.Lock()
         self._closing = False
         self._ready = threading.Event()
+        self._shareable = path not in (":memory:", "")
+        self._read_ready = threading.Condition(self._lock)
+        self._advisory = _StoreReader("advisory", window_origin)
+        self._history = _StoreReader("history", window_origin)
+        self._feature = _StoreReader("feature", window_origin)
+        self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
+        self.feature_read_diag = self._feature.diag
+        self._history_binding = None
         self._start_error: BaseException | None = None
         self._columns: set[str] = set()
         # Written and read on the store thread after the composite projection
@@ -1656,7 +1966,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if self._closing:
                     raise RuntimeError("store is still stopping: its worker still owns the database")
             else:
+                for reader in (self._advisory, self._history, self._feature):
+                    if reader.thread is not None and reader.thread.is_alive():
+                        raise RuntimeError("store is still stopping: its reader still owns a connection")
+                    reader.thread = None
                 self._closing = False
+                self._history_binding = None
                 self._ready.clear()
                 self._start_error = None
                 thread = self._thread = threading.Thread(target=self._run, name="store", daemon=True)
@@ -1675,7 +1990,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def stop(self, timeout: float = 5.0) -> bool:
         """Stop the worker, waiting at most `timeout` s in total (one deadline
         for the transition lock, the stop signal and the join; 0 = signal
-        only). Queued callables still run before the worker exits.
+        only). Queued writes drain. The in-flight read finishes and waiting reads fail.
 
         Returns True once the worker has exited: connection closed and queued
         callers resolved. False means the deadline expired while it still runs
@@ -1692,6 +2007,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return False
         try:
             thread = self._thread
+            workers = [thread, self._advisory.thread, self._history.thread, self._feature.thread]
             if thread is None:
                 return True
             if not self._closing:
@@ -1704,17 +2020,25 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         self._queue.put_nowait(None)
                 except queue.Full:
                     pass
+            # Feature reads not yet started fail now, not behind a stuck in-flight read.
+            while self._feature.queue:
+                fut, loop = self._feature.queue.popleft()[1:3]
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception, fut, RuntimeError("store stopped before this read ran"))
+            self._read_ready.notify_all()
         finally:
             self._lock.release()
-        if thread is not threading.current_thread():
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        if thread.is_alive():
+        for worker in workers:
+            if worker is not None and worker is not threading.current_thread():
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(worker is not None and worker.is_alive() for worker in workers):
             log.warning("store stop deadline (%.2fs) expired; worker still owns the database, still stopping", timeout)
             return False
         if self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             try:
                 if self._thread is thread:
                     self._thread = None
+                    self._advisory.thread = self._history.thread = self._feature.thread = None
                     self._closing = False
             finally:
                 self._lock.release()
@@ -1755,6 +2079,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # ATTACH for configured retention archives. Memory stores stay local.
             from pathlib import Path
             database = self._path if self._path in (':memory:', '') else Path(self._path).absolute().as_uri()
+            self._database = database
             conn = sqlite3.connect(database, uri=True, factory=HistoryConnection)
             conn.row_factory = sqlite3.Row
             # A fresh connection gets a fresh delivery parse memo, bound to the
@@ -1771,9 +2096,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone() is None
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA cache_size=-{_WRITER_CACHE_KIB}")
             conn.execute("BEGIN")
             conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute(QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL)
             conn.execute(SESSIONS_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(status) WHERE status='open'")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_open_host ON sessions(host) WHERE status='open'")
             conn.execute(VOICE_OPERATIONS_DDL)
             for ddl in store_attachments.DDL:
                 conn.execute(ddl)
@@ -1781,6 +2110,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(chat_recovery.RANGE_DDL)
             for ddl in store_usage.DDL:
                 conn.execute(ddl)
+            if "death_evidence" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_session_generation_history)")}:
+                conn.execute("ALTER TABLE v2_session_generation_history ADD COLUMN death_evidence TEXT")
             if "no_watch" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN no_watch INTEGER NOT NULL DEFAULT 0")
             for ddl in WATCH_WAKE_DDL:
@@ -1798,6 +2129,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "CREATE UNIQUE INDEX IF NOT EXISTS v2_spawn_cancellations_identity "
                 "ON v2_spawn_cancellations (host, session_name, COALESCE(request_id, ''))"
             )
+            conn.execute(SPAWN_CANCELLATION_REQUEST_INDEX_DDL)
             conn.execute(
                 f"INSERT OR IGNORE INTO v2_spawn_cancellations ({_SPAWN_OUTCOME_COLUMNS}, nonce) "
                 f"SELECT {_SPAWN_OUTCOME_COLUMNS}, NULL FROM v2_spawn_outcomes "
@@ -1808,6 +2140,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(MAINTENANCE_DELEGATIONS_DDL)
             conn.execute(SPAWN_OUTCOME_REQUEST_INDEX_DDL)
             conn.execute(TELL_DELIVERY_DDL)
+            conn.execute(TELL_ADVISOR_RULE_TOMBSTONE_DDL)
             conn.execute(SESSION_ROLE_DDL)
             conn.execute(NUDGE_STATE_DDL)
             conn.execute(SESSION_REAP_DDL)
@@ -1819,7 +2152,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_backfill_conn(conn)
             conn.execute(ROUTING_INTEGRITY_DDL)
             conn.execute(ROUTING_INTEGRITY_AUDIT_DDL)
+            conn.execute(HOOK_POSITIONS_DDL)
             conn.execute(OUTBOUND_NOTICE_DDL)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_v2_outbound_delivered_owed "
+                "ON v2_outbound_notices(source_stream_id, episode_id, delivered_at) "
+                "WHERE kind='owed_due' AND delivered_at IS NOT NULL"
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_outbound_notices_recipient "
                          "ON v2_outbound_notices(recipient_stream_id)")
             # Measured error-alert dependency lookups. Partial indexes exclude
@@ -1847,6 +2186,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # name-keyed form, seeding the existing row under the primary name.
             migrate_binding_to_named(conn)
             conn.execute(ASSISTANT_REBIND_AUDIT_DDL)
+            if "binding_name" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_rebind_audit)")}:
+                conn.execute("ALTER TABLE v2_assistant_rebind_audit ADD COLUMN binding_name TEXT")
             conn.execute(ASSISTANT_REBIND_AUDIT_INDEX_DDL)
             conn.execute(ASSISTANT_HANDOFF_PROOF_DDL)
             conn.execute(ASSISTANT_RESTORE_EPISODE_DDL)
@@ -1896,13 +2237,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "ALTER TABLE v2_assistant_composite_routes "
                     "ADD COLUMN route_target_generation TEXT"
                 )
-            # Dispatch batching (spec_pentacle__assistant_duplicate_reply_sources_2026_10).
-            for column, ddl in (("batched_into_dispatch_id", "TEXT"), ("answered_by_event_id", "INTEGER")):
+            for column, ddl in ROUTE_ADDITIVE_COLUMNS:
                 if column not in {r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_composite_routes)")}:
                     conn.execute(f"ALTER TABLE v2_assistant_composite_routes ADD COLUMN {column} {ddl}")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_v2_assistant_composite_routes_batch "
                 "ON v2_assistant_composite_routes (batched_into_dispatch_id)"
+            )
+            # Lane reads look up the resolved routes that name a lane (resolved_route_dispatch_map).
+            # json_valid (JSON5, as json_extract reads) keeps a malformed route_json write from failing.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_v2_assistant_composite_routes_lane ON v2_assistant_composite_routes "
+                "(json_extract(COALESCE(NULLIF(route_json,''),'{}'),'$.lane_id')) "
+                "WHERE routing_state='resolved' AND json_valid(route_json, 2)"
             )
             if "summary" not in {
                 r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_composite_lanes)")
@@ -1987,6 +2334,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(REPORT_REJECTIONS_INDEX_DDL)
             conn.execute(SESSION_EVENT_TAIL_DDL)
             conn.execute(SESSION_EVENT_TAIL_INDEX_DDL)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_event_tail_activity "
+                f"ON session_event_tail(stream_id, session_created_at, {EVENT_ACTIVITY_RANK} DESC, event_id DESC)"
+            )
             conn.execute(SESSION_EVENT_TAIL_IDENTITY_DDL)
             conn.execute(SESSION_EVENT_TAIL_RECORDED_DDL)
             from native_input_lookup import ensure_schema as ensure_native_input_schema
@@ -2037,6 +2388,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("UPDATE v2_schedules SET objective_source='explicit' WHERE objective IS NOT NULL")
             if "exchange_json" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
                 conn.execute("ALTER TABLE v2_reports ADD COLUMN exchange_json TEXT")
+            if "advisor_rule_accept" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
+                conn.execute("ALTER TABLE v2_reports ADD COLUMN advisor_rule_accept TEXT")
             if "status_freshness" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
                 conn.execute("ALTER TABLE v2_reports ADD COLUMN status_freshness TEXT")
             if "observer_binding" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
@@ -2067,6 +2420,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
             from tell_proof import DeliveryLookup
             conn.delivery_lookup = DeliveryLookup(conn)
+            if self._shareable:
+                with suppress(RetentionError, sqlite3.Error):
+                    self._history_binding = committed_history_binding(conn, validate=conn.history_binding is None)
         except BaseException as exc:
             # Callers may have queued work while initialization ran; it will
             # never run, so close admission and fail it before reporting.
@@ -2086,7 +2442,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 item = self._queue.get()
                 if item is None:
                     break
-                fn, fut, loop, queued, timing, name, quiet = item
+                fn, fut, loop, queued, timing, name, quiet, caller = item
                 started = time.monotonic()
                 self.progress.start(started)
                 try:
@@ -2097,12 +2453,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 else:
                     outcome, failed = result, False
                 finally:
+                    if conn.history_binding is not self._history_binding and not conn.in_transaction:
+                        with suppress(sqlite3.Error):
+                            binding = committed_history_binding(conn)
+                            self._history_binding = conn.history_binding = binding or self._history_binding
                     finished = time.monotonic()
                     self.progress.finish()
-                if timing is not None:
-                    loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                expired = failed and isinstance(outcome, _StoreReadExpired)
+                if expired:
+                    self.call_diag.expired += 1
+                elif timing is not None:
+                    if timing.owner is None:
+                        loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                    else:
+                        # Carry the stamps with this result until its caller resumes.
+                        fut.store_timestamps = (queued, started, finished)
                 loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
-                self.call_diag.record(name, quiet, loop, queued, started, finished)
+                if not expired:
+                    self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
                 # A stop that found the queue full queued no sentinel; once
                 # closing, exit when the queue drains. Checked under the lock so
                 # a concurrent stop's sentinel is either queued or not needed.
@@ -2115,6 +2483,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # queued after the drain below, so a restart never inherits one.
             with self._lock:
                 self._closing = True
+                self._read_ready.notify_all()
             try:
                 conn.close()
             finally:
@@ -2124,7 +2493,176 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # must never be left pending.
                 self._fail_pending("store stopped before this callable ran")
 
+    def _run_reads(self, reader: _StoreReader) -> None:
+        # The writer publishes its database URI and initializes WAL and schema first.
+        self._ready.wait()
+        conn = None
+        history = reader is self._history
+        try:
+            while True:
+                with self._read_ready:
+                    reader.active = False
+                    self._read_ready.wait_for(lambda: reader.queue or self._closing)
+                    if not reader.queue:
+                        return
+                    reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
+                    fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
+                    reader.active = name
+                    is_closing = self._closing
+                started = time.monotonic()
+                if fut.cancelled() or (deadline is not None and started >= deadline):
+                    reader.diag.expired += 1
+                    complete, outcome = _set_exception, TimeoutError("store read expired before execution")
+                elif is_closing:
+                    complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
+                else:
+                    callback = _READER_CALLBACK.set(reader)
+                    try:
+                        if conn is None:
+                            conn = sqlite3.connect(self._database + "?mode=ro", uri=True, factory=HistoryConnection)
+                            try:
+                                conn.row_factory = sqlite3.Row
+                                conn.execute("PRAGMA query_only=1")
+                                if history:
+                                    from tell_proof import TellDeliveryParseCache
+                                    conn.history_reader = True
+                                    conn.delivery_parse_cache = TellDeliveryParseCache()
+                                    conn.create_function("history_identity_conflict", 0, _history_identity_conflict)
+                            except BaseException:
+                                conn.close()
+                                conn = None
+                                raise
+                        with conn:
+                            conn.lifecycle_front_desk = self.lifecycle_front_desk
+                            if history:
+                                conn.begin_history_read(self._history_binding)
+                            else:
+                                conn.execute("BEGIN")
+                            outcome = fn(conn)
+                            if history:
+                                outcome = _materialize_history_result(outcome)
+                    except BaseException as exc:
+                        complete, outcome = _set_exception, exc
+                    else:
+                        complete = _set_result
+                    _READER_CALLBACK.reset(callback)  # so alert tasks from `record` do not inherit it
+                    finished = time.monotonic()
+                    reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    if timing is not None:
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                # A caller can cancel its future and close its loop mid-read.
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(complete, fut, outcome)
+        finally:
+            if conn is not None:
+                conn.close()
+
     # -- async API ---------------------------------------------------------
+
+    async def read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Run an advisory main-database read and return materialized results."""
+        return await self._read(self._advisory, fn, deadline=None)
+
+    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False,
+                           deadline_s: float | None = None) -> Any:
+        """Run a feature's main-database read on the feature reader; the caller waits up to
+        its deadline, never busy.
+
+        A feature read has a 5 s deadline from submit (`FEATURE_READ_DEADLINE_S`); `deadline_s`
+        may only shorten it. Past it the caller gets `FeatureReadTimeout` and does exactly what
+        it does on a reader error. A read still queued is dropped at dequeue; one already
+        running finishes on the reader and its result is discarded.
+
+        Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
+        lines: it runs on the history reader, when one is bound, so it cannot hold up
+        other feature reads. A file-backed Store never runs it on the writer; an
+        in-memory Store runs it on its one connection. A host-transfer actor
+        scope is checked at the start of the read.
+
+        `fn` runs synchronously on the reader's thread. It returns fully materialised
+        results (no cursor or iterator), manages no transaction, and never waits on
+        another read: a read submitted from inside the reader's callback, on its thread
+        or bridged to an event loop, raises."""
+        if deadline_s is None:
+            deadline_s = FEATURE_READ_DEADLINE_S
+        elif not deadline_s <= FEATURE_READ_DEADLINE_S:
+            raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
+                             f"got {deadline_s!r}")
+        submitted = time.monotonic()
+        reader = self._history if slow and self._history_binding is not None else self._feature
+        if _READER_CALLBACK.get() is reader:
+            raise RuntimeError("a feature read cannot wait on its own reader thread")
+        actor = host_transfer.actor_context.get()
+        operation, started = fn, []
+
+        # Always wrapped, so a timed-out caller knows whether its callback started.
+        @wraps(operation)
+        def fn(conn):
+            started.append(True)
+            if actor is not None:
+                host_transfer.require_active(conn, *actor)
+            return operation(conn)
+        try:
+            async with asyncio.timeout(deadline_s):
+                return await self._read(reader, fn, deadline=submitted + deadline_s, fenced=True)
+        except TimeoutError:
+            if time.monotonic() < submitted + deadline_s:
+                raise
+            ran = bool(started)
+            with self._read_ready:
+                # Every timeout is counted; only the first since the reader's last hourly line logs.
+                first = sum(reader.diag.timeouts) == sum(reader.diag.timeouts_reported)
+                reader.diag.timeouts[1 if ran else 0] += 1
+                running = reader.active or "nothing"
+            if first:
+                log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
+                            store_call_diag.call_name(fn), "running" if ran else "queued",
+                            time.monotonic() - submitted, running)
+            raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
+
+    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
+        """Run a materialized history callback with an optional monotonic deadline at dequeue."""
+        if host_transfer.actor_context.get() is not None:
+            return await self.submit(fn)
+        if self._history_binding is None:
+            task = asyncio.current_task()
+            cancellations = task.cancelling() if task is not None else 0
+
+            @wraps(fn)
+            def checked(conn):
+                # Count cancellation requests since admission, even before the await resumes.
+                if ((task is not None and task.cancelling() > cancellations)
+                        or (deadline is not None and time.monotonic() >= deadline)):
+                    raise _StoreReadExpired("store read expired before execution")
+                return _materialize_history_result(fn(conn))
+
+            return await self.submit(checked)
+        return await self._read(self._history, fn, deadline=deadline)
+
+    async def _read(self, reader, fn, *, deadline, fenced=False):
+        if not self._shareable or not fenced and host_transfer.actor_context.get() is not None:
+            return await self.submit(fn)
+        name, quiet = store_call_diag.admit(fn)
+        caller = store_call_diag.capture_caller(self._caller_store_classes)
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        with self._read_ready:
+            if self._thread is None or self._closing:
+                raise RuntimeError("store is not running")
+            # Reserve the head for execution even before an idle worker pops it.
+            if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
+                raise StoreReadBusy("store reader queue is full")
+            # A feature reader loop that died outside its per-job catch is replaced, never queued into.
+            if reader.thread is None or reader is self._feature and not reader.thread.is_alive():
+                thread = threading.Thread(target=self._run_reads, args=(reader,),
+                                          name=f"store-{reader.diag.worker}", daemon=True)
+                thread.start()
+                reader.thread = thread
+            timing = request_timing.get() if reader is self._history else None
+            reader.queue.append((fn, fut, loop, time.monotonic(), name, quiet, caller, deadline, timing))
+            self._read_ready.notify_all()
+        return await fut
 
     async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False) -> Any:
         """Run `fn(conn)` on the store thread; await its result.
@@ -2134,6 +2672,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         run or been drained, then re-raise the cancellation."""
         # Name the caller's operation before any wrapper replaces it.
         name, quiet = store_call_diag.admit(fn)
+        try:
+            caller = store_call_diag.capture_caller(self._caller_store_classes)
+        except Exception:
+            caller = store_call_diag.UNKNOWN
         actor = host_transfer.actor_context.get()
         if actor is not None:
             operation = fn
@@ -2142,6 +2684,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return operation(conn)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
+        timing = request_timing.get()
+        if timing is not None and timing.owner is not None and timing.owner is not asyncio.current_task():
+            timing = None
         with self._lock:
             if self._thread is None or self._closing:
                 # Nothing will ever drain this future, so it would hang for the
@@ -2153,12 +2698,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # Never block the event loop: past the cap fail fast rather than
                 # wait for the worker to drain (QA #8).
                 self.progress.enqueue(self._queue.put_nowait,
-                                      (fn, fut, loop, time.monotonic(), request_timing.get(), name, quiet))
+                                      (fn, fut, loop, time.monotonic(), timing, name, quiet, caller))
             except queue.Full as exc:
                 raise RuntimeError("store overloaded: pending write queue is full") from exc
-        if settle_on_cancel:
-            return await attachment_locks.settle_future(fut)
-        return await fut
+        try:
+            if settle_on_cancel:
+                return await attachment_locks.settle_future(fut)
+            return await fut
+        finally:
+            if timing is not None and timing.owner is not None and fut.done() and not fut.cancelled():
+                stamps = getattr(fut, "store_timestamps", None)
+                if stamps is not None:
+                    timing.add(*stamps)
+                    timing.resume_s += time.monotonic() - stamps[2]
 
     async def transfer_authority_state(self, stream_id, generation):
         return await self.submit(lambda conn: host_transfer.authority_state(conn, stream_id, generation))
@@ -2206,6 +2758,33 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None if row is None else row[0]
 
         return await self.submit(_op)
+
+    async def self_close_intents(self) -> list[tuple[str, str]]:
+        return await self.submit(lambda conn: [tuple(row) for row in conn.execute(
+            "SELECT k, v FROM kv WHERE k GLOB ?", (SELF_CLOSE_INTENT_PREFIX + "*",),
+        )])
+
+    async def settle_self_close_intent(
+        self, key: str, value: str, *, refusal: str | None = None,
+    ) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with conn:
+                deleted = conn.execute("DELETE FROM kv WHERE k=? AND v=?", (key, value))
+                if not deleted.rowcount or refusal is None:
+                    return
+                stream_id, generation = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
+                row = host_transfer._seat_conn(conn, stream_id)
+                if row and row["status"] == "open" and row["session_generation"] == generation:
+                    host, name = stream_id.split(":", 1)
+                    _insert_close_audit(conn, _close_audit_payload(
+                        host=host, session_name=name, close_kind="session_close",
+                        disposition="refused", reason=refusal, attribution={
+                            "actor_kind": "self", "closed_by": stream_id, "auth_kind": "token_verified",
+                            "request_id": json.loads(value)["request_id"], "defer_if_working": True,
+                        },
+                    ))
+
+        await self.submit(op)
 
     async def configure_assistant_mirror(
         self, *, composite_stream_id: str, source_stream_id: str,
@@ -2309,18 +2888,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def _mirror_source_event_conn(
         self, conn: sqlite3.Connection, *, source_stream_id: str,
         source_event: dict[str, Any], source_event_id: int, recorded_at: float,
-    ) -> None:
+    ) -> tuple[int, str] | None:
         """Project an admitted source event for whichever named assistant owns it.
 
         Each named assistant has at most one mirror binding and a
         distinct source seat, so at most one binding matches ``source_stream_id``.
+        Returns the mirror's fate: its (event id, composite stream id), or None.
         """
+        fate = None
         for binding in list(self._assistant_mirror_binding.values()):
-            self._mirror_source_event_for_binding(
+            projected = self._mirror_source_event_for_binding(
                 conn, binding, source_stream_id=source_stream_id,
                 source_event=source_event, source_event_id=source_event_id,
                 recorded_at=recorded_at,
             )
+            if fate is None:
+                fate = projected
+        return fate
 
     def _assistant_turn_inputs_conn(self, conn, source_stream_id, session_created_at,
                                     source_event_id, transcript, window_start=0):
@@ -2375,7 +2959,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         source_stream_id: str, source_generation: str, session_created_at: str, transcript: str,
         window_start: int, source_event: dict[str, Any], source_event_id: int, body: str,
         recorded_at: float,
-    ) -> bool:
+    ) -> tuple[int, str] | None:
         """Project the proven operator dispatch across later excluded peer inputs."""
         from tell_proof import input_origin, operator_dispatch, delivery_wire
         route = None
@@ -2388,7 +2972,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
-                return False
+                return None
             dispatch = operator_dispatch(conn, source_stream_id, delivery_wire(event), source_generation)
             route = conn.execute(
                 "SELECT dispatch_id,input_identity,reply_to_question_id FROM v2_assistant_composite_routes "
@@ -2399,13 +2983,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone() if dispatch else None
             break
         if route is None:
-            return False
+            return None
         dispatch_id = str(route["dispatch_id"])
         if conn.execute(
             "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND dispatch_id=? LIMIT 1",
             (composite_stream_id, dispatch_id),
         ).fetchone() is not None:
-            return False
+            return None
         reply_to_message_id = route["input_identity"]
         reply_to_question_id = route["reply_to_question_id"]
         origin = {"stream_id": source_stream_id, "generation": source_generation,
@@ -2453,7 +3037,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             extra={"subsystem": "assistant_mirror",
                    "bug_ref": "pentacle__dispatch_turn_final_projection_2026_10"},
         )
-        return True
+        return int(cur.lastrowid), composite_stream_id
 
     def _proactive_turn_publication_conn(
         self, conn: sqlite3.Connection, composite_stream_id: str, *, source_stream_id: str,
@@ -2584,8 +3168,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, conn: sqlite3.Connection, binding: tuple[str, str, str, bool, str], *,
         source_stream_id: str, source_event: dict[str, Any], source_event_id: int,
         recorded_at: float,
-    ) -> None:
-        """Project an admitted source event in its ingest transaction only."""
+    ) -> tuple[int, str] | None:
+        """Project an admitted source event in its ingest transaction only; return the mirror's fate."""
         effective = self._effective_mirror_source_conn(conn, binding)
         if effective is None:
             return
@@ -2652,15 +3236,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # the search too, preventing old dispatches crossing a metadata upgrade.
             boundary = self._assistant_turn_boundary_conn(conn, source_stream_id, source["created_at"],
                                                           source_event_id, transcript, record)
-            if self._project_dispatch_turn_final_conn(
+            fate = self._project_dispatch_turn_final_conn(
                 conn, binding[0], composite_created_at=composite["created_at"],
                 source_stream_id=source_stream_id, source_generation=source_generation,
                 session_created_at=source["created_at"], transcript=transcript,
                 window_start=boundary["event_id"] if boundary else 0,
                 source_event=source_event, source_event_id=source_event_id,
                 body=body, recorded_at=recorded_at,
-            ):
-                return
+            )
+            if fate is not None:
+                return fate
         # A direct intent is durable before any provider input. Suppress through
         # all ambiguous delivery states, including a held receipt, until the
         # matching final publication or a proven no-submit failure. A landed,
@@ -2815,29 +3400,41 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             extra={"subsystem": "assistant_mirror",
                    "bug_ref": "assistant_chat_prose_mirror"},
         )
+        return int(cur.lastrowid), binding[0]
 
     async def assistant_mirror_event_for_source(self, source_event_id: int) -> dict[str, Any] | None:
-        """Return the committed canonical row for the live broadcaster."""
+        """Return the committed canonical row for a source whose mirror fate is unknown."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            return self._mirror_event_for_source_conn(conn, source_event_id)
+        return await self.read_feature(_op)
+
+    async def assistant_mirror_event(self, event_id: int) -> dict[str, Any] | None:
+        """Return the committed canonical row an append's mirror fate names."""
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute("SELECT event_json FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
+            return None if row is None else dict(json.loads(row["event_json"])) | {"daemon_seq": event_id}
+        return await self.read_feature(_op)
+
+    @staticmethod
+    def _mirror_event_for_source_conn(conn: sqlite3.Connection, source_event_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
+            "JOIN session_event_tail t ON t.event_id=p.event_id "
+            "WHERE p.publication_key=? AND p.publish_kind='status' AND p.dispatch_id=''",
+            (f"mirror:{source_event_id}",),
+        ).fetchone()
+        if row is None:
+            # A dispatch turn final is keyed by its dispatch, so resolve it by origin.
             row = conn.execute(
                 "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
                 "JOIN session_event_tail t ON t.event_id=p.event_id "
-                "WHERE p.publication_key=? AND p.publish_kind='status' AND p.dispatch_id=''",
-                (f"mirror:{source_event_id}",),
+                "WHERE p.publication_key LIKE 'turnfinal:%' AND p.publish_kind='status' "
+                "AND json_extract(p.canonical_payload_json,'$.mirrored_from.event_id')=?",
+                (source_event_id,),
             ).fetchone()
-            if row is None:
-                # A dispatch turn final is keyed by its dispatch, so resolve it by origin.
-                row = conn.execute(
-                    "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
-                    "JOIN session_event_tail t ON t.event_id=p.event_id "
-                    "WHERE p.publication_key LIKE 'turnfinal:%' AND p.publish_kind='status' "
-                    "AND json_extract(p.canonical_payload_json,'$.mirrored_from.event_id')=?",
-                    (source_event_id,),
-                ).fetchone()
-            if row is None:
-                return None
-            return dict(json.loads(row["event_json"])) | {"daemon_seq": int(row["event_id"])}
-        return await self.submit(_op)
+        if row is None:
+            return None
+        return dict(json.loads(row["event_json"])) | {"daemon_seq": int(row["event_id"])}
 
     # -- event.push target pin ------------------------------------------------
 
@@ -2942,6 +3539,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         "pane_pid": str(reservation.get("pane_pid") or ""),
                         "pane_started_at": str(reservation.get("pane_started_at") or ""),
                         "generation": generation,
+                        **({"birth": intent["pane_birth"]} if "pane_birth" in intent else {}),
                         **({"cursor": dict(observer["cursor"])} if cols.get("provider") == "cursor"
                            and isinstance(observer.get("cursor"), dict) else {}),
                     }
@@ -2974,6 +3572,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         key: observer.get(key, "")
                         for key in ("executable", "pane_pid", "pane_started_at")
                     } | {"generation": generation} | (
+                        {"birth": observer["birth"]} if "birth" in observer else {}) | (
                         {"cursor": dict(observer["cursor"])} if cols.get("provider") == "cursor"
                         and isinstance(observer.get("cursor"), dict) else {})
                     cols["observer_binding"]["pane_pid"] = str(
@@ -3154,9 +3753,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         attendance_gate: str | None = None,
         attendance_available: bool = True,
         transfer_child_watch_custody: bool = False,
+        role_provenance: tuple[str, str | None, str | None] | None = None,
+        authority_holder: tuple[str, str | None] | None = None,
         **fields: Any,
     ) -> dict[str, Any] | None:
-        """Patch named columns on one row. Returns the row, or None if absent."""
+        """Patch named columns on one row. Returns the row, or None if absent.
+
+        `role_provenance` writes the role source in the same transaction;
+        `authority_holder` refuses unless that seat still holds lifecycle authority."""
         if {"objective", "objective_source", "account_binding"}.intersection(fields):
             raise ValueError("objective, objective_source and account_binding are immutable within a session generation")
         fields = _normalize_session_fields(fields)
@@ -3176,6 +3780,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         closing = str(cols.get("status") or "") == "closed"
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            if authority_holder is not None and not lifecycle_authority.holder_is(conn, *authority_holder):
+                raise lifecycle_authority.AuthorityError("role_authority_denied")
             if expected_spec_source is not None:
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if spec_binding_source(current) != expected_spec_source:
@@ -3203,6 +3809,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
+            if role_provenance is not None:
+                self._write_role_source(conn, host, session_name, *role_provenance)
             if {"assigned_spec_id", "spec_ids", "spec_id"}.intersection(cols):
                 from work_report_freshness import assignment_changed_conn
                 assignment_changed_conn(conn, f"{host}:{session_name}", time.time())
@@ -3263,13 +3871,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def update_context(
         self, host: str, session_name: str, *, expected_generation: str,
         context_tokens: int, model_context_window: int,
-        context_level: str, context_updated_at: str,
+        context_level: str, context_updated_at: str, stage: list | None = None,
     ) -> dict[str, Any] | None:
         """Persist telemetry and every threshold transition in one transaction.
 
         The observer holds the source lifecycle lock, also used by NudgeJob.
         Recording transitions here preserves a compaction between nudge sweeps.
         The existing nudge basis holds the episode; no sessions schema changes.
+        With ``stage``, append the op to run in the caller's transaction instead.
         """
         ranks = {"none": 0, "advisory": 1, "compact": 2}
         if context_level not in ranks or context_tokens < 0 or model_context_window <= 0:
@@ -3284,7 +3893,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if observed is None:
             return None
 
-        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        def _op(conn: sqlite3.Connection, joined: bool = False) -> dict[str, Any] | None:
             row = conn.execute("SELECT * FROM sessions WHERE host=? AND session_name=?",
                                (host, session_name)).fetchone()
             if row is None or row["status"] != "open" or row["created_at"] != expected_generation:
@@ -3348,13 +3957,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                  VALUES (?,?,0,?) ON CONFLICT(stream_id,kind)
                                  DO UPDATE SET basis=excluded.basis""",
                                  (sid, kind, json.dumps(basis, sort_keys=True)))
-                conn.commit()
+                if not joined:
+                    conn.commit()
             except BaseException:
-                conn.rollback()
+                if not joined:
+                    conn.rollback()
                 raise
             return _session_row(conn, conn.execute(
                 "SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)
             ).fetchone())
+        if stage is not None:
+            stage.append(lambda conn: _op(conn, joined=True))
+            return None
         return await self.submit(_op)
 
     async def nudge_state(self, stream_id: str, kind: str) -> dict[str, Any] | None:
@@ -3371,17 +3985,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> None:
         """Upsert the post-hoc role provenance for one seat (`role set`)."""
         def _op(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                "INSERT INTO v2_session_role "
-                "(host, session_name, role_source, actor, changed_at) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(host, session_name) DO UPDATE SET "
-                "role_source=excluded.role_source, actor=excluded.actor, "
-                "changed_at=excluded.changed_at",
-                (host, session_name, role_source, actor, changed_at),
-            )
+            self._write_role_source(conn, host, session_name, role_source, actor, changed_at)
             conn.commit()
         await self.submit(_op)
+
+    @staticmethod
+    def _write_role_source(conn, host, session_name, role_source, actor, changed_at) -> None:
+        conn.execute(
+            "INSERT INTO v2_session_role "
+            "(host, session_name, role_source, actor, changed_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(host, session_name) DO UPDATE SET "
+            "role_source=excluded.role_source, actor=excluded.actor, "
+            "changed_at=excluded.changed_at",
+            (host, session_name, role_source, actor, changed_at),
+        )
 
     async def fetch_role_source(self, host: str, session_name: str) -> dict[str, Any] | None:
         """The stored role provenance for one seat, or None if never set post hoc."""
@@ -3423,6 +4041,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         reason: str | None = None,
         attribution: dict[str, Any] | None = None,
         request_task: asyncio.Task | None = None,
+        death_evidence: str | None = None,
     ) -> dict[str, Any] | None:
         """Close one open generation with a durable compare-and-set.
 
@@ -3518,6 +4137,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 host=host, session_name=session_name, close_kind=close_kind,
                 disposition="closed", attribution=attribution, reason=reason,
             ))
+            if close_kind not in NO_EVIDENCE_CLOSE_KINDS and death_evidence in DEATH_EVIDENCE:
+                bound.extend(_sweep_unproven_sends_conn(conn, host, session_name, expected_generation,
+                                                        death_evidence) or ())
             with conn:
                 lifecycle_watch_conn(conn, time.time())
             conn.commit()
@@ -3526,6 +4148,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone())
 
         stream_id = f"{host}:{session_name}"
+        bound: list[str] = []
         lifecycle_lock = self.routing_integrity_lifecycle_lock(stream_id)
         try:
             async with lifecycle_lock:
@@ -3537,9 +4160,41 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 def transaction(conn: sqlite3.Connection) -> dict[str, Any] | None:
                     with conn:
                         return _op(conn)
-                return await self.submit(transaction)
+                closed = await self.submit(transaction)
         finally:
             self._retire_routing_integrity_lifecycle_lock(stream_id)
+        if bound and expected_generation:
+            # Sends the close's sweep skipped because ingest bound their echo:
+            # callers hold the graph and lifecycle locks across this close, so
+            # the follow-up is one tracked task (S2 PR 3 repair 3).
+            task = asyncio.get_running_loop().create_task(
+                self._settle_bound_sends_after_close(stream_id, expected_generation, bound))
+            self._after_close_tasks.add(task)
+            task.add_done_callback(self._after_close_tasks.discard)
+        return closed
+
+    async def _settle_bound_sends_after_close(self, target: str, generation: str, requests: list[str]) -> None:
+        """Run the existing `late_user_proof` transition for each bound send (its
+        guards and off-writer archive scan unchanged), then sweep what is still
+        pending in one short transaction (S2 PR 3 repairs 2-3). Runs as a tracked
+        task with no lock held; logs and drops its own errors. A crash or
+        shutdown in between leaves the sends pending on a closed seat."""
+        for request in requests:
+            try:
+                await self.reconcile_send_receipt(target, request, original_generation=generation)
+            except Exception as exc:  # noqa: BLE001 - the recheck below still sweeps it
+                log.warning("receipt_sweep_proof_failed stream=%s error=%s", target, type(exc).__name__)
+
+        def sweep(conn: sqlite3.Connection) -> int:
+            try:
+                return _sweep_after_proof_conn(conn, target, generation, requests)
+            except Exception:
+                conn.rollback()
+                raise
+        try:
+            await self.submit(sweep)
+        except Exception as exc:  # noqa: BLE001 - the close already committed
+            log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
 
     async def mark_reconciled_dead(
         self,
@@ -4115,6 +4770,63 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    async def settle_spawn_claim(
+        self, host: str, session_name: str, *, request_id: str, nonce: str,
+        owner_instance_id: str, hand_off_cancelled: bool = False,
+    ) -> str:
+        """Settle an interrupted spawn's own claim without a confirmed outcome.
+
+        Queued behind any intent write this spawn submitted, and classified and
+        mutated in one write transaction that rolls back on any failure. Only a
+        match on host, name, request id, nonempty nonce and current owner is
+        mutated. An empty claim with no tmux binding and no pane pid is deleted,
+        even under a tombstone, which survives with the cancelled status. A
+        retained intent keeps its payload and binding and only its owner is
+        cleared; under a tombstone only when the caller would have handed it off
+        (`hand_off_cancelled`), leaving pane disposition to cancellation cleanup.
+        A missing, foreign or bound empty row is untouched.
+        Returns ``retained``, ``released`` or ``untouched``."""
+        fence = (host, session_name, request_id, nonce, owner_instance_id)
+        own = (
+            "host=? AND session_name=? AND COALESCE(request_id, '')=? "
+            "AND nonce=? AND COALESCE(owner_instance_id, '')=?"
+        )
+
+        def _op(conn: sqlite3.Connection) -> str:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                res = conn.execute(
+                    f"SELECT payload IS NOT NULL FROM v2_stream_reservations WHERE {own}", fence,
+                ).fetchone()
+                if res is None or not nonce:
+                    conn.rollback()
+                    return "untouched"
+                if res[0]:
+                    if not hand_off_cancelled and _spawn_cancelled(conn, host, session_name, request_id):
+                        conn.rollback()
+                        return "untouched"
+                    cursor = conn.execute(
+                        "UPDATE v2_stream_reservations SET owner_instance_id=NULL "
+                        f"WHERE {own} AND payload IS NOT NULL", fence,
+                    )
+                    disposition = "retained"
+                else:
+                    cursor = conn.execute(
+                        f"DELETE FROM v2_stream_reservations WHERE {own} "
+                        "AND payload IS NULL AND tmux_created = 0 AND pane_pid IS NULL", fence,
+                    )
+                    disposition = "released"
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    return "untouched"
+                conn.commit()
+                return disposition
+            except BaseException:
+                conn.rollback()
+                raise
+
+        return await self.submit(_op)
+
     async def reservations(self, *, include_expired: bool = False) -> list[dict[str, Any]]:
         """Live reservations; `include_expired` is for boot reconciliation,
         which must see intents whose TTL lapsed while the daemon was down."""
@@ -4345,6 +5057,131 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     # -- tell idempotency (QA #6) ------------------------------------------
 
+    async def reserve_advisor_rule_tell(
+        self, tell_id, digest, message_id, body, wire, sender, generation, target,
+        composite_stream_id, advisor_binding_conn,
+    ):
+        """Reserve the tell key and freeze both bound principals before provider I/O."""
+        from _shared.advisor_rule import OPERATOR_ORIGIN, valid_principals
+        from retention import RetentionError
+        from sessions import VerbError
+        from store_lifecycle_authority import configured, front_desk_principal, policy_state
+
+        def reserve(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
+                    (tell_id,),
+                ).fetchone()
+                if row is not None:
+                    stored = _decode_tell_envelope(row) or {}
+                    tombstone = stored.get("advisor_rule_tombstone")
+                    intent = stored.get("advisor_rule_intent") or tombstone
+                    if (not isinstance(intent, dict) or stored.get("payload_digest") != digest
+                            or (intent.get("fd_stream_id"), intent.get("fd_generation")) != (sender, generation)):
+                        raise VerbError("tell_id_conflict", "tell_id already used with another payload")
+                    if tombstone is not None:
+                        raise VerbError("advisor_rule_event_unverified", "protected tell delivery proof expired")
+                    if "delivery" in stored:
+                        return stored
+
+                try:
+                    fd = front_desk_principal(conn, configured(conn))
+                except ValueError:
+                    fd = None
+                if (fd is None or policy_state(conn)["state"] != "enabled"
+                        or (fd["stream_id"], fd["session_generation"]) != (sender, generation)):
+                    raise VerbError("advisor_rule_fd_unverified", "live front desk principal required")
+                host, _, name = sender.partition(":")
+                fd_seat = conn.execute(
+                    "SELECT closed_at,presumed_dead_at FROM sessions WHERE host=? AND session_name=?",
+                    (host, name),
+                ).fetchone()
+                if fd_seat is None or fd_seat["closed_at"] or fd_seat["presumed_dead_at"]:
+                    raise VerbError("advisor_rule_fd_unverified", "front desk seat is unavailable")
+                if row is not None:
+                    # An unprepared retry may paste. Keep the original intent after checking live authority.
+                    return None
+                advisor = _advisor_rule_principal(conn, advisor_binding_conn)
+                if advisor is None or advisor["stream_id"] != target or target == sender:
+                    raise VerbError("advisor_rule_advisor_unverified", "retained advisor recipient required")
+                try:
+                    source = history_query(conn,
+                        "SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND input_identity=?",
+                        (composite_stream_id, message_id),
+                    ).fetchone()
+                except RetentionError:
+                    source = None
+                if (source is None or source["operator_origin"] != OPERATOR_ORIGIN
+                        or not str(source["actor_stream_id"] or "").startswith("operator:")
+                        or not source["actor_stream_id"][len("operator:"):] or not source["body"]):
+                    raise VerbError("advisor_rule_operator_unverified", "verified operator admission required")
+                if source["body"].encode("utf-8") != body.encode("utf-8"):
+                    raise VerbError("advisor_rule_words_mismatch", "forward must reproduce exact operator words")
+                intent = {
+                    "operator_message_id": message_id,
+                    "operator_text_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                    "fd_stream_id": sender,
+                    "fd_generation": generation,
+                    "fd_binding_revision": fd["binding_revision"],
+                    "advisor_stream_id": target,
+                    "advisor_generation": advisor["generation"],
+                    "wire_sha256": hashlib.sha256(wire.encode("utf-8")).hexdigest(),
+                }
+                if not valid_principals(intent):
+                    raise VerbError("advisor_rule_event_unverified", "invalid dispatch provenance")
+                envelope = {
+                    "payload_digest": digest, "advisor_rule_intent": intent,
+                    "reply": {"tell_id": tell_id, "delivery_status": "proof_unavailable",
+                              "to_stream_id": target, "submission_confirmed": False},
+                }
+                conn.execute("INSERT INTO v2_tell_deliveries (tell_id,reply,created_at) VALUES(?,?,?)",
+                             (tell_id, json.dumps(envelope, separators=(",", ":")), time.time()))
+                return None
+
+        return await self.submit(reserve)
+
+    async def prepare_advisor_rule_tell(self, tell_id, envelope):
+        """Record the one possible paste against the original advisor generation."""
+        from sessions import VerbError
+        from store_assistant_binding import _seat_conn
+        from store_host_transfer import authority_state
+
+        def prepare(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
+                    (tell_id,),
+                ).fetchone()
+                prior = _decode_tell_envelope(row) or {}
+                intent = prior.get("advisor_rule_intent")
+                if (not isinstance(intent, dict) or "delivery" in prior
+                        or prior.get("payload_digest") != envelope["payload_digest"]):
+                    raise VerbError("tell_id_conflict", "tell_id has no unused matching dispatch")
+                delivery = envelope["delivery"]
+                target, generation = intent["advisor_stream_id"], intent["advisor_generation"]
+                seat = _seat_conn(conn, target)
+                if (seat is None or seat.get("status") != "open" or seat.get("pane_status") != "pane_alive"
+                        or seat.get("closed_at") or seat.get("presumed_dead_at")
+                        or seat.get("session_generation") != generation or authority_state(conn, target, generation)
+                        or (delivery["to_stream_id"], delivery["proof_generation"]) != (target, generation)
+                        or delivery["proof_session_created_at"] != seat.get("created_at")):
+                    raise VerbError("advisor_rule_advisor_unverified", "original advisor generation unavailable")
+                if (hashlib.sha256(delivery["text"].encode("utf-8")).hexdigest() != intent["wire_sha256"]
+                        or delivery["sender_verified"] is not True or delivery["sender_kind"] != "peer"
+                        or (delivery["from_stream_id"], delivery["sender_generation"])
+                           != (intent["fd_stream_id"], intent["fd_generation"])):
+                    raise VerbError("advisor_rule_event_unverified", "delivery does not match dispatch")
+                envelope["advisor_rule_intent"] = intent
+                for part in (envelope["reply"], delivery):
+                    part["ledger_row_id"] = prior["ledger_row_id"]
+                conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                             (json.dumps(envelope, separators=(",", ":")), tell_id))
+
+        await self.submit(prepare)
+
     async def get_tell_delivery(self, tell_id: str) -> dict[str, Any] | None:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
@@ -4480,6 +5317,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone()
             row_id = int(stored["ledger_row_id"])
             payload = json.loads(stored["reply"])
+            if "advisor_rule_intent" in payload or "advisor_rule_tombstone" in payload:
+                from sessions import VerbError
+                conn.rollback()
+                raise VerbError("tell_id_conflict", "tell_id is reserved by an advisor rule dispatch")
             changed = False
             reply = payload.get("reply")
             if isinstance(reply, dict) and reply.get("ledger_row_id") != row_id:
@@ -4568,6 +5409,25 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if completed is None:
                         conn.rollback()
                         return None
+                    completed.pop("advisor_rule_intent", None)
+                    completed.pop("advisor_rule_tombstone", None)
+                    if "advisor_rule_intent" in payload:
+                        from tell_proof import retained_proof
+                        completed["advisor_rule_intent"] = payload["advisor_rule_intent"]
+                        if completed["reply"]["submission_confirmed"]:
+                            exact = retained_proof(conn, payload)
+                            for part in (completed["reply"], completed["delivery"]):
+                                for key in ("proof_event_id", "proof_event_at"):
+                                    part.pop(key, None)
+                                if exact is None:
+                                    part.update(delivery_status="committed_pending_proof",
+                                                submission_confirmed=False, proof_state="pending",
+                                                confirmation_pending=True, confirmation_status="pending",
+                                                delivery_ack_at=None, do_not_resubmit=True)
+                                else:
+                                    part.update(exact)
+                            if exact is None:
+                                completed["delivery"]["delivered_at"] = None
                     completed["reply"]["ledger_row_id"] = int(row["ledger_row_id"])
                     completed["delivery"]["ledger_row_id"] = int(row["ledger_row_id"])
                     store_exchange.append(conn, completed["delivery"].get("exchange"))
@@ -4599,6 +5459,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     return None
 
                 resolved_proof = proof
+                if "advisor_rule_intent" in payload and not reconcile:
+                    conn.rollback()
+                    return None
                 if reconcile:
                     from tell_proof import retained_proof
                     resolved_proof = retained_proof(conn, payload)
@@ -4747,21 +5610,36 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def commit_tmux_created_fenced(
         self, host: str, session_name: str, *,
         request_id: str, nonce: str | None = None,
-        pane_pid: str = "", pane_started_at: str = "",
+        pane_pid: str = "", pane_started_at: str = "", pane_birth: list | None = None,
     ) -> bool:
         """Bind only the owning request and creation nonce, unless cancellation won.
 
         Absence or a replaced reservation always fails closed. The same CAS is
         used by normal creation and restart adoption before admitting a seat."""
         def _op(conn: sqlite3.Connection) -> bool:
-            if not _spawn_reservation(conn, host, session_name, request_id, nonce):
+            nonlocal pane_birth
+            reservation = _spawn_reservation(conn, host, session_name, request_id, nonce)
+            if not reservation:
                 return False
+            try:
+                intent = json.loads(reservation.get("payload") or "{}")
+            except ValueError:
+                intent = None
+            if not isinstance(intent, dict):  # bind as main does; adoption refuses the intent
+                log.warning("spawn pane binding keeps payload: reason=unreadable_intent")
+                intent, pane_birth = {}, None
+            if pane_birth is not None:
+                intent["pane_birth"] = pane_birth
+            elif "pane_birth" in intent and pane_pid and pane_pid != reservation.get("pane_pid"):
+                log.warning("spawn pane binding refused: reason=missing_birth_for_replacement")
+                return False  # do not downgrade a proven reservation to text-only
             conn.execute(
                 "UPDATE v2_stream_reservations "
-                "SET tmux_created=1, "
+                "SET tmux_created=1, " + ("payload=?, " if pane_birth is not None else "") +
                 "    pane_pid=COALESCE(?, pane_pid), "
                 "    pane_started_at=COALESCE(?, pane_started_at) "
                 "WHERE host=? AND session_name=?",
+                ((json.dumps(intent),) if pane_birth is not None else ()) +
                 (pane_pid or None, pane_started_at or None, host, session_name),
             )
             conn.commit()
@@ -5075,8 +5953,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return records
         return await self.submit(_op)
 
+    @staticmethod
+    def consent_expire_probe(conn) -> bool:
+        """Whether `consent_expire` has work: its writer step asks this first, and its loop asks it
+        on the feature reader before taking a writer turn."""
+        return conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
+                            "OR EXISTS (SELECT 1 FROM v2_consent_intents WHERE state='pending') "
+                            "OR EXISTS (SELECT 1 FROM v2_consent_challenges WHERE state='pending' AND expires_at<=?)",
+                            (time.time(),)).fetchone() is not None
+
     async def consent_expire(self, registry: Any, protected_role='assistant') -> list[dict[str, Any]]:
         def _op(conn):
+            if not self.consent_expire_probe(conn):
+                return []
             try:
                 from _shared import operator_auth
                 import store_consent_offers as offers
@@ -5114,8 +6003,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 raise
         return await self.submit(_op)
 
+    @staticmethod
+    def consent_push_due_probe(conn) -> bool:
+        """Whether `consent_push_due` has work, asked as `consent_expire_probe` is."""
+        return conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
+                            "AND next_at<=? LIMIT 1", (time.time(),)).fetchone() is not None
+
     async def consent_push_due(self, registry, protected_role):
         def _op(conn):
+            if not self.consent_push_due_probe(conn):
+                return []
             from _shared import operator_auth
             import store_consent_push as push
             with operator_auth.file_lock(registry.path.with_suffix(registry.path.suffix + '.lock')):
@@ -5274,13 +6171,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def lifecycle_authority_audit(self, **fields: Any) -> None:
-        def _op(conn: sqlite3.Connection) -> None:
-            lifecycle_authority.audit(conn, **fields)
-            conn.commit()
-
-        await self.submit(_op)
-
     async def lifecycle_authority_audit_rows(self, target_stream_id: str | None = None,
                                              limit: int = 20) -> list[dict[str, Any]]:
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -5342,6 +6232,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         status_context: dict[str, Any] | None = None,
         announce: bool = True,
         _cancel_owner: asyncio.Task | None = None,
+        advisor_actor: tuple[str, str] | None = None,
+        advisor_binding_conn=None,
     ) -> dict[str, Any]:
         """Persist one validated report and return the stored row.
 
@@ -5356,6 +6248,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """
 
         fields, routing_snapshot = copy.deepcopy(fields), copy.deepcopy(routing_snapshot)
+        from _shared.report_payload_v1 import is_advisor_rule_report
+        from sessions import VerbError
+        advisor_variant = is_advisor_rule_report(fields)
+        if advisor_variant and (advisor_actor is None or advisor_binding_conn is None):
+            raise VerbError("advisor_rule_advisor_unverified", "verified retained advisor required")
 
         def capture(conn):
             reporter = _session_for_stream_conn(conn, str(fields.get("from_stream_id") or ""))
@@ -5370,23 +6267,26 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             row = conn.execute("SELECT * FROM v2_reports WHERE report_id=?", (fields["report_id"],)).fetchone()
             if row is None:
                 return None
-            stored = _report_row(row)
+            stored = _report_row(row, include_advisor_rule=advisor_variant)
             if not _report_replay_matches(stored, fields):
                 raise ReportReplayConflict(str(fields["report_id"]))
+            if advisor_variant:
+                if (stored["from_stream_id"], stored["session_generation"]) != advisor_actor:
+                    raise VerbError("advisor_rule_advisor_unverified", "report authorship generation differs")
+                if stored.pop("advisor_rule_accept", None) is None:
+                    raise VerbError("advisor_rule_event_unverified", "report has no durable advisor acceptance")
             stored["_report_inserted"] = False
             return stored
 
         def _put(conn: sqlite3.Connection) -> dict[str, Any]:
-            existing = conn.execute(
-                "SELECT * FROM v2_reports WHERE report_id=?", (fields["report_id"],)
-            ).fetchone()
+            existing = replay(conn)
             if existing is not None:
-                stored = _report_row(existing)
-                if stored is not None:
-                    if not _report_replay_matches(stored, fields):
-                        raise ReportReplayConflict(str(fields["report_id"]))
-                    stored["_report_inserted"] = False
-                return stored
+                return existing
+            advisor_accept = None
+            if advisor_variant:
+                advisor_accept = _advisor_rule_accept_conn(
+                    conn, fields["extras"]["advisor_rule"], advisor_actor, advisor_binding_conn,
+                )
             if capture(conn) != source:
                 raise SpecInputsUnavailable("spec_inputs_changed")
             if not _complete_report_provenance(routing_snapshot, fields):
@@ -5467,10 +6367,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             stored_fields["qa_attestation_validation"] = validation
             values = [_enc_report(col, stored_fields.get(col)) for col in REPORT_COLUMNS]
             inserted = conn.execute(
-                f"INSERT INTO v2_reports ({','.join(REPORT_COLUMNS)}, created_at)"
-                f" VALUES ({','.join('?' * len(REPORT_COLUMNS))}, ?)"
+                f"INSERT INTO v2_reports ({','.join(REPORT_COLUMNS)}, created_at, advisor_rule_accept)"
+                f" VALUES ({','.join('?' * len(REPORT_COLUMNS))}, ?, ?)"
                 " ON CONFLICT(report_id) DO NOTHING",
-                [*values, accepted_at],
+                [*values, accepted_at, json.dumps(advisor_accept, separators=(",", ":")) if advisor_accept else None],
             ).rowcount == 1
             stored = _report_row(conn.execute(
                 "SELECT * FROM v2_reports WHERE report_id=?", (stored_fields["report_id"],)
@@ -5764,11 +6664,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def get_report(self, report_id: str) -> dict[str, Any] | None:
+    async def get_report(self, report_id: str, *, include_advisor_rule: bool = False) -> dict[str, Any] | None:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             return _report_row(conn.execute(
                 "SELECT * FROM v2_reports WHERE report_id=?", (report_id,)
-            ).fetchone())
+            ).fetchone(), include_advisor_rule=include_advisor_rule)
 
         return await self.submit(_op)
 
@@ -5959,8 +6859,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # the original record's replay floor, including changed event kinds.
             from ingest import _identity_key
             for legacy in raw.get("legacy_input_events") or []:
-                row = conn.execute("SELECT event_json FROM session_event_tail WHERE stream_id=? AND identity=? LIMIT 1",
-                                   (stream_id, _identity_key(legacy))).fetchone()
+                # Earliest birth matches the deployed idx_session_event_tail_activity prefix (stream_id, session_created_at).
+                row = conn.execute(
+                    """WITH RECURSIVE lifecycles(created) AS (
+                           SELECT min(session_created_at) FROM session_event_tail WHERE stream_id=?1
+                           UNION ALL
+                           SELECT (SELECT min(session_created_at) FROM session_event_tail
+                                   WHERE stream_id=?1 AND session_created_at > lifecycles.created)
+                           FROM lifecycles WHERE lifecycles.created IS NOT NULL)
+                       SELECT t.event_json FROM lifecycles AS b CROSS JOIN session_event_tail AS t
+                       WHERE t.stream_id=?1 AND t.session_created_at=b.created AND t.identity=?2
+                       ORDER BY b.created LIMIT 1""",
+                    (stream_id, _identity_key(legacy)),
+                ).fetchone()
                 if row and not (json.loads(row[0]).get("raw") or {}).get("native_input_version"):
                     return None
         event_json = json.dumps(event, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
@@ -6054,6 +6965,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         entries: list[dict[str, Any]],
         *,
         limit: int,
+        commit_gaps_ms: list[float] | None = None,
+        mirror_fates: list[tuple[int, str] | None] | None = None,
     ) -> list[int | None | _EntryDropped] | None:
         """Append one submitted batch, fencing each lifecycle-bound row.
 
@@ -6067,7 +6980,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         Every predicate for an entry is evaluated before any write for it, so
         a drop leaves nothing partial behind.  Storage faults still fail the
         whole batch closed.  Entries without a lifecycle or binding retain the
-        existing non-Codex ingest behaviour.
+        existing non-Codex ingest behaviour.  Given ``mirror_fates``, a committed
+        batch appends one fate per result: the (event id, composite stream id)
+        of the mirror that row's transaction wrote, or None.
         """
         if limit <= 0:
             return None
@@ -6103,10 +7018,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not prepared:
             return []
 
-        def _op(conn: sqlite3.Connection) -> list[int | None | _EntryDropped] | None:
+        def _op(conn: sqlite3.Connection) -> tuple[list[int | None | _EntryDropped], float | None,
+                                                   dict[int, tuple[int, str]]]:
             conn.execute("BEGIN")
             try:
                 inserted: list[int | None | _EntryDropped] = []
+                fates: dict[int, tuple[int, str]] = {}
                 for stream_id, event_json, event_key, identity, recorded_at, lifecycle, binding in prepared:
                     host, separator, session_name = stream_id.partition(":")
                     rebind: tuple[str, str] | None = None
@@ -6187,22 +7104,34 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     # the binding fence is safe.
                     # bug_ref: assistant_proactive_chat_status_publish
                     if source_id is not None and (lifecycle is not None or binding is not None):
-                        self._mirror_source_event_conn(
+                        fate = self._mirror_source_event_conn(
                             conn, source_stream_id=stream_id,
                             source_event=json.loads(event_json), source_event_id=source_id,
                             recorded_at=recorded_at,
                         )
+                        if fate is not None:
+                            fates[len(inserted)] = fate
                     inserted.append(source_id)
                 conn.commit()
-                return inserted
+                return inserted, time.time() if commit_gaps_ms is not None else None, fates
             except BaseException:
                 conn.rollback()
                 raise
 
-        inserted = await self.submit(_op)
+        inserted, committed_at, fates = await self.submit(_op)
+        if mirror_fates is not None:
+            mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
+        # Count committed sequences before post-commit proof reconciliation.
+        timing = request_timing.get()
+        if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
+            timing.events_appended += sum(isinstance(result, int) for result in inserted or ())
         if inserted is not None:
             for entry, result in zip(entries, inserted):
                 if result is not ENTRY_DROPPED:
+                    if committed_at is not None and result is not None:
+                        transcript_at = _iso_epoch(entry["event"].get("timestamp"))
+                        if transcript_at is not None:
+                            commit_gaps_ms.append((committed_at - transcript_at) * 1000)
                     await self._reconcile_ingested_tell(entry["event"])
         return inserted
 
@@ -6260,6 +7189,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         wire_digest = _send_wire_digest(strip_peer_delivery_envelope(str(wire_text or "")))
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            # A close in the proof window swept this attempt and told its
+            # sender; the send's own final row must not re-pend it (S3 S1).
+            swept = conn.execute(
+                "SELECT rowid AS receipt_rowid, * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                "AND receipt_id=? AND reason=? ORDER BY rowid DESC LIMIT 1",
+                (target, request, receipt, SWEPT_REASON)).fetchone()
+            if swept is not None:
+                if state == "landed":
+                    _log_late_proof_after_sweep(target, request)
+                return _send_receipt_row(swept, include_rowid=True)
             return _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state=state, optimistic_id=optimistic_id, wire_digest=wire_digest,
@@ -6357,13 +7296,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             birth = str(current["created_at"])
             if peers(conn, latest, birth) != 1:
                 return {"ready": False, "result": result}
-            events = conn.execute(
-                "SELECT * FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
-                "ORDER BY event_id DESC LIMIT ?", (target, birth, proof.HOT_ROW_LIMIT + 1)).fetchall()
-            if len(events) > proof.HOT_ROW_LIMIT:
-                return {"ready": False, "result": result}
+            # Count against the whole hot lifecycle before reading claim payloads.
+            # Keep the bound, payload selection and event sequence in one snapshot.
+            conn.execute("SAVEPOINT receipt_proof_snapshot")
+            try:
+                overflow = conn.execute(
+                    "SELECT 1 FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
+                    "LIMIT 1 OFFSET ?", (target, birth, proof.HOT_ROW_LIMIT)).fetchone()
+                if overflow is not None:
+                    return {"ready": False, "result": result}
+                events = conn.execute(
+                    "SELECT * FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
+                    "AND recorded_at>=? ORDER BY event_id DESC", (target, birth, claim)).fetchall()
+                event_sequence = sequence(conn)
+            finally:
+                conn.execute("RELEASE receipt_proof_snapshot")
+            # Preserve the original conversion for legacy values stored outside REAL affinity.
             hot = [{**dict(r), "proof_store": "hot"} for r in events if float(r["recorded_at"]) >= claim]
-            return {"ready": True, "result": result, "hot": hot, "sequence": sequence(conn),
+            return {"ready": True, "result": result, "hot": hot, "sequence": event_sequence,
                     "birth": birth, "claim": claim, "signature": proof.immutable_identity(latest),
                     "first": (rows[0]["receipt_rowid"], rows[0]["created_at"], rows[0]["receipt_id"])}
 
@@ -6416,6 +7366,81 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return _project_send_receipt_row(conn, row)
 
         return await self.submit(finish)
+
+    async def pending_send_receipt_counts(self, *, older_than_s: float = 60.0,
+                                          window_s: float = 3600.0) -> dict[str, int]:
+        """Hourly `send_pending` line: requests whose latest row, written in the
+        last window, is still pending after 60 s, split by whether the target
+        seat is still open (S2 PR 3). A row whose echo ingest bound
+        (`_input_proof.proof_event_id`) and that was never promoted is counted
+        on its own, outside the seat-alive alarm."""
+        import receipt_proof as proof
+
+        def stamp(at: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+        def _op(conn):
+            now = time.time()
+            marks = ",".join("?" for _ in proof.PENDING_DELIVERIES)
+            targets = conn.execute(
+                "SELECT r.to_stream_id, json_valid(r.meta_json) AND "
+                "json_extract(r.meta_json,'$._input_proof.proof_event_id') IS NOT NULL "
+                "FROM v2_send_receipts r JOIN (SELECT MAX(rowid) AS rid "
+                "FROM v2_send_receipts WHERE created_at>=? GROUP BY to_stream_id, request_id) x ON x.rid=r.rowid "
+                f"WHERE r.created_at<=? AND r.state='accepted' AND r.delivery IN ({marks}) AND NOT EXISTS ("
+                "SELECT 1 FROM v2_send_receipts l WHERE l.to_stream_id=r.to_stream_id "
+                "AND l.request_id=r.request_id AND l.state='landed')",
+                (stamp(now - window_s - older_than_s), stamp(now - older_than_s),
+                 *sorted(proof.PENDING_DELIVERIES))).fetchall()
+            open_ids = {f"{h}:{n}" for h, n in conn.execute(
+                "SELECT host, session_name FROM sessions WHERE status='open'")}
+            unbound = [target for target, bound in targets if not bound]
+            alive = sum(1 for target in unbound if target in open_ids)
+            return {"pending_over_60s_seat_alive": alive, "pending_over_60s_seat_gone": len(unbound) - alive,
+                    "bound_unpromoted_over_60s": len(targets) - len(unbound)}
+
+        return await self.read(_op)
+
+    async def promote_send_receipt_queued(self, to_stream_id: str, request_id: str) -> dict[str, Any] | None:
+        """A late Claude `enqueue` for a still-pending send: append one
+        evidence-only landed + provider_queued row (S2 PR 2). Never delivers.
+        Only a `[send:]` header names the receipt; a no-header enqueue promotes
+        nothing."""
+        import receipt_proof as proof
+
+        target = str(to_stream_id or "").strip()
+        request = str(request_id or "").strip()
+        if not target or not request:
+            return None
+
+        def _op(conn):
+            rows = history_query(conn,
+                "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
+                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
+                (target, request)).fetchall()
+            if not rows:
+                return None
+            latest = rows[-1]
+            if latest["reason"] == SWEPT_REASON:
+                _log_late_proof_after_sweep(target, request)
+            prior, conflict = proof.proved_pending_precedence(rows)
+            if (latest["state"] != "accepted" or latest["delivery"] not in proof.PENDING_DELIVERIES
+                    or latest["reason"] == "front_desk_held" or prior is not None or conflict
+                    or len({r["receipt_id"] for r in rows}) != 1):
+                return None
+            inserted = _insert_send_receipt_row(
+                conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
+                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+                display_text=latest["display_text"], content_kind=latest["content_kind"],
+                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
+                reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+                from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
+                actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+            row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
+                               (inserted["receipt_rowid"],)).fetchone()
+            return _project_send_receipt_row(conn, row)
+
+        return await self.submit(_op)
 
     async def claim_or_coalesce_send(
         self,
@@ -6845,6 +7870,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def append_session_event(
         self, stream_id: str, event: dict[str, Any], *, identity: str | None, limit: int,
+        mirror_fates: list[tuple[int, str] | None] | None = None,
     ) -> int | None:
         """Durably record one normalized transcript event; return its `event_id`
         (the durable per-daemon `daemon_seq`) iff it was newly inserted, else None
@@ -6858,7 +7884,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         index is the exactly-once floor B13 needs — a replay-from-start after a
         rediscovery re-appends nothing. v1's suppression_frontier / send-correlation
         machinery is NOT lifted (D3 removed in v2). The caller broadcasts
-        `chat.event` iff this returns True, so a duplicate never re-broadcasts."""
+        `chat.event` iff this returns True, so a duplicate never re-broadcasts.
+        It writes no assistant mirror, so a committed call reports a None fate."""
         if not stream_id or limit <= 0:
             return False
         event_json = json.dumps(event, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
@@ -6889,6 +7916,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
         event_id = await self.submit(transaction)
+        if mirror_fates is not None:
+            mirror_fates.append(None)
+        timing = request_timing.get()
+        if (event_id is not None and timing is not None
+                and timing.owner is not None and timing.owner is asyncio.current_task()):
+            timing.events_appended += 1
         await self._reconcile_ingested_tell(event)
         return event_id
 
@@ -6903,16 +7936,28 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
         def bind_send_occurrence(conn):
-            if not isinstance(wire, str):
-                return
             for payload, row in send_proofs(conn, target, wire):
                 if payload["delivery"].get("proof_event_id") is not None:
                     continue
                 proof = retained_proof(conn, payload)
                 if proof is None:
                     continue
+                # The echo can arrive after the send already landed (S2 PR 2
+                # proves a queued send from its enqueue first): bind the
+                # occurrence onto that landed row, never back to the anchor's
+                # pending state.
+                latest = history_query(conn,
+                    "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                    "ORDER BY rowid DESC LIMIT 1", (row["to_stream_id"], row["request_id"]),
+                    receipt_stream=row["to_stream_id"]).fetchone()
+                if latest is not None and latest["reason"] == SWEPT_REASON:
+                    _log_late_proof_after_sweep(row["to_stream_id"], row["request_id"])
+                    continue
+                if (latest is not None and latest["receipt_id"] == row["receipt_id"]
+                        and latest["state"] == "landed" and latest["submission_confirmed"]):
+                    row = latest
                 meta = json.loads(row["meta_json"])
-                meta["_input_proof"].update(proof)
+                meta.setdefault("_input_proof", {}).update(proof)
                 _insert_send_receipt_row(conn, to_stream_id=row["to_stream_id"], request_id=row["request_id"],
                     receipt_id=row["receipt_id"], state=row["state"], optimistic_id=row["optimistic_id"],
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
@@ -6921,7 +7966,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     attempts=row["attempts"], created_at=iso_now(), from_stream_id=row["from_stream_id"],
                     actor_stream_id=row["actor_stream_id"], actor_trusted=bool(row["actor_trusted"]),
                     meta_json=json.dumps(meta, separators=(",", ":")))
-        await self.submit(bind_send_occurrence)
+        if isinstance(wire, str):
+            await self.submit(bind_send_occurrence)
         raw = event.get("raw")
         tell_id = raw.get("tell_id") if event.get("kind") == "TELL" and isinstance(raw, dict) else None
         if (not isinstance(tell_id, str) or not tell_id) and event.get("kind") == "USER":
@@ -6938,14 +7984,49 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not isinstance(tell_id, str) or not tell_id:
             return
         prior = await self.get_tell_delivery(tell_id)
-        if (prior is not None and isinstance(prior.get("delivery"), dict)
-                and isinstance(prior.get("payload_digest"), str)
-                and prior["delivery"].get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES | {"delivered"}
-                and not (prior["delivery"].get("delivery_status") == "proof_unavailable"
-                         and prior["delivery"].get("submission_attempts") == 0)
-                and not prior["delivery"].get("notification_answer_generation")
+        if (prior is not None and self._late_proof_eligible(prior)
                 and prior["delivery"].get("to_stream_id") == event.get("stream_id")):
             await self.promote_tell_delivery(tell_id, prior["payload_digest"], reconcile=True)
+
+    def _late_proof_eligible(self, prior: dict[str, Any]) -> bool:
+        """A row the ordinary late-proof transition may retry; proof still decides."""
+        delivery = prior.get("delivery")
+        if (not isinstance(delivery, dict) or not isinstance(prior.get("payload_digest"), str)
+                or delivery.get("delivery_status") not in COMMITTED_PENDING_PROOF_STATUSES | {"delivered"}
+                or delivery.get("notification_answer_generation")):
+            return False
+        if delivery.get("delivery_status") == "proof_unavailable" and delivery.get("submission_attempts") == 0:
+            # A preparation is its own boot's live custody. Only one stamped by
+            # an earlier boot is abandoned; an unstamped row stays excluded.
+            boot = delivery.get("prepared_boot_id")
+            return isinstance(boot, str) and bool(boot) and boot != self.boot_id
+        return True
+
+    async def reconcile_prior_boot_tells(self) -> int:
+        """Once per boot: retry exact proof for preparations an earlier boot left.
+
+        Covers input the old process ingested before it died, which no later
+        ingest replays. Returns the number of rows promoted.
+        """
+        def candidates(conn):
+            return [(row[0], json.loads(row[1])) for row in conn.execute(
+                "SELECT tell_id, reply FROM v2_tell_deliveries WHERE CASE WHEN json_valid(reply) THEN "
+                "json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
+                "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
+                "AND json_extract(reply,'$.delivery.prepared_boot_id') IS NOT NULL END")]
+        started = time.monotonic()
+        rows = await self.submit(candidates)
+        promoted = 0
+        for tell_id, prior in rows:
+            try:
+                if self._late_proof_eligible(prior) and await self.promote_tell_delivery(
+                        tell_id, prior["payload_digest"], reconcile=True):
+                    promoted += 1
+            except Exception as exc:  # noqa: BLE001 - one bad row never blocks the rest
+                log.warning("prior-boot tell sweep skipped tell_id=%s: %s", tell_id, exc)
+        log.info("prior-boot tell sweep candidates=%d promoted=%d elapsed_ms=%.1f",
+                 len(rows), promoted, (time.monotonic() - started) * 1000)
+        return promoted
 
     async def tell_event_identity(
         self, stream_id: str, identity: str, event: dict[str, Any] | None = None,
@@ -7010,7 +8091,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     def _history_deliveries(self, conn, shared):
         """Called only on the Store thread, inside the reader's savepoint."""
-        return conn.delivery_lookup.get(conn, shared=shared)
+        deliveries = conn.delivery_lookup.get(conn, shared=shared)
+        deliveries.reuse.enable_dispatch()
+        deliveries.reuse.enable_exact_anchors()
+        return deliveries
 
     async def fetch_session_event_page(
         self,
@@ -7020,6 +8104,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         limit: int,
         generation: str | None = None,
         after_daemon_seq: int | None = None,
+        history: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch one newest-first cursor page, returned oldest-first.
 
@@ -7031,15 +8116,69 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         The connection keeps its delivery lookup across unrelated local writes.
         A caller's outer transaction always gets a private lookup instead.
+
+        The result is a ``SessionEventPage`` carrying the lifecycle this same
+        snapshot read. A zero-limit history read reads only that lifecycle.
         """
-        if not stream_id or limit <= 0:
+        read = self._session_event_page_reader(
+            stream_id, before_daemon_seq=before_daemon_seq, limit=limit,
+            generation=generation, after_daemon_seq=after_daemon_seq,
+        )
+        if read is None and not (history and limit <= 0):
             return []
+
+        def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            shared = not conn.in_transaction
+            conn.execute("SAVEPOINT session_history_snapshot")
+            try:
+                created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
+                newest_first = read(conn) if read is not None else None
+                if newest_first is None:
+                    return SessionEventPage(session_created_at=created_at,
+                                            session_generation=session_generation)
+                if conn.history_reader:
+                    from tell_proof import ProjectionDeliveries, ProjectionReuse
+                    version = conn.execute("PRAGMA main.data_version").fetchone()[0]
+                    if getattr(conn, "projection_version", None) != version:
+                        conn.projection_deliveries = ProjectionDeliveries()
+                        conn.projection_version = version
+                    deliveries = conn.projection_deliveries
+                    deliveries.reuse = deliveries.reuse or ProjectionReuse()
+                    deliveries.reuse.enable_dispatch()
+                    deliveries.reuse.enable_exact_anchors()
+                else:
+                    deliveries = self._history_deliveries(conn, shared)
+                try:
+                    return SessionEventPage(reversed(_project_session_events_conn(
+                        conn, newest_first, deliveries=deliveries)),
+                        session_created_at=created_at, session_generation=session_generation)
+                finally:
+                    deliveries.reuse = None
+            finally:
+                conn.execute("RELEASE session_history_snapshot")
+
+        if history:
+            snapshot.__qualname__ = store_call_diag.WIRE_HISTORY_PAGE
+            return await self.read_history(snapshot)
+        return await self.submit(snapshot)
+
+    def _session_event_page_reader(
+        self,
+        stream_id: str,
+        *,
+        before_daemon_seq: int | None,
+        limit: int,
+        generation: str | None,
+        after_daemon_seq: int | None,
+    ) -> Callable[[sqlite3.Connection], list[dict[str, Any]] | None] | None:
+        if not stream_id or limit <= 0:
+            return None
 
         host, separator, session_name = str(stream_id or "").partition(":")
         if not separator or not host or not session_name:
-            return []
+            return None
 
-        def _op(conn: sqlite3.Connection, shared: bool) -> list[dict[str, Any]]:
+        def read(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
             where = "t.stream_id = ? AND t.session_created_at = s.created_at"
             params: list[Any] = [host, session_name, stream_id]
             if generation is not None:
@@ -7050,7 +8189,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     (host, session_name, generation),
                 ).fetchone()
                 if proof is None:
-                    return []
+                    return None
                 where = "t.stream_id = ? AND t.session_created_at = ?"
                 params = [stream_id, proof[0]]
             if before_daemon_seq is not None:
@@ -7084,19 +8223,45 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     # value here as on its live broadcast (append_session_event).
                     event["daemon_seq"] = int(row["event_id"])
                     newest_first.append(event)
-            deliveries = self._history_deliveries(conn, shared)
-            try:
-                return list(reversed(_project_session_events_conn(
-                    conn, newest_first, deliveries=deliveries)))
-            finally:
-                deliveries.reuse = None
+            return newest_first
+
+        return read
+
+    async def fetch_session_event_tail_for_proof(
+        self, stream_id: str, *, after_daemon_seq: int, limit: int, generation: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read bounded proof rows in the current or requested lifecycle."""
+        from tell_proof import delivery_wire, input_origin
+
+        read = self._session_event_page_reader(
+            stream_id, before_daemon_seq=None, limit=limit, generation=generation,
+            after_daemon_seq=after_daemon_seq,
+        )
+        if read is None:
+            return []
 
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
+            deliveries = None
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
-                return _op(conn, shared)
+                events = []
+                for row in read(conn) or []:
+                    event = _strip_reserved_daemon_notice(row)
+                    if event.get("kind") == "TELL":
+                        # History uses the full wire for non-peer native TELLs.
+                        wire = delivery_wire(event)
+                        if wire != event.get("text"):
+                            if deliveries is None:
+                                deliveries = self._history_deliveries(conn, shared)
+                            origin = input_origin(conn, event, event["daemon_seq"], deliveries=deliveries)
+                            if origin["kind"] != "peer":
+                                event["text"] = wire
+                    events.append(event)
+                return list(reversed(events))
             finally:
+                if deliveries is not None:
+                    deliveries.reuse = None
                 conn.execute("RELEASE session_history_snapshot")
 
         return await self.submit(snapshot)
@@ -7161,7 +8326,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         def _op(conn: sqlite3.Connection, shared: bool) -> list[dict[str, Any]]:
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.*,
                        EXISTS (
                            SELECT 1 FROM session_event_tail t
@@ -7169,15 +8334,30 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                              AND t.session_created_at = s.created_at
                        ) AS _bootstrap_event_seen,
                        COALESCE((
-                           SELECT t.event_ts FROM session_event_tail t
-                           WHERE t.stream_id = s.host || ':' || s.session_name
-                             AND t.session_created_at = s.created_at
-                             AND julianday(t.event_ts) IS NOT NULL
-                           ORDER BY julianday(t.event_ts) DESC, t.event_id DESC
-                           LIMIT 1
+                           SELECT event_ts FROM (
+                               SELECT * FROM (
+                                   SELECT event_ts, event_id, {EVENT_ACTIVITY_RANK} AS rank
+                                   FROM session_event_tail
+                                   WHERE stream_id = s.host || ':' || s.session_name
+                                     AND session_created_at = s.created_at
+                                     AND {EVENT_ACTIVITY_RANK} >= 0
+                                   ORDER BY rank DESC, event_id DESC LIMIT 1
+                               )
+                               UNION ALL
+                               SELECT * FROM (
+                                   SELECT event_ts, event_id, julianday(event_ts) AS rank
+                                   FROM session_event_tail
+                                   WHERE stream_id = s.host || ':' || s.session_name
+                                     AND session_created_at = s.created_at
+                                     AND {EVENT_ACTIVITY_RANK} = -1
+                                     AND julianday(event_ts) IS NOT NULL
+                                   ORDER BY rank DESC, event_id DESC LIMIT 1
+                               )
+                           ) ORDER BY rank DESC, event_id DESC LIMIT 1
                        ), '') AS last_event_at
                 FROM sessions s
                 WHERE s.status = 'open'
+                ORDER BY s.rowid
                 """
             ).fetchall()
             result = [_session_row(conn, row) for row in rows]
@@ -7226,7 +8406,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def rebind_observer_pane(
         self, stream_id: str, *, generation: str, pane_pid: str,
-        pane_started_at: str, expected: dict[str, Any],
+        pane_started_at: str, expected: dict[str, Any], pane_birth: list | None = None,
     ) -> dict[str, Any] | None:
         """Retarget a PROVEN binding's stale pane PID/start to the in-place
         replacement process within the SAME generation, keeping every other
@@ -7256,9 +8436,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return None
             if not isinstance(binding.get("transcript"), dict):
                 return None
-            if binding.get("pane_pid") == pane_pid and canonical_start(binding.get("pane_started_at")) == pane_started_at:
+            if binding.get("pane_pid") == pane_pid and (binding.get("birth") == pane_birth
+                    if pane_birth is not None else canonical_start(binding.get("pane_started_at")) == pane_started_at):
                 return None
             updated = {**binding, "pane_pid": pane_pid, "pane_started_at": pane_started_at}
+            if pane_birth is not None:
+                updated["birth"] = pane_birth
             conn.execute("UPDATE sessions SET observer_binding=? WHERE host=? AND session_name=?",
                          (json.dumps(updated, separators=(",", ":")), host, name))
             conn.commit()
@@ -7372,14 +8555,93 @@ def _decode_tell_envelope(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return payload
 
 
-def _report_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _advisor_rule_principal(conn, binding_conn):
+    from store_assistant_binding import _seat_conn
+    from store_host_transfer import authority_state
+
+    try:
+        advisor = binding_conn(conn)
+    except ValueError:
+        return None
+    if advisor["state"] != "ready":
+        return None
+    stream, generation = advisor["stream_id"], advisor["generation"]
+    seat = _seat_conn(conn, stream)
+    if (seat is None or seat.get("closed_at") or seat.get("presumed_dead_at")
+            or authority_state(conn, stream, generation)):
+        return None
+    return advisor
+
+
+def _advisor_rule_accept_conn(conn, review, actor, binding_conn):
+    from _shared.advisor_rule import STAMP_FIELDS, valid_principals, valid_review
+    from sessions import VerbError
+
+    if not valid_review(review):
+        raise VerbError("advisor_rule_invalid", "invalid advisor rule report")
+    advisor = _advisor_rule_principal(conn, binding_conn)
+    if advisor is None or (advisor["stream_id"], advisor["generation"]) != actor:
+        raise VerbError("advisor_rule_advisor_unverified", "live retained advisor required")
+
+    tell_id = review["fd_event_id"]
+    row = conn.execute(
+        "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
+        (tell_id,),
+    ).fetchone()
+    envelope = _decode_tell_envelope(row) or {}
+    intent, reply, delivery = (envelope.get(key) for key in ("advisor_rule_intent", "reply", "delivery"))
+    event_error = VerbError("advisor_rule_event_unverified", "confirmed advisor-rule dispatch required")
+    if (not all(isinstance(part, dict) for part in (intent, reply, delivery))
+            or intent.keys() != STAMP_FIELDS | {"operator_message_id", "wire_sha256"}
+            or not valid_principals(intent) or intent["operator_message_id"] != review["operator_message_id"]):
+        raise event_error
+    for part in (reply, delivery):
+        if (part.get("tell_id") != tell_id or part.get("delivery_status") != "delivered"
+                or part.get("submission_confirmed") is not True
+                or part.get("to_stream_id") != intent["advisor_stream_id"]):
+            raise event_error
+    if (delivery.get("original_to_stream_id") != intent["advisor_stream_id"]
+            or delivery.get("route_hops") != [intent["advisor_stream_id"]]
+            or delivery.get("proof_generation") != intent["advisor_generation"]
+            or delivery.get("proof_state") != "proven"
+            or type(delivery.get("proof_event_id")) is not int
+            or type(delivery.get("proof_watermark")) is not int
+            or delivery["proof_event_id"] <= delivery["proof_watermark"]
+            or delivery.get("sender_kind") != "peer" or delivery.get("sender_verified") is not True
+            or (delivery.get("from_stream_id"), delivery.get("sender_generation"))
+               != (intent["fd_stream_id"], intent["fd_generation"])
+            or not envelope.get("payload_digest") or delivery.get("request_payload_hash") != envelope["payload_digest"]):
+        raise event_error
+    wire = delivery.get("text")
+    if not isinstance(wire, str):
+        raise event_error
+    header, separator, body = wire.partition("\n")
+    if (not separator or not body or header != f"[from {intent['fd_stream_id']}] [tell:{tell_id}]"
+            or hashlib.sha256(wire.encode("utf-8")).hexdigest() != intent["wire_sha256"]
+            or hashlib.sha256(body.encode("utf-8")).hexdigest() != intent["operator_text_sha256"]):
+        raise event_error
+    if (intent["advisor_stream_id"], intent["advisor_generation"]) != actor:
+        raise VerbError("advisor_rule_advisor_unverified", "dispatch belongs to another advisor generation")
+    return {**review, **{key: intent[key] for key in STAMP_FIELDS}}
+
+
+def _report_row(row: sqlite3.Row | None, *, include_advisor_rule: bool = False) -> dict[str, Any] | None:
     if row is None:
         return None
     out = dict(row)
     out.pop("exchange_json", None)
+    raw_accept = out.pop("advisor_rule_accept", None)
     for col in REPORT_JSON_COLUMNS:
         raw = out.get(col)
         out[col] = json.loads(raw) if isinstance(raw, str) and raw else None
+    if include_advisor_rule and raw_accept is not None:
+        from _shared.advisor_rule import valid_accept
+        try:
+            stamp = json.loads(raw_accept)
+        except (TypeError, ValueError):
+            stamp = None
+        if valid_accept(stamp, out):
+            out["advisor_rule_accept"] = stamp
     return out
 
 

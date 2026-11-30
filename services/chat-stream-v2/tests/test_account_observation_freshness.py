@@ -10,6 +10,7 @@ import uuid
 
 import pytest
 
+from _shared.tmux_belt import belt, carry_belt
 import provider_account_native as native
 import provider_account_host as host_module
 from provider_account_host import NativeHost
@@ -17,6 +18,7 @@ from provider_accounts import AccountError
 from account_executor import AccountExecutor
 from account_runtime import AccountRuntime
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import binding, observation, policy, NOW
 
@@ -113,7 +115,7 @@ def test_actual_stale_observer_preserves_existing_daemon_health(tmp_path,monkeyp
     f=fixture_native(tmp_path,monkeypatch)
     async def journey():
         store=Store(':memory:');store.start()
-        runtime=AccountRuntime(store,Sessions(store),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store),policy=policy(),clock=lambda:NOW)
         async def execute(account,action,*args):
             try: f.observe(f.account,collect_usage=lambda *_:None,run=f.run)
             except AccountError as exc:return {'outcome':str(exc)}
@@ -164,16 +166,23 @@ def test_host_alarm_observe_180_others_unchanged(tmp_path,monkeypatch):
 
 def test_usage_timeout_reaps_owned_tmux_via_adapter_finally(tmp_path,monkeypatch):
     f=fixture_native(tmp_path,monkeypatch);socket='rotation-fake-'+uuid.uuid4().hex;done=tmp_path/'cleaned'
-    script=tmp_path/'fake_usage.py';script.write_text('import subprocess,time,pathlib\n'+
-        'subprocess.run(["tmux","-L",'+repr(socket)+',"new-session","-d","-s","probe","sleep 60"],check=True)\n'+
-        'try:time.sleep(30)\nfinally:\n subprocess.run(["tmux","-L",'+repr(socket)+',"kill-server"])\n pathlib.Path('+repr(str(done))+').write_text("cleaned")\n')
+    script=tmp_path/'fake_usage.py'
+    script.write_text(f"""import pathlib, subprocess, time
+try:
+    subprocess.run(["tmux", "-L", {socket!r}, "new-session", "-d", "-s", "probe", "sleep 60"], check=True)
+    time.sleep(30)
+finally:
+    subprocess.run(["tmux", "-L", {socket!r}, "kill-server"])
+    pathlib.Path({str(done)!r}).write_text("cleaned")
+""")
     f.host.config['claude_usage_command']=[sys.executable,str(script)]
     def timeout_run(argv,**kwargs):
         assert kwargs.pop('timeout')==70
+        assert belt() and kwargs['env']['TMUX_TMPDIR']==belt(),'usage child left the tmux belt'
         return native.native_run(argv,timeout=1,**kwargs)
     f.host.run=timeout_run
     try:
-        with pytest.raises(AccountError):NativeHost._claude_usage(f.host,f.account,{'PATH':__import__('os').environ['PATH']})
+        with pytest.raises(AccountError):NativeHost._claude_usage(f.host,f.account,carry_belt({'PATH':__import__('os').environ['PATH']}))
         assert done.exists(),'adapter finally was bypassed by unconditional SIGKILL'
         assert subprocess.run(['tmux','-L',socket,'has-session'],capture_output=True).returncode!=0
     finally:subprocess.run(['tmux','-L',socket,'kill-server'],capture_output=True)
@@ -240,7 +249,7 @@ def test_daemon_timeout_never_becomes_identity_failure():
 
 def test_existing_host_slot_serializes_cells_other_host_progresses_after_caller_timeout():
     async def journey():
-        store=Store(':memory:');store.start();runtime=AccountRuntime(store,Sessions(store),policy=policy(),clock=lambda:NOW)
+        store=Store(':memory:');store.start();runtime=AccountRuntime(store,assemble_sessions(store),policy=policy(),clock=lambda:NOW)
         first=binding();peer=binding('spare');other=binding(host='host-b');entered=asyncio.Event();release=asyncio.Event();seen=[]
         async def execute(account,*_):
             seen.append(account.key)
