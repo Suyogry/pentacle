@@ -226,8 +226,7 @@ def test_admitted_input_holds_the_home_reader_so_maintenance_waits(tmp_path, mon
     """Maintenance begin's home writer arrives while an admitted input holds
     the reader, and waits behind it until that physical action ends."""
     from provider_accounts import Binding
-    from test_loopback_privileged_rpc import rpc
-    from test_provider_cli_maintenance import ready_daemon
+    from test_provider_cli_maintenance import ready_daemon, rpc
 
     async def go():
         async with ready_daemon(tmp_path, monkeypatch, serving_seat=True) as (daemon, store, runtime, host, selected, row, request):
@@ -264,8 +263,7 @@ def test_maintenance_begun_after_preparation_refuses_at_the_locked_recheck(tmp_p
     """Input paused after a successful preparation read, maintenance begins and
     completes, then the locked recheck refuses before the physical action."""
     from provider_accounts import AccountError
-    from test_loopback_privileged_rpc import rpc
-    from test_provider_cli_maintenance import ready_daemon
+    from test_provider_cli_maintenance import ready_daemon, rpc
 
     async def go():
         async with ready_daemon(tmp_path, monkeypatch, serving_seat=True) as (daemon, store, runtime, host, selected, row, request):

@@ -327,7 +327,9 @@ jobs:
   daemon:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    needs: [daemon-unit]
+    # Smoke and unit tiers are independent after the wire contract passes.
+    # The final checks job still requires both, including every unit shard.
+    needs: [daemon-contract]
     steps:
     - uses: actions/checkout@v4
       with:

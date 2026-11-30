@@ -13,6 +13,7 @@ from sessions import Sessions
 from main import assemble_sessions
 from store import Store
 from test_connection_logging import connected, daemon, signed_hello  # noqa: F401
+from _shared.operator_auth import OperatorCredentialRegistry
 from test_session_summary_preview import CREATED, event as preview_event, registry
 from test_store_wire_history import BIRTH, GEN, HOST, TARGET, authenticate, dispatch, event, events, open_history
 
@@ -115,13 +116,16 @@ def test_summary_source_wire_list_snapshot_inventory_and_restart(tmp_path):
                                                      limit=500)
                 await sessions.refresh()
                 server = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture")
+                server.operator_credential_registry = OperatorCredentialRegistry(tmp_path / "operators.json")
                 server.inventory_ready.set()
                 port = await server.bind()
                 emitter = InventoryEmitter(sessions, server.broadcast, min_interval_s=0)
                 for events_mode in ("summary", "full"):
                     async with websockets.connect(f"ws://127.0.0.1:{port}") as socket:
-                        await socket.send(json.dumps({"type": "hello", "client": "summary-source-test",
-                            "subscribe": {"all": True, "include_subagents": True, "events_mode": events_mode}}))
+                        welcome = await receive(socket, "welcome")
+                        _, hello = signed_hello(server, welcome)
+                        hello["subscribe"] = {"all": True, "include_subagents": True, "events_mode": events_mode}
+                        await socket.send(json.dumps(hello))
                         snapshot = await receive(socket, "snapshot")
                         assert snapshot["capabilities"]["summary_source_event"] is True
                         assert snapshot["capabilities"]["history_session_generation"] is True

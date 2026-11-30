@@ -7,7 +7,11 @@ import json
 import logging
 
 from server import COALESCIBLE_BROADCAST_FRAME_TYPES, _conn_bucket, _encode_frame
-from test_slow_consumer_logging import _connection, _events, _until
+from test_slow_consumer_logging import _connection as _raw_connection, _events, _until
+from test_connection_logging import signed_hello
+from _shared.operator_auth import OperatorCredentialRegistry
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 EARLY = {"session.inventory", "working.state", "hosts.stats", "work_lanes.inventory"}
 
@@ -117,6 +121,30 @@ from inventory import InventoryEmitter
 from server import Server
 from main import assemble_server
 from test_slow_consumer_logging import DiagnosticPeer
+
+
+@asynccontextmanager
+async def _connection(**options):
+    # Exercise fan-out as a verified client. Direct dispatch leaves the scripted
+    # writer's welcome/held-frame counters unchanged; authentication is real.
+    with TemporaryDirectory(prefix="coalescing-auth-") as root:
+        async with _raw_connection(**options) as connection:
+            daemon, peer, _queue, _handler = connection
+            previous = daemon.operator_credential_registry
+            owns_registry = not hasattr(daemon, "_coalescing_fixture_registry")
+            if owns_registry:
+                daemon._coalescing_fixture_registry = OperatorCredentialRegistry(Path(root) / "operators.json")
+            daemon.operator_credential_registry = daemon._coalescing_fixture_registry
+            try:
+                _, hello = signed_hello(daemon, json.loads(peer.sent[0]))
+                reply = await daemon._dispatch(json.dumps(hello), websocket=peer)
+                assert reply[0]["type"] == "ready", reply
+                assert daemon._operator_authenticated(peer)
+                yield connection
+            finally:
+                if owns_registry:
+                    daemon.operator_credential_registry = previous
+                    del daemon._coalescing_fixture_registry
 
 
 def _state_frame(family, version, stream="fixture:s0"):

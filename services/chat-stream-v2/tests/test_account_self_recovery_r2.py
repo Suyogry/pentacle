@@ -955,10 +955,10 @@ def test_service_authenticated_front_desk_tell_marks_and_resubmission_lands_once
     async def run():
         async with _AccountDesk(tmp_path / "desk.db") as h:
             revision = (await _health(h.runtime, h.account))[1]
-            # A bare loopback bootstrap reaches the route but supplies no recovery authority.
+            # Bare loopback has no authority to reach the recovery route.
             loopback = await dispatch(h.server, SocketPeer(), {"type": "tell", "request_id": "bare",
                 "tell_id": "bare", "to_stream_id": OPS, "text": "bare loopback"})
-            assert loopback.get("error_code") == "account_unavailable", loopback
+            assert loopback.get("error_code") == "authentication_required", loopback
             assert h.runtime._self_recovery_marks == {}
             peer = Peer()
             await authenticate(h.server, peer)

@@ -25,6 +25,7 @@ from test_broadcast_failure_close import _subscriber, _until_sentinel
 from test_codex_event_tail_restart import _SESSION_META
 from test_event_push import _Alerts, _push
 from test_work_lanes import Env
+from _shared.operator_auth import OperatorCredentialRegistry
 
 TEXTS = [f"Batch row {i}." for i in range(3)]
 
@@ -59,7 +60,7 @@ async def _commit(site, h, broadcast):
     return "Mirrored final."
 
 
-async def _run(site, *, fail=True):
+async def _run(site, tmp_path, *, fail=True):
     store = Store(file_db()); store.start()
     root = await store.open_session("fixture-root", "visible", provider="claude", pane_pid="4242", visibility="hidden")
     dispatch = lambda _route: asyncio.sleep(0, {"delivery": "landed"})  # noqa: E731
@@ -67,6 +68,7 @@ async def _run(site, *, fail=True):
     composite = AssistantComposite(store, config=config, dispatch=dispatch)
     sessions, facts = assemble_sessions(store, local_host="fixture-chat"), []
     daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
+    daemon.operator_credential_registry = OperatorCredentialRegistry(tmp_path / "operators.json")
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     async def failing(frame):
@@ -96,15 +98,15 @@ async def _run(site, *, fail=True):
 
 
 @pytest.mark.parametrize("site", ["assistant_input", "work_lane", "unanswered", "assistant_mirror", "ingest"])
-def test_failed_composite_broadcast_after_commit_closes_composite_subscriber(site):
-    text, (rows, code), refetch, facts = asyncio.run(_run(site))
+def test_failed_composite_broadcast_after_commit_closes_composite_subscriber(site, tmp_path):
+    text, (rows, code), refetch, facts = asyncio.run(_run(site, tmp_path))
     assert code == 1011 and not any(text in str(r.get("text")) for r in rows), f"kept open without the row: {rows=} {code=}"
     assert any(text in str(e.get("text")) for e in refetch["events"]), refetch
     assert facts and facts[0].stage == site and {f.code for f in facts} == {"broadcast_failed"}
 
 
-def test_normal_composite_broadcast_closes_nothing():
-    text, (rows, code), _, facts = asyncio.run(_run("assistant_mirror", fail=False))
+def test_normal_composite_broadcast_closes_nothing(tmp_path):
+    text, (rows, code), _, facts = asyncio.run(_run("assistant_mirror", tmp_path, fail=False))
     assert code is None and facts == [] and {r["stream_id"] for r in rows} == {ASSISTANT}
     assert any(text in str(r.get("text")) for r in rows)
 
@@ -132,6 +134,7 @@ async def _batch(site, tmp_path, *, fail="mirror"):
                                    dispatch=lambda _route: asyncio.sleep(0, {"delivery": "landed"}))
     sessions, facts = assemble_sessions(store, local_host="fixture-chat"), []
     daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
+    daemon.operator_credential_registry = OperatorCredentialRegistry(tmp_path / "operators.json")
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     lookups, lookup, parked = [], store.assistant_mirror_event_for_source, asyncio.Event()

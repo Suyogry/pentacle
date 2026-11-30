@@ -21,6 +21,8 @@ from store import Store
 from test_codex_event_tail_restart import _write_rollout
 from test_event_push import _Alerts, _ev, _push
 from test_send_image import FakeBlobStore, FakeTmux, _att
+from test_connection_logging import signed_hello
+from _shared.operator_auth import OperatorCredentialRegistry
 
 async def _commit(site, store, sessions, broadcast, tmp_path):
     if site in ("ingest", "event_push"):
@@ -64,9 +66,11 @@ async def _until_sentinel(ws):
 
 async def _subscriber(daemon, **subscribe):
     ws = await connect(f"ws://127.0.0.1:{daemon.port}")
-    assert json.loads(await ws.recv())["type"] == "welcome"
-    await ws.send(json.dumps({"type": "hello", "client": "pentacle", "subscribe": {
-        "snapshot": False, "include_subagents": True, "events_mode": "full", **subscribe}}))
+    welcome = json.loads(await ws.recv())
+    assert welcome["type"] == "welcome"
+    _, hello = signed_hello(daemon, welcome)
+    hello["subscribe"] = {"snapshot": False, "include_subagents": True, "events_mode": "full", **subscribe}
+    await ws.send(json.dumps(hello))
     assert json.loads(await ws.recv())["type"] == "ready"
     return ws
 
@@ -75,6 +79,7 @@ async def _run(site, tmp_path, *, fail=True, clock=None):
     store = Store(":memory:"); store.start()
     sessions, facts = assemble_sessions(store, local_host="h"), []
     daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="h")
+    daemon.operator_credential_registry = OperatorCredentialRegistry(tmp_path / "operators.json")
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     async def failing(frame):
         if frame.get("type") == "chat.event":
@@ -95,10 +100,13 @@ async def _run(site, tmp_path, *, fail=True, clock=None):
         await daemon.broadcast(sentinel)
         seen = [await _until_sentinel(ws) for ws in (subscriber, unrelated)]
         seen += [kept, await _until_sentinel(later)] if clock else []
-        async with connect(f"ws://127.0.0.1:{daemon.port}") as ws:
+        ws = await _subscriber(daemon)
+        try:
             await ws.send(json.dumps({"type": "request_stream_events", "stream_id": stream_id, "request_id": "r"}))
             async with asyncio.timeout(5):
                 while (frame := json.loads(await ws.recv())).get("request_id") != "r": pass
+        finally:
+            await ws.close()
         return stream_id, seen, frame, facts
     finally:
         await daemon.close()

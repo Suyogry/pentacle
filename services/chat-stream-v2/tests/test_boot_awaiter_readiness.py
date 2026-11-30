@@ -11,6 +11,7 @@ import pytest
 from websockets.sync.client import connect
 
 from _shared.tmux_belt import carry_belt
+from _shared.operator_client import operator_hello
 
 
 @pytest.mark.parametrize("sweep", ["held", "real"])
@@ -23,7 +24,10 @@ root = Path(sys.argv[1])
 main._spec_catalog = lambda _sessions: None
 registry_init = server.operator_auth.OperatorCredentialRegistry.__init__
 server.operator_auth.OperatorCredentialRegistry.__init__ = lambda self, path=None: registry_init(self, root/'registry.json')
-server.operator_auth.OperatorCredentialRegistry().initialize()
+_, envelope = server.operator_auth.OperatorCredentialRegistry().issue('pentacle')
+token = root/'operator.token'
+token.write_text(envelope)
+token.chmod(0o600)
 admin_init = local_admin.initialize
 local_admin.initialize = lambda: admin_init(root/'admin.token')
 real_sweep = ledger.Ledger.sweep_awaited_unreported
@@ -86,7 +90,10 @@ raise SystemExit(main.main(args + ['--disable-'+flag for flag in flags]))
             port = int(line.rsplit(':', 1)[1])
             with connect(f'ws://127.0.0.1:{port}', open_timeout=5) as peer:
                 # The timeout only catches a boot stuck behind the held sweep.
-                assert json.loads(peer.recv(timeout=15))['type'] == 'welcome', (tmp_path/'stderr').read_text()
+                welcome = json.loads(peer.recv(timeout=15))
+                assert welcome['type'] == 'welcome', (tmp_path/'stderr').read_text()
+                peer.send(json.dumps(operator_hello(welcome, token_path=tmp_path/'operator.token')))
+                assert json.loads(peer.recv(timeout=15))['type'] == 'ready'
                 peer.send(json.dumps({'type': 'list_sessions', 'request_id': 'first'}))
                 while True:
                     reply = json.loads(peer.recv(timeout=15))

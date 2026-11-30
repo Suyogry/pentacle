@@ -101,3 +101,18 @@ macOS loopback-alias prerequisite; independent prerequisite QA accepted this
 split equivalent. Next: finish/classify all gates, freeze evidence, independent
 final QA, remote recheck, fast-forward and normal push with continuity readback.
 Main and running services remain unchanged.
+
+## Finite failure classification
+
+The full hosted unit run exposed inherited anonymous-client fixture failures,
+plus newly imported fixtures requiring scratch authentication/staging. Repair
+the new fixtures with real credentials, preserving the production assertions.
+Independent prerequisite QA accepts fresh candidate/baseline comparison: every
+residual shared failure must reproduce on untouched `0578f306` with the same
+interpreter/dependencies and failing predicate. Cache node IDs are leads only.
+Complete all six final hosted shards, the independent supported smoke target,
+the full browser gate and complete changed fixture files. Require no unexplained
+candidate-only failures, new timeouts, collection or cleanup errors. Preserve
+case collection and quarantine scope. Retain red CI honestly for inherited
+failures; this path does not claim a green full suite or full certification.
+No broad fixture rewrite or production-authentication relaxation is in scope.

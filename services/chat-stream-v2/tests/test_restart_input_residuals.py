@@ -48,6 +48,13 @@ class FakePane:
         path = self.root / "pane.json"
         return json.loads(path.read_text()) if path.exists() else {"alive": False, "pastes": [], "enters": 0, "kills": 0, "creates": 0, "nonce": ""}
 
+    async def stage_text(self, path, data):
+        # Model credential staging separately from the physical provider input.
+        assert path and data
+        staged = self.root / "staged-private-token"
+        staged.write_bytes(data.encode() if isinstance(data, str) else data)
+        staged.chmod(0o600)
+
     async def new_session(self, name, command, cwd=None, env=None):
         state = self.state()
         state.update(alive=True, nonce=env["PENTACLE_SPAWN_NONCE"], creates=state["creates"] + 1)
