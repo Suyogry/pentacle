@@ -346,11 +346,13 @@ def test_loopback_lifecycle_reconnect_and_normal_close(tmp_path, caplog, code):
     async def run():
         ids = []
         async with _daemon(tmp_path, caplog) as server:
+            _, envelope = server.operator_credential_registry.issue("pentacle")
             for _ in range(2):
                 start = len(_records(caplog))
                 async with _connection(server) as wire:
                     assert not [r for r in _records(caplog)[start:] if r["event"] == "auth_ok"]
-                    frames = await wire.hello(subscribe={"snapshot": False, "mode": "rpc"}, build_sha="abcdef123")
+                    frames = await wire.hello(envelope=envelope,
+                        subscribe={"snapshot": False, "mode": "rpc"}, build_sha="abcdef123")
                     assert frames == [{"type": "ready", "snapshot": False, "hostedDashboardPolicy": None, "events_mode": "full"}]
                     assert (await wire.rpc("ping"))["type"] == "pong"
                     await wire.ws.close(code=code)
@@ -362,9 +364,9 @@ def test_loopback_lifecycle_reconnect_and_normal_close(tmp_path, caplog, code):
                 assert [e["event"] for e in events] == ["connect", "auth_ok", "close"]
                 assert events[0]["age_ms"] == 0
                 assert events[0]["client_kind"] == "unknown" and events[0]["app_build"] is None
-                assert events[1]["auth_method"] == "loopback"
+                assert events[1]["auth_method"] == "operator_v2"
                 assert events[1]["client_kind"] == "desktop"
-                assert events[1]["client_metadata_source"] == "hello_claim"
+                assert events[1]["client_metadata_source"] == "verified_credential"
                 assert events[1]["app_build"] == "abcdef123"
                 assert closed["transport"] == "loopback" and closed["tls"] is False
                 assert closed["initiator"] == "peer" and closed["termination"] == "handshake"

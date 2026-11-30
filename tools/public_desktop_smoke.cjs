@@ -55,7 +55,11 @@ app.whenReady().then(async () => {
     await execute(`window.focusStreamId(${JSON.stringify(spawned.streamId)})`);
     await execute(`document.querySelector('[data-slot="${spawned.slot}"][data-mode="chat"]').click()`);
     await until(async () => (await execute('document.body.innerText')).includes('Public fixture assistant: ' + marker), 'restored chat');
-    fs.writeFileSync(path.join(root, 'desktop.png'), (await win.webContents.capturePage()).toPNG());
+    // Keep the compositor awake for this owned capture after the reload.
+    // DOM readiness alone does not establish a capturable rendered frame.
+    const screenshot = await win.webContents.capturePage(undefined, { stayAwake: true });
+    if (screenshot.isEmpty()) throw new Error('Desktop capture returned an empty image');
+    fs.writeFileSync(path.join(root, 'desktop.png'), screenshot.toPNG());
     process.kill(Number(process.env.PENTACLE_SMOKE_PID), 'SIGTERM');
     for (let i = 0; i < 100; i++) {
       if (!(await execute('window.cc.getChatStreamState()')).connected) break;
