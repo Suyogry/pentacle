@@ -406,7 +406,10 @@ def test_real_authentication_matrix(tmp_path, caplog, monkeypatch, identity):
             async with _connection(server) as wire:
                 assert not [r for r in _records(caplog) if r["event"].startswith("auth_")]
                 frames = await wire.hello(envelope=envelope, app_build="1.2.3+7", **fields)
-                if identity == "scoped":
+                if identity == "anonymous":
+                    assert frames == [{"type": "hello.error", "error_code": "authentication_required"}]
+                    assert (await wire.rpc("list_sessions"))["error_code"] == "authentication_required"
+                elif identity == "scoped":
                     assert [f["type"] for f in frames] == ["hello", "snapshot"]
                     assert frames[-1]["sessions"] == [] and frames[-1]["hosts"] == {}
                 else:
@@ -421,6 +424,11 @@ def test_real_authentication_matrix(tmp_path, caplog, monkeypatch, identity):
                         assert reply["type"] == "pong"
             records, closed = _lifecycle(caplog)
             auth = [r for r in records if r["event"].startswith("auth_")]
+            if identity == "anonymous":
+                assert len(auth) == 1 and auth[0]["event"] == "auth_fail"
+                assert auth[0]["reason"] == "authentication_required"
+                assert closed["auth_state"] == "failed"
+                return
             assert len(auth) == 1 and auth[0]["event"] == "auth_ok"
             assert auth[0]["auth_method"] == expected_method and auth[0]["auth_stage"] == "hello"
             assert auth[0]["client_kind"] == expected_kind and auth[0]["stream_id"] == expected_stream
@@ -647,6 +655,7 @@ def test_wire_accounting_capability_filter_summary_and_delivered_dedup(tmp_path,
                 wires = [full, summary]
                 for wire, capable, mode in ((full, True, "full"), (summary, False, "summary")):
                     frames = await wire.hello(
+                        envelope=server.operator_credential_registry.issue("pentacle")[1],
                         capabilities={"work_lanes_v1": capable},
                         subscribe={"snapshot": False, "events_mode": mode, "exclude_event_types": ["hosts.stats"]},
                     )
@@ -708,7 +717,7 @@ def test_bootstrap_counts_snapshot_once_and_no_auth_on_bad_json(tmp_path, caplog
                 await wire.send("{private-malformed-body")
                 assert (await wire.recv()) == {"type": "protocol.error", "error_code": "bad_json"}
                 assert not [r for r in _records(caplog) if r["event"].startswith("auth_")]
-                frames = await wire.hello()
+                frames = await wire.hello(envelope=server.operator_credential_registry.issue("pentacle")[1])
                 assert [f["type"] for f in frames] == ["hello", "snapshot"]
                 assert (await wire.rpc("ping"))["type"] == "pong"
             _, closed = _lifecycle(caplog)
@@ -720,8 +729,9 @@ def test_bootstrap_counts_snapshot_once_and_no_auth_on_bad_json(tmp_path, caplog
     asyncio.run(run())
 
 
-async def _subscribe(wire):
-    frames = await wire.hello(subscribe={"snapshot": False, "exclude_event_types": ["hosts.stats"]})
+async def _subscribe(wire, server):
+    frames = await wire.hello(envelope=server.operator_credential_registry.issue("pentacle")[1],
+        subscribe={"snapshot": False, "exclude_event_types": ["hosts.stats"]})
     assert frames == [{"type": "ready", "snapshot": False, "hostedDashboardPolicy": None, "events_mode": "full"}]
 
 
@@ -734,7 +744,7 @@ def test_actual_stalled_send_pressure_recovery_and_coalescing(tmp_path, caplog, 
     async def run():
         async with _daemon(tmp_path, caplog) as server:
             async with _connection(server) as wire:
-                await _subscribe(wire)
+                await _subscribe(wire, server)
                 peer = wire.peer
                 assert server._client_send_queues[peer].maxsize == CLIENT_SEND_QUEUE_MAX == 256
                 peer.pause_writing()
@@ -799,8 +809,8 @@ def test_stalled_reader_overflow_isolated_from_healthy_reader(tmp_path, caplog):
     async def run():
         async with _daemon(tmp_path, caplog) as server:
             async with _connection(server) as healthy, _connection(server) as stalled:
-                await _subscribe(healthy)
-                await _subscribe(stalled)
+                await _subscribe(healthy, server)
+                await _subscribe(stalled, server)
                 peer = stalled.peer
                 peer.pause_writing()
                 count = 270
@@ -876,6 +886,8 @@ def test_socket_privacy_captures_all_loggers_not_only_diagnostics(tmp_path, capl
                 sentinels["proof"] = operator_auth.make_proof(identity["proof_key"], sentinels["nonce"], cid, "pentacle-mobile")
                 def broken_sessions():
                     raise RuntimeError(sentinels["contents"] + sentinels["path"])
+                assert (await wire.hello(envelope=server.operator_credential_registry.issue("pentacle")[1],
+                    subscribe={"snapshot": False, "mode": "rpc"}))[-1]["type"] == "ready"
                 monkeypatch.setattr(server.sessions, "list_open", broken_sessions)
                 assert (await wire.rpc("list_sessions", request_id=sentinels["request"]))["error_code"] == "internal_error"
                 frames = await wire.hello(
@@ -898,7 +910,9 @@ def test_socket_privacy_captures_all_loggers_not_only_diagnostics(tmp_path, capl
             for name, value in sentinels.items():
                 assert value not in all_output, f"{name} escaped into captured logger output"
             records, closed = _lifecycle(caplog)
-            assert closed["client_name"] == closed["client_kind"] == "unknown"
+            # A rejected forged hello must retain only the previously verified
+            # identity, never the private client name in that rejected frame.
+            assert closed["client_name"] == "pentacle" and closed["client_kind"] == "desktop"
             assert closed["app_build"] is None and closed["stream_id"] is None
             assert closed["close_reason"] == "redacted"
             assert not [r for r in records if r["event"] == "force_close"]

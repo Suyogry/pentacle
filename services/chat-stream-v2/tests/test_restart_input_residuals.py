@@ -498,18 +498,26 @@ async def daemon_null_claim(root, host):
 @pytest.mark.timeout(60)
 def test_private_daemon_null_intent_is_interruption(tmp_path):
     from tests.soak import restart_matrix as rm
+    from _shared.operator_auth import OperatorCredentialRegistry
     with rm.cell_env(tmp_path / "env", tmp_path / "evidence") as cell:
         child = subprocess.run([sys.executable, __file__, "--daemon-null", str(cell.root), rm.LOCAL_HOST],
                                capture_output=True, text=True, timeout=20)
         assert child.returncode == -signal.SIGKILL, child.stderr
         before = cell.reservations("null-seat")
         assert before[0]["payload"] is None
+        directory = cell.daemon.home / ".config" / "pentacle-stream"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _, envelope = OperatorCredentialRegistry(directory / "operator-credentials.json").issue("pentacle")
+        token_path = directory / "null-intent-fixture.token"
+        fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as token:
+            token.write(envelope)
         cell.daemon.extra_env["PENTACLE_FORCE_LIVE_DAEMON"] = "1"
         cell.daemon.start()
         # await_spawn waits for boot reconciliation, including reservation release.
         settled = rm.rpc(cell.daemon.url, {
             "type": "await_spawn", "spawn_request_id": before[0]["request_id"],
-        })
+        }, token_path=token_path)
         assert (settled["type"], settled.get("state")) == ("await_spawn.error", "failed"), settled
         outcome = cell.outcomes("null-seat")[0]
         write(tmp_path / "evidence/result.json", {"before": before, "outcome": outcome})

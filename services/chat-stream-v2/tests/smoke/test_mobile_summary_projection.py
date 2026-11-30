@@ -39,6 +39,10 @@ async def _subscribe(socket, registry, kind, mode, verified):
             ),
         }
     await socket.send(json.dumps(hello))
+    if not verified:
+        frame = json.loads(await asyncio.wait_for(socket.recv(), 5))
+        assert frame == {"type": "hello.error", "error_code": "authentication_required"}
+        return None
     return await _receive(socket, "snapshot")
 
 
@@ -91,14 +95,25 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
             port = await daemon.bind()
             async with AsyncExitStack() as stack:
                 sockets = {}
+                refused = []
                 for label, subscription in subscriptions.items():
                     socket = await stack.enter_async_context(
                         connect(f"ws://127.0.0.1:{port}", compression=None, proxy=None),
                     )
-                    sockets[label] = socket
-                    frames[label] = {"snapshot": await _subscribe(socket, registry, *subscription)}
+                    snapshot = await _subscribe(socket, registry, *subscription)
+                    if snapshot is None:
+                        refused.append(socket)
+                    else:
+                        sockets[label] = socket
+                        frames[label] = {"snapshot": snapshot}
                 await daemon.broadcast(inventory)
                 await daemon.broadcast(working)
+                for socket in refused:
+                    # The benign ping is a barrier: no inventory or activity
+                    # frame may precede it on an unauthenticated connection.
+                    await socket.send(json.dumps({"type": "ping", "request_id": "anonymous-barrier"}))
+                    barrier = json.loads(await asyncio.wait_for(socket.recv(), 5))
+                    assert barrier["type"] == "pong" and barrier["request_id"] == "anonymous-barrier"
                 for label, socket in sockets.items():
                     frames[label]["session.inventory"] = await _receive(socket, "session.inventory")
                     frames[label]["working.state"] = await _receive(socket, "working.state")
@@ -109,7 +124,10 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         # session row and both working-state entries against the fixture.
         snapshot = json.loads(frames["desktop"]["snapshot"])
         assert snapshot["capabilities"]["summary_source_event"] is True
-        for label, (_, mode, _) in subscriptions.items():
+        for label, (_, mode, verified) in subscriptions.items():
+            if not verified:
+                assert label not in frames
+                continue
             row = full_row if mode == "full" else summary_row
             state, states = working, working_states
             capabilities = snapshot["capabilities"]
