@@ -1,0 +1,79 @@
+---
+id: spec_pentacle__upstream_sync_20261130
+title: Integrate November 30 official Pentacle updates
+type: spec
+status: in_progress
+canonical: false
+created_at: '2026-11-30'
+updated_at: '2026-11-30'
+source_path: work/in_progress/pentacle__upstream_sync_20261130/spec.md
+machine: local
+owner: maintainer
+tags: [pentacle, integration]
+related: [work_pentacle__upstream_sync_20261130]
+summary: Merge official main while preserving fork security and accepting authorized Codex bypass.
+---
+
+# Scope and tracking
+
+Owner: root integration lead. User authorizes a clean upstream merge and the
+official Codex approvals/sandbox bypass. Existing authorization includes normal
+push to the personal fork. This is source integration, not runtime deployment.
+
+Intended and observed checkout: `pentacle-upstream-20261130`, branch
+`sync/upstream-2026-11-30`, origin `https://github.com/Suyogry/pentacle.git`.
+Fork base: `0578f30661f16a9727f44d3617ffe6f503ddc20e`; official
+`https://github.com/HJK6/pentacle.git` main:
+`281efe7d473ccc892cb0ca828e09e495adb2ca06`. Common ancestor:
+`09a0546788db790cdcc9eb3a3dae904fafa9c670`.
+Simulation: 1002 upstream-only commits, 920 changed files, 18 conflicting files.
+Record exact checkout/remote/branch/base readbacks before implementation.
+
+# Integration contract
+
+Preserve both histories and import official features, performance, recovery,
+storage, UI and test infrastructure. Accept official Codex
+`--dangerously-bypass-approvals-and-sandbox`, explicitly approved by the user.
+Keep mandatory daemon authentication on localhost, operator/seat credential
+separation (including screen and priorities), revocation and private egress,
+mic token/Host/Origin checks and authenticated web transport, isolated Electron
+desktop, sign-in/private-profile/limits compatibility and dependency upgrades.
+Never resolve conflicts by taking a whole side without inspecting both changes.
+Audit automatically merged security surfaces as well as conflict files.
+
+Protected feature branches stay unchanged: agent work at `9b2b0a5f`, optional
+context at `7bda1cf7`, intelligent routing at `c9757199`. Do not integrate them.
+No provider calls/login, physical audio, service restart, credential/config
+changes, or installed app replacement. Discover current live processes afresh;
+old PID 805 is stale. Keep validation in isolated resources and only release
+owned resources. Backup fork main before promotion; use fast-forward and normal
+push only, with remote preimage/ref checks and process continuity readbacks.
+
+# Acceptance and validation
+
+1. Independent spec review before locking the plan.
+2. Resolve all 18 conflicts, audit auth/client/web/build/dependency integration,
+   preserve fork files and protected refs; conflict/private-material/diff scans.
+3. Install locked dependencies in isolation; web and desktop builds; production
+   and complete audits, classifying inherited tooling findings without forced fixes.
+4. Run full root Node gate with project Python and authentic accepted-base Git
+   metadata, inspect executions of fork advisory tests separately. Run daemon
+   and CLI suites plus focused mic, Electron, sign-in, limits, seat/operator,
+   anonymous denial, revocation/egress and new protocol/recovery regressions.
+   Use upstream gate infrastructure as supported; inventory failing prerequisites
+   and classify failures against the corresponding unchanged fork or official
+   inputs. Do not silently skip or weaken tests or reuse the Nov 21 broad result
+   for changed runtime/harness surfaces.
+5. Run a disposable real authenticated daemon/client rehearsal, including
+   anonymous denial, operator stats/list, worker no-operator fallback and clean
+   process/store/credential cleanup. No live personal daemon mutation.
+6. Validate process catalogs and public docs; freeze exact candidate and evidence
+   for independent final code/test/docs review. Repair valid blocking findings.
+7. Recheck remote heads; on fork movement reconcile before push. New upstream
+   changes require proportionate review/gates. Promote accepted candidate,
+   verify remote SHA, clean checkout and protected refs, report runtime limits.
+
+# Current checkpoint
+
+Isolated worktree established at fork preimage. Next: independent plan QA,
+then merge and resolve conflicts. Main and running services remain unchanged.
