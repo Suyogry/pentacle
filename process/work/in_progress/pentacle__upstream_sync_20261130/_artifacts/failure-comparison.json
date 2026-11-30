@@ -1,27 +1,15 @@
 {
   "baseline": "0578f30661f16a9727f44d3617ffe6f503ddc20e",
-  "candidate_code": "e2bbcd1bcaf05e45b6df0b32f8618132bd3cb4e6",
+  "candidate_code": "6c46f233272b2d8495290ff79fc8556e4d8be00d",
   "platform": "macOS arm64",
   "python": "3.13.18",
   "dependency_versions_equal": true,
-  "baseline_failures": 176,
-  "candidate_residual_failures": 172,
-  "candidate_only_failures": [],
-  "normalized_messages_equal": false,
-  "failed_predicates_equal": true,
-  "message_differences": [
-    "tests/test_daemon_service_install.py::test_installed_unit_command_starts_the_daemon_and_the_documented_health_check_passes[launchd]",
-    "tests/test_daemon_service_install.py::test_installed_unit_command_starts_the_daemon_and_the_documented_health_check_passes[systemd]"
-  ],
-  "message_difference_explanation": "Both installed-service cases return exit 66 with the identical snapshot auth_failed/authentication_required response and agent-orch authentication failure. The assertion also includes incidental welcome byte totals (the new protocol advertises more metadata) and pytest's truncated CompletedProcess representation; those diagnostics differ while the failed health-check predicate and cause match.",
-  "volatile_normalization": [
-    "object addresses",
-    "mock IDs",
-    "synthetic scratch paths",
-    "timestamps",
-    "audit UUIDs"
-  ],
-  "repaired_shared_cases": [
+  "fresh_baseline_unit_failures_reproduced": 184,
+  "expected_final_inherited_unit_failures": 180,
+  "ordinary_unit_failures": 178,
+  "soak_marked_unit_failures": 2,
+  "candidate_only_unit_failures": [],
+  "fixed_shared_unit_cases": [
     "tests/test_backfill_loop_responsiveness.py::test_blob_stream_stays_contiguous_when_broadcast_waits",
     "tests/test_backfill_loop_responsiveness.py::test_cancelled_history_releases_writer_and_closes_producer",
     "tests/test_backfill_loop_responsiveness.py::test_history_and_sustained_broadcasts_both_make_progress",
@@ -50,17 +38,38 @@
     "tests/test_remote_prompt_staging.py": 1,
     "tests/test_reparent.py": 1,
     "tests/test_reply_path.py": 1,
-    "tests/test_spawn_cancel_status_freeze.py": 6,
-    "tests/test_spawn_outcomes_coverage_and_semantics.py": 2,
+    "tests/test_restart_input_residuals.py": 2,
+    "tests/test_slow_consumer_logging.py": 1,
+    "tests/test_spawn_cancel_status_freeze.py": 7,
+    "tests/test_spawn_outcomes_coverage_and_semantics.py": 3,
     "tests/test_spawn_reliability_capstone.py": 6,
+    "tests/test_spawn_reservation_identity.py": 1,
     "tests/test_spawn_rollback_hygiene.py": 1,
     "tests/test_spec_binding_provenance.py": 1,
-    "tests/test_unsupported_telemetry.py": 1,
+    "tests/test_unsupported_telemetry.py": 2,
     "tests/test_window_schedule_contract.py": 1,
+    "tests/test_wmi_backup_notification_producer.py": 1,
     "tests/test_wmi_brief_digest_ingress.py": 1
   },
-  "extra_socket_baseline_failures": 9,
-  "extra_socket_candidate_failures": 7,
-  "extra_socket_candidate_only": [],
-  "extra_socket_predicates_equal": true
+  "hosted_e2bb_failures": 181,
+  "hosted_e2bb_candidate_only_fixed_by_null_intent_credential": [
+    "tests/test_restart_input_residuals.py::test_private_daemon_null_intent_is_interruption"
+  ],
+  "full_smoke_baseline_failures": 10,
+  "full_smoke_final_failures": 1,
+  "candidate_only_smoke_failures": [],
+  "smoke_predicates_equal": true,
+  "fixed_shared_smoke_cases": [
+    "tests/smoke/test_connection_logging_socket.py::test_actual_stalled_send_pressure_recovery_and_coalescing[False]",
+    "tests/smoke/test_connection_logging_socket.py::test_actual_stalled_send_pressure_recovery_and_coalescing[True]",
+    "tests/smoke/test_connection_logging_socket.py::test_bootstrap_counts_snapshot_once_and_no_auth_on_bad_json",
+    "tests/smoke/test_connection_logging_socket.py::test_loopback_lifecycle_reconnect_and_normal_close[1000]",
+    "tests/smoke/test_connection_logging_socket.py::test_loopback_lifecycle_reconnect_and_normal_close[1001]",
+    "tests/smoke/test_connection_logging_socket.py::test_real_authentication_matrix[anonymous]",
+    "tests/smoke/test_connection_logging_socket.py::test_socket_privacy_captures_all_loggers_not_only_diagnostics",
+    "tests/smoke/test_connection_logging_socket.py::test_stalled_reader_overflow_isolated_from_healthy_reader",
+    "tests/smoke/test_connection_logging_socket.py::test_wire_accounting_capability_filter_summary_and_delivered_dedup"
+  ],
+  "comparison_method": "Compare identical node IDs and failing predicates. Normalize object/mock addresses, fixture paths, timestamps and audit UUIDs. Installed-service messages differ in incidental welcome-byte diagnostics and process-repr truncation; both fail exit66 with authentication_required. Supplemental six and soak restore/watermark causes match on fresh executions. Final hosted inventory readback remains pending.",
+  "private_expected_inventory_sha256": "8881397f0df401925216d2836d20c84a3b41ff3771420671f979c4380b0c8627"
 }

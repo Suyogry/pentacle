@@ -92,14 +92,15 @@ push only, with remote preimage/ref checks and process continuity readbacks.
 # Current checkpoint
 
 Independent plan QA accepted `478a5cf1`. Merge and bounded integration repairs
-are committed through `87e2d5bb`; all eighteen conflicts are resolved. User's
-Codex bypass policy is included. Local CLI/shared/Node/auth/mic/core/desktop
-checks pass within the bounds recorded in `_artifacts/validation.md`. A fresh
-full browser gate and final dependency-patched Node gate are running. Hosted
-Linux run `46463858863` covers the daemon tiers unavailable behind the local
-macOS loopback-alias prerequisite; independent prerequisite QA accepted this
-split equivalent. Next: finish/classify all gates, freeze evidence, independent
-final QA, remote recheck, fast-forward and normal push with continuity readback.
+are committed through code freeze `6c46f233`; all eighteen conflicts are resolved
+and official is integrated through `318f05bb`. User's Codex bypass policy is
+included. Browser/CLI/shared/Node/auth/mic/core/native checks pass within the
+bounds recorded in `_artifacts/validation.md`. The complete hosted unit run is
+red; fresh paired baseline classifications preserve that fact. Final hosted
+run `46471144646` covers the latest fixture repairs; independent prerequisite QA
+accepted the Linux split equivalent to the unavailable local loopback-alias
+gate. Next: seal the final inventory/evidence, independent final QA, remote
+recheck, fast-forward and normal push with continuity readback.
 Main and running services remain unchanged.
 
 ## Finite failure classification

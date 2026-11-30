@@ -1,7 +1,8 @@
 # November 30 integration evidence
 
 Fork preimage: `0578f30661f16a9727f44d3617ffe6f503ddc20e`.
-Official input: `281efe7d473ccc892cb0ca828e09e495adb2ca06`.
+Official input: `318f05bb8f795ac2b3cb1e687e66403fc7d071d9`, including the
+initial integration through `281efe7d473ccc892cb0ca828e09e495adb2ca06`.
 Independent spec QA accepted `478a5cf1` after requiring supported contract,
 browser and hosted validation explicitly.
 
@@ -9,7 +10,9 @@ Merge `d3ad36ff` combines both histories. Eighteen conflicts were resolved by
 combining fork credential behavior with upstream assembly, protocol metadata,
 web model authorization, delivery handoff tracking and test changes. The scoped
 stream and mobile-summary grouping keys are both retained. The dependency lock
-retains Electron and packaging versions and adds the upstream runtime packages.
+retains the fork's security boundaries and adopts the newer official locked
+Electron 44.11.6 and electron-builder 26.18.0 versions (fork base: 44.9.3 and
+26.15.3), plus the upstream runtime packages.
 
 ## Repairs and negative controls
 
@@ -64,11 +67,96 @@ retains Electron and packaging versions and adds the upstream runtime packages.
 ## Hosted identity and remaining gates
 
 Validation-only draft PR: `https://github.com/Suyogry/pentacle/pull/3`, with
-auto-merge disabled. Latest code candidate: `87e2d5bb9b8db1ae9b47010fab689670d2e61155`.
-Its hosted run is `46463858863`; previous runs are retained as failures or
-superseded cancellations, never counted as passes. Actual merge checkout/tree,
-selected suite receipts, full browser and final Node results, independent final
-QA, promotion and continuity readbacks remain pending.
+auto-merge disabled. Frozen code candidate:
+`6c46f233272b2d8495290ff79fc8556e4d8be00d`; latest hosted run `46471144646`.
+Previous runs remain failures or explicit superseded cancellations.
+
+- Final dependency-patched local Node gate at `87e2d5bb`: all 264 files pass,
+  no runner or cleanup errors. Hosted `e2bbcd1b` also passes the full Node set,
+  446 chat-core tests and 60 dashboard tests. Its frontend job failed only the
+  stale workflow-order assertion after smoke was made independent; the complete
+  eight aggregate/workflow controls pass after updating that assertion. The
+  final aggregate still requires every partition and fails on any red unit shard.
+- Full local browser gate at `750638a9`: 119 scenarios pass, zero failures;
+  interrupt phase, retained-history recovery, paging and workspace defaults pass.
+  Subsequent code changes affect only test fixtures/workflow checks/evidence.
+- Official scheduled-job delta through `318f05bb` was independently accepted;
+  both changed files plus required guards pass (62 tests), both launchers pass
+  `zsh -n`. Job virtual environments stay under the respective job-owned home;
+  no job was installed or activated.
+- Full portable microphone suite: 485 tests and two subtests pass locally;
+  hosted Linux also passes 485. The web-host dependency prerequisite now uses
+  locked production-only npm installation; its actual authenticated transport
+  passes from a fresh clone with that installation alone.
+- Complete imported/repaired daemon fixture files: 219 pass, three explicitly
+  soak-marked cases deselected by this focused target. One newly added RPC in
+  a soak-marked null-intent case needed its own registered scratch credential;
+  its separate actual-daemon execution now passes (one test).
+- Native Electron capture initially failed at `capturePage` after the workflow
+  assertions. The smoke now requests `stayAwake` for the owned capture and
+  rejects an empty image. The confirmation passes the native workflow and
+  credential/process cleanup. A fresh clean clone at `6c46f233` also builds the
+  desktop and passes that complete native smoke with a nonempty screenshot.
+  No production desktop setting changed for this harness repair.
+
+## Fresh baseline classification
+
+The first complete hosted unit run at `e2bbcd1b` tested merge checkout
+`43b2ebf08240059ef02449f4ada5819e23655a9b`: 14,724 passed, 181 failed,
+20 skipped and 115 passing subtests. All six shards completed; none was counted
+from the earlier interrupted shard. Contract (20), web and CLI/shared jobs pass.
+The unit result is red, not certified green.
+
+Fresh macOS baseline/candidate executions use Python 3.13.18 and identical
+dependency versions (only the editable project source differs). The initial
+comparison selects the same 256 cases: 174 blocking plus two advisory baseline
+failures versus 172 residual candidate failures, with 80 passes on each source
+and four repaired backfill cases. The two baseline installed-service cases
+execute in the old advisory partition and fail with the same exit 66/authentication-required
+predicate. Incidental welcome byte totals and truncated process representations
+differ; this does not change their cause. The other assertion messages match
+after documented volatile-value normalization.
+
+Six additional shared failures uncovered by the now-complete hosted inventory
+were freshly run on both sources: six failures/four passes on each, with the
+same failing predicates. Two soak-marked restore/watermark fixtures also fail
+identically on both sources when explicitly selected with `-m soak`. A third
+soak-marked case imported a new unauthenticated `await_spawn` RPC; it is repaired
+and passes. This accounts for 178 ordinary residual failures plus two existing
+soak-fixture failures; final hosted inventory comparison remains required.
+
+The unit gate intentionally keeps out-of-directory soak cases blocking, as
+`test_unit_separates_exhaustive_and_retains_out_of_directory_soak` explicitly
+asserts. No marker, quarantine, skip, plugin selection or production policy was
+changed to hide these failures. These particular soak fixtures remain
+unqualified; an explicit `pytest tests/test_restart_input_residuals.py -m soak`
+invocation reaches them, while the normal soak directory runner does not.
+
+Complete local smoke comparison uses a 60-second signal watchdog, permitting
+fixture cleanup and later cases to execute: unchanged fork has 59 passes and
+ten failures across 69 cases; candidate initially has 81 passes and two failures
+across 83 cases. Nine inherited socket assumptions were migrated to real
+scratch operator authentication and anonymous denial. The new mobile projection
+case now verifies anonymous denial and no fanout before a ping barrier; all 33
+socket/projection cases pass. The remaining handoff timeout reproduces on
+unchanged fork with the same watchdog. It is retained as a failure; no skip or
+quarantine was added. Final full local smoke at `6c46f233` completes all 83 cases:
+82 passed and only that inherited handoff timeout failed. The full 32-case
+socket file and one projection case also pass separately. The final supported
+hosted smoke receipt is pending.
+
+The supported smoke target stops on its first failure and uses a thread
+watchdog. The local signal-watchdog run is complementary diagnostic evidence,
+not a claim that the supported hosted smoke passed. Final review must preserve
+that limitation and inspect owned-resource cleanup.
+
+## Pending closure
+
+Finish the final hosted run and exact failure-inventory comparison, pin its
+tested merge/tree and selection receipts, seal raw-evidence digests, obtain
+independent final code/test/docs QA, then promote and read back the remote.
+The public failure comparison records counts and causes; private raw JUnit,
+logs and process receipts retain the per-case details.
 
 Raw local/hosted logs, process proofs and synthetic credential artifacts remain
 outside public source. Final evidence will bind their digests without exposing

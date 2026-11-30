@@ -14,10 +14,13 @@ related: [spec_pentacle__upstream_sync_20261130]
 summary: Isolated upstream merge with authorized Codex bypass and preserved fork boundaries.
 ---
 
-Fork `0578f306`; official `281efe7d`; isolated branch
-`sync/upstream-2026-11-30`, code candidate `87e2d5bb`. Plan QA accepted, conflicts
-resolved, native lane/preload and authenticated fixture compatibility repaired.
-User accepts official Codex bypass. Local checks pass within recorded input
-bounds; full final Node/browser and hosted daemon validation are in progress on
-draft PR 3. Next: classify gates, freeze evidence, independent final QA and
-normal promotion/push. Main, live daemon and separate feature refs are unchanged.
+Fork `0578f306`; official `318f05bb`; isolated branch
+`sync/upstream-2026-11-30`, code freeze `6c46f233`. Plan QA accepted, conflicts
+resolved, native lane/preload, web build and authenticated fixture compatibility
+repaired. User accepts official Codex bypass. Browser/Node/CLI/shared/core/mic/
+contract/native checks pass within the documented input bounds. Complete hosted
+units expose inherited failures; fresh paired comparisons and their limitations
+are recorded in `_artifacts/validation.md`. Final hosted run `46471144646`,
+failure inventory and independent final QA remain before normal promotion/push.
+No selection or quarantine was weakened. Main, live daemon and separate feature
+refs remain unchanged.

@@ -1,0 +1,164 @@
+{
+  "code": "6c46f233272b2d8495290ff79fc8556e4d8be00d",
+  "official": "318f05bb8f795ac2b3cb1e687e66403fc7d071d9",
+  "hosted_run": 46471144646,
+  "hosted_merge": "c241f5bed5b5c704afb4da9cfa2c2b0cdafeabd1",
+  "hosted_tree": "6ef6c3d0336860fd2b71b8fe093bc45de2576080",
+  "hosted_merge_parents": [
+    "0578f30661f16a9727f44d3617ffe6f503ddc20e",
+    "6c46f233272b2d8495290ff79fc8556e4d8be00d"
+  ],
+  "raw_location_policy": "Private local artifacts; keys map to the work checkpoint's retained raw receipts. This manifest contains no credentials or machine configuration.",
+  "artifacts": [
+    {
+      "key": "node_full_87e2",
+      "bytes": 533649,
+      "sha256": "298c1e8a0421229a596d6b8f5a816c10965902401e28bcbf82c4b6b5a15a3538"
+    },
+    {
+      "key": "browser_full_7506",
+      "bytes": 205,
+      "sha256": "6abf1b8f0ed29461e9fbd85b84f52eca5f3f76b6c6eeb72b534711cc821331b5"
+    },
+    {
+      "key": "cli_full_d3ad",
+      "bytes": 12372,
+      "sha256": "fe501336fcd9dcf955ef028354e268dbe9820db6c032d5763fdfada589b1a9d0"
+    },
+    {
+      "key": "shared_full_d3ad",
+      "bytes": 809,
+      "sha256": "fda7931ae1afb3c1b6a7bab24a10bc092fb33707709e91a4aa09de2beab01dd9"
+    },
+    {
+      "key": "contract_real_process",
+      "bytes": 2573,
+      "sha256": "fc0b77e8b7459318f036ca944c22bb24d33e739c6ac04c966fda6ae13d6ed0bd"
+    },
+    {
+      "key": "mic_full",
+      "bytes": 70138,
+      "sha256": "4f8119926324abd07a27e378eeb370c71b1e89fd4f442a413294e50099e4fc2f"
+    },
+    {
+      "key": "mic_fresh_production_install",
+      "bytes": 417,
+      "sha256": "73a60ef406d9b0bb5e058ade6f71c4d57efa6aa9bc349be5a50bba812a473ab9"
+    },
+    {
+      "key": "new_fixture_files_219",
+      "bytes": 32496,
+      "sha256": "b59101080499fb8043e35b5efa5eb9dd73f196de7294054d73d8ad8675e25ce1"
+    },
+    {
+      "key": "scheduled_delta_62",
+      "bytes": 8605,
+      "sha256": "8c5b3423ff1e3da46ac2ba0f49652b88c055d62cd9b25367c6d94baabf531c16"
+    },
+    {
+      "key": "socket_projection_33",
+      "bytes": 5148,
+      "sha256": "3a20bda7f52fc40227b55165536a14c3a3b4688692b3d01e039fa3c3f00c9b42"
+    },
+    {
+      "key": "null_intent_rpc_positive",
+      "bytes": 387,
+      "sha256": "d55c6bd26f924387c359bd0f1a233476c0f26470a06aeac0efa27f19df9fe12a"
+    },
+    {
+      "key": "smoke_final_complete",
+      "bytes": 16663,
+      "sha256": "77282460ebe37f3659422f7817960fa28efde80bedc27e28faaafe8ea04d7361"
+    },
+    {
+      "key": "smoke_baseline_complete",
+      "bytes": 69421,
+      "sha256": "8c76061843494a9ff761e8b5d7b288c37b6cbe283e22921b36e97d6549da7ef0"
+    },
+    {
+      "key": "paired_baseline",
+      "bytes": 978604,
+      "sha256": "97c8f8bedabd55315855c5246b1e3ae78496281f05029f4c0da242beaf9b6f63"
+    },
+    {
+      "key": "paired_baseline_advisory",
+      "bytes": 20421,
+      "sha256": "1ccf25748f330989d6d80f91395783be1bff22ec06a64e083c3633b377c5ec36"
+    },
+    {
+      "key": "paired_candidate",
+      "bytes": 973802,
+      "sha256": "b416cc726e43eb20753dbb7c112fa0c7fd397908d744130d4eb51a4c789393f0"
+    },
+    {
+      "key": "supplemental_baseline",
+      "bytes": 27132,
+      "sha256": "66195c54c7f7737f76b423d1590421f6b708ff493f68d357b7f481ed0dbeb2f6"
+    },
+    {
+      "key": "supplemental_candidate",
+      "bytes": 27191,
+      "sha256": "a8d8e29e6a69effd64ad2b14900840b3e4b1be20e8ac11dde4970efbbdce3489"
+    },
+    {
+      "key": "soak_diagnostic_baseline",
+      "bytes": 7248,
+      "sha256": "2471f1c27d78e2b9fd5e6074f145acf3119a0eeeed8f2291a8f306b14bd5ec78"
+    },
+    {
+      "key": "soak_diagnostic_candidate_before_null_fix",
+      "bytes": 9197,
+      "sha256": "6857f49c0ad8e34e9f2cf734edc58e8998942abc8a4f51707607199241bb262a"
+    },
+    {
+      "key": "expected_inherited_failures",
+      "bytes": 21752,
+      "sha256": "8881397f0df401925216d2836d20c84a3b41ff3771420671f979c4380b0c8627"
+    },
+    {
+      "key": "workflow_controls",
+      "bytes": 106,
+      "sha256": "35a230529c0d8ce8af9a9f083be49ecc2d0cc2bcea074fbda6aeb7e862b1ce9e"
+    },
+    {
+      "key": "structure",
+      "bytes": 100,
+      "sha256": "3042ae713e000a4430fbeb30d16a2c8b6c0832c6ef217abaaf2f0e56325a70fe"
+    },
+    {
+      "key": "coverage_comparison_unavailable",
+      "bytes": 66,
+      "sha256": "8369c344c24f40f8d200e8f611b973601a533290050232a9f81fad512be70c47"
+    },
+    {
+      "key": "production_audit",
+      "bytes": 365,
+      "sha256": "7f7626a001332dc9278a4800e4eb175ea34f7906e63344a213f530315ad8485e"
+    },
+    {
+      "key": "full_audit",
+      "bytes": 3715,
+      "sha256": "9448e91d71fec6b7a108ef3296aea9fe2266032f0a71790dc7ea1c8b068b23db"
+    },
+    {
+      "key": "desktop_6c46_log",
+      "bytes": 280,
+      "sha256": "9c6fff33a270e265949450c4ab5161c13de24a1eabd836337ce80720261d64c5"
+    },
+    {
+      "key": "desktop_6c46_proof",
+      "bytes": 2068,
+      "sha256": "3f4549b4a13d6dd51549399511669bb10ab515cf62b4c5d995c6a8903d66f10d"
+    },
+    {
+      "key": "desktop_6c46_cleanup",
+      "bytes": 119,
+      "sha256": "deeaa168ba03945b3b96e4e3d98750f7fd079a8a7c6572dc0b61bfc455a7e733"
+    },
+    {
+      "key": "desktop_6c46_image",
+      "bytes": 127829,
+      "sha256": "d1d14933159af99fabcb1a10898795cc07e47527d1b6223a7da0943e93d5fd0c"
+    }
+  ]
+}
