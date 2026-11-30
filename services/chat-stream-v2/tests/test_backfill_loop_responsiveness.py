@@ -11,6 +11,8 @@ import pytest
 import server as server_module
 from server import Server
 from main import assemble_server
+from _shared import operator_auth
+from test_connection_logging import signed_hello
 
 
 # Generous stuck detector for waits on expected state; never a speed budget.
@@ -64,7 +66,17 @@ class _Store(SubmissionReadStoreStub):
         return eligible[-limit:]
 
 
-def test_history_page_wait_does_not_block_inventory_or_pong() -> None:
+async def _authenticate(daemon, socket, tmp_path):
+    daemon.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operators.json")
+    nonce, expires_at = operator_auth.new_nonce()
+    daemon._operator_challenges[socket] = (nonce, expires_at)
+    _, hello = signed_hello(daemon, server_module._welcome_frame(nonce=nonce, expires_at=expires_at))
+    reply = await daemon._dispatch(json.dumps(hello), websocket=socket)
+    assert reply[0]["type"] == "ready", reply
+    assert daemon._operator_authenticated(socket)
+
+
+def test_history_page_wait_does_not_block_inventory_or_pong(tmp_path) -> None:
     """Exercise socket writes, not just the runnable event-loop ping handler."""
     async def run() -> None:
         page_waiting, release_page = asyncio.Event(), asyncio.Event()
@@ -97,6 +109,7 @@ def test_history_page_wait_does_not_block_inventory_or_pong() -> None:
         daemon.store = PausedStore(_events()[:4])
         socket = Socket()
         daemon._register_client(socket)
+        await _authenticate(daemon, socket, tmp_path)
         daemon._client_include_subagents[socket] = True
         writer = daemon._client_writer_tasks[socket]
         history = asyncio.create_task(daemon._serve(socket, json.dumps({
@@ -180,7 +193,7 @@ class _RecordingSocket:
         self.frames.append(json.loads(raw))
 
 
-def test_blob_stream_stays_contiguous_when_broadcast_waits() -> None:
+def test_blob_stream_stays_contiguous_when_broadcast_waits(tmp_path) -> None:
     async def run():
         paused, resume = asyncio.Event(), asyncio.Event()
         daemon, socket = assemble_server(), _RecordingSocket()
@@ -196,6 +209,7 @@ def test_blob_stream_stays_contiguous_when_broadcast_waits() -> None:
 
         daemon.handlers['fetch_blob'] = blob
         daemon._register_client(socket)
+        await _authenticate(daemon, socket, tmp_path)
         writer = daemon._client_writer_tasks[socket]
         task = asyncio.create_task(daemon._serve(socket, json.dumps({'type': 'fetch_blob'})))
         try:
@@ -219,7 +233,7 @@ def test_blob_stream_stays_contiguous_when_broadcast_waits() -> None:
     asyncio.run(run())
 
 
-def test_history_and_sustained_broadcasts_both_make_progress() -> None:
+def test_history_and_sustained_broadcasts_both_make_progress(tmp_path) -> None:
     async def run():
         daemon, socket = assemble_server(), _RecordingSocket()
 
@@ -239,6 +253,7 @@ def test_history_and_sustained_broadcasts_both_make_progress() -> None:
 
         daemon.handlers['request_stream_events'] = history
         daemon._register_client(socket)
+        await _authenticate(daemon, socket, tmp_path)
         writer = daemon._client_writer_tasks[socket]
         flood = asyncio.create_task(broadcast_until_done())
         try:
@@ -257,7 +272,7 @@ def test_history_and_sustained_broadcasts_both_make_progress() -> None:
     asyncio.run(run())
 
 
-def test_cancelled_history_releases_writer_and_closes_producer() -> None:
+def test_cancelled_history_releases_writer_and_closes_producer(tmp_path) -> None:
     async def run():
         paused, finalized = asyncio.Event(), asyncio.Event()
         daemon, socket = assemble_server(), _RecordingSocket()
@@ -274,6 +289,7 @@ def test_cancelled_history_releases_writer_and_closes_producer() -> None:
 
         daemon.handlers['request_stream_events'] = history
         daemon._register_client(socket)
+        await _authenticate(daemon, socket, tmp_path)
         writer = daemon._client_writer_tasks[socket]
         task = asyncio.create_task(daemon._serve(socket, json.dumps({'type': 'request_stream_events'})))
         try:
