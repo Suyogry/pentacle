@@ -178,14 +178,21 @@ and raw receipt digest. Independent review confirms the inherited predicates
 and complete unit inventories. The aggregate correctly remains red; this is
 a classified source integration, not full certification or runtime activation.
 
-## Pending closure
+## Delivery and closure
 
-Obtain the independent final code/test/docs verdict and bounded documentation
-readback, then promote and verify the remote plus unchanged running process.
+Independent final code/test/docs QA accepts exact candidate
+`d6f68e4f351a8424246a75fd28d8c671e804f521` with these explicit limitations.
+The laptop main is fast-forwarded and normally pushed at that source candidate;
+the personal fork's exact remote main SHA is verified. Draft PR 3 is merged.
+Authenticated runtime/configuration continuity and protected feature refs
+remain unchanged. Runtime activation is outside this source-integration scope.
+The subsequent closure commit moves this completed record and regenerates its
+catalog; it changes no implementation, dependency, test or launch behavior.
 The public failure comparison records counts and causes; private raw JUnit,
 logs and process receipts retain the per-case details.
 
 Raw local/hosted logs, process proofs and synthetic credential artifacts remain
 outside public source. The evidence manifests bind their digests without exposing
 private host configuration. Live main and its authenticated daemon remain at
-the recorded preimage throughout validation.
+the recorded preimage throughout validation. After source promotion, the same
+running instance and configuration preimages are read back unchanged.

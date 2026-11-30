@@ -227,6 +227,27 @@
     "completed_at": "2026-11-10"
   },
   {
+    "id": "spec_pentacle__upstream_sync_20261130",
+    "path": "work/completed/pentacle__upstream_sync_20261130/spec.md",
+    "title": "Integrate November 30 official Pentacle updates",
+    "type": "spec",
+    "canonical": false,
+    "updated_at": "2026-11-30",
+    "source_path": "work/completed/pentacle__upstream_sync_20261130/spec.md",
+    "tags": [
+      "pentacle",
+      "integration"
+    ],
+    "summary": "Merge official main while preserving fork security and accepting authorized Codex bypass.",
+    "related": [
+      "work_pentacle__upstream_sync_20261130"
+    ],
+    "status": "completed",
+    "machine": "local",
+    "owner": "maintainer",
+    "completed_at": "2026-11-30"
+  },
+  {
     "id": "spec_provider_signin_format_20261027",
     "path": "work/completed/pentacle__provider_signin_format_20261027/spec.md",
     "title": "Recognize the installed Claude CLI authorization URL format",
@@ -538,6 +559,27 @@
     "machine": "local",
     "owner": "maintainer",
     "completed_at": "2026-11-10"
+  },
+  {
+    "id": "work_pentacle__upstream_sync_20261130",
+    "path": "work/completed/pentacle__upstream_sync_20261130/summary.md",
+    "title": "November 30 official integration checkpoint",
+    "type": "work",
+    "canonical": false,
+    "updated_at": "2026-11-30",
+    "source_path": "work/completed/pentacle__upstream_sync_20261130/summary.md",
+    "tags": [
+      "pentacle",
+      "integration"
+    ],
+    "summary": "Isolated upstream merge with authorized Codex bypass and preserved fork boundaries.",
+    "related": [
+      "spec_pentacle__upstream_sync_20261130"
+    ],
+    "status": "completed",
+    "machine": "local",
+    "owner": "maintainer",
+    "completed_at": "2026-11-30"
   },
   {
     "id": "work_provider_signin_format_20261027",

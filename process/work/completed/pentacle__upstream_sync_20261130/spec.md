@@ -2,11 +2,12 @@
 id: spec_pentacle__upstream_sync_20261130
 title: Integrate November 30 official Pentacle updates
 type: spec
-status: in_progress
+status: completed
 canonical: false
 created_at: '2026-11-30'
 updated_at: '2026-11-30'
-source_path: work/in_progress/pentacle__upstream_sync_20261130/spec.md
+completed_at: '2026-11-30'
+source_path: work/completed/pentacle__upstream_sync_20261130/spec.md
 machine: local
 owner: maintainer
 tags: [pentacle, integration]
@@ -54,7 +55,7 @@ Protected feature branches stay unchanged: agent work at `9b2b0a5f`, optional
 context at `7bda1cf7`, intelligent routing at `c9757199`. Do not integrate them.
 No provider calls/login, physical audio, service restart, credential/config
 changes, or installed app replacement. Discover current live processes afresh;
-old PID 805 is stale. Keep validation in isolated resources and only release
+prior process identifiers are not authoritative. Keep validation isolated and only release
 owned resources. Backup fork main before promotion; use fast-forward and normal
 push only, with remote preimage/ref checks and process continuity readbacks.
 
@@ -91,20 +92,15 @@ push only, with remote preimage/ref checks and process continuity readbacks.
 
 # Current checkpoint
 
-Independent plan QA accepted `478a5cf1`. Merge and bounded integration repairs
-are committed through code freeze `6c46f233`; all eighteen conflicts are resolved
-and official is integrated through `318f05bb`. User's Codex bypass policy is
-included. Browser/CLI/shared/Node/auth/mic/core/native checks pass within the
-bounds recorded in `_artifacts/validation.md`. The complete hosted unit run is
-red; fresh paired baseline classifications preserve that fact. Final hosted
-run `46471144646` covers the latest fixture repairs and finishes with exactly
-the 180 reproduced inherited unit failures; its supported smoke remains
-incomplete at the inherited handoff timeout. No new failure or lost case is
-present. Independent prerequisite QA
-accepted the Linux split equivalent to the unavailable local loopback-alias
-gate. Next: independent final QA and documentation readback, remote
-recheck, fast-forward and normal push with continuity readback.
-Main and running services remain unchanged.
+Shipped source integration: official `318f05bb` and fork `0578f306` are both
+ancestors of accepted source candidate `d6f68e4f`; tested code is `6c46f233`.
+Independent final code/test/docs QA returns ACCEPT with the classified gate
+limitations in `_artifacts/validation.md` and `_artifacts/final-qa.md`.
+The clean laptop main was fast-forwarded to `d6f68e4f`, pushed normally to the
+personal fork, and its exact remote SHA read back. The validation draft PR is
+merged. Protected feature refs and authenticated runtime/configuration
+continuity match their preimages. The final closure edit changes only this
+work record and its generated catalog. No runtime activation was performed.
 
 ## Finite failure classification
 
@@ -120,3 +116,11 @@ candidate-only failures, new timeouts, collection or cleanup errors. Preserve
 case collection and quarantine scope. Retain red CI honestly for inherited
 failures; this path does not claim a green full suite or full certification.
 No broad fixture rewrite or production-authentication relaxation is in scope.
+
+## Retro
+
+Real registered credentials must accompany imported native fixtures; anonymous
+bootstrap assumptions cannot establish application regressions. Real Electron
+IPC and build-URL checks caught adapter omissions that static merging missed.
+Complete inventories and fresh paired baselines kept existing failures visible
+without weakening upstream coverage or claiming full certification.
