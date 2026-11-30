@@ -159,6 +159,166 @@
       "key": "desktop_6c46_image",
       "bytes": 127829,
       "sha256": "d1d14933159af99fabcb1a10898795cc07e47527d1b6223a7da0943e93d5fd0c"
+    },
+    {
+      "key": "unit0/daemon/gate/unit.junit.xml",
+      "bytes": 543829,
+      "sha256": "b25d506f2941d9ac245c7422aa6071e5290c0c9bc588f01cd1f0dea275d1fc57"
+    },
+    {
+      "key": "unit0/daemon/gate/unit.progress.jsonl",
+      "bytes": 2371612,
+      "sha256": "db263a01ac5a523929da8f72d594fb5c1c9afb2ecfec15e397df7f8c2d6d4759"
+    },
+    {
+      "key": "unit0/daemon/gate/unit.quarantine.json",
+      "bytes": 276382,
+      "sha256": "9acd0ebc2c42bf8d5b46bfb2b22dfeb597a4b88b0aa0fb1a3cc42fa8d8e8bce8"
+    },
+    {
+      "key": "unit0/daemon/gate/v2-unit-evidence.json",
+      "bytes": 10116,
+      "sha256": "c3fa35722d2734744f863abb00796820408d3f0c98b9403a33d9cd3d4a65f609"
+    },
+    {
+      "key": "unit1/daemon/gate/unit.junit.xml",
+      "bytes": 544284,
+      "sha256": "5865f6ce8966f374ece18d38c78db16b4e5a2e84f1bf27c0df1aa7c21dc4b1c8"
+    },
+    {
+      "key": "unit1/daemon/gate/unit.progress.jsonl",
+      "bytes": 2397433,
+      "sha256": "0045bfaec17754a09c0bb718d800d96649ce5e0a4381e3b60491ce3e3f92405c"
+    },
+    {
+      "key": "unit1/daemon/gate/unit.quarantine.json",
+      "bytes": 275294,
+      "sha256": "504a573c2da9300f83f0f4cecfdb91640d4d872afda3060d5d5aac500859df8e"
+    },
+    {
+      "key": "unit1/daemon/gate/v2-unit-evidence.json",
+      "bytes": 10403,
+      "sha256": "32f5ae681c277aa95097b79ee1e62a664420d3a3ea4867a5f4c678c994fa04b8"
+    },
+    {
+      "key": "unit2/daemon/gate/unit.junit.xml",
+      "bytes": 489149,
+      "sha256": "83b61a62cd5e4e8dd771c64ca50315437d3ad95ff73dfa9d8a1b6192be474a55"
+    },
+    {
+      "key": "unit2/daemon/gate/unit.progress.jsonl",
+      "bytes": 2382033,
+      "sha256": "c6ad01a8c9f52533e94b54f3a0aaf299a03da3f69623a8d18ef3fbdd16df44fb"
+    },
+    {
+      "key": "unit2/daemon/gate/unit.quarantine.json",
+      "bytes": 278365,
+      "sha256": "cf764c20ff533899d6cd84295370222d3e8feb9f07e476a917599e65949c6541"
+    },
+    {
+      "key": "unit2/daemon/gate/v2-unit-evidence.json",
+      "bytes": 8540,
+      "sha256": "2f49e07203de0a47f2c2b46f93903e3fcd97c230264618587969e0bce18d0208"
+    },
+    {
+      "key": "unit3/daemon/gate/unit.junit.xml",
+      "bytes": 541789,
+      "sha256": "faffcf0ce98f4266d40a43b2a731d12d16fd35df6450017f7dce72fa539c2aad"
+    },
+    {
+      "key": "unit3/daemon/gate/unit.progress.jsonl",
+      "bytes": 2333005,
+      "sha256": "134cb856c19c9a747caaa112bedd70274b0fea666d7d8a05e3103b72be978e43"
+    },
+    {
+      "key": "unit3/daemon/gate/unit.quarantine.json",
+      "bytes": 277101,
+      "sha256": "bdd14896f23ff41f79555ffe3de299801ec631db47d951ef6b12895e958f79bf"
+    },
+    {
+      "key": "unit3/daemon/gate/v2-unit-evidence.json",
+      "bytes": 11423,
+      "sha256": "43e15e923409c1de362996686b7267486d11d5fcdd2582bab94a5d9f692ce4c6"
+    },
+    {
+      "key": "unit4/daemon/gate/unit.junit.xml",
+      "bytes": 595885,
+      "sha256": "9aae98b477d18d58bc2eff8b3aece2c245f75e251c027ceba4bcc94fc550ccc2"
+    },
+    {
+      "key": "unit4/daemon/gate/unit.progress.jsonl",
+      "bytes": 2364620,
+      "sha256": "187ecf53f95f293838277bd7986806fe85f4320510bc39655b79ec67e5137b2d"
+    },
+    {
+      "key": "unit4/daemon/gate/unit.quarantine.json",
+      "bytes": 338309,
+      "sha256": "61e6cd05e12cc717a0845e55e9bc7d28e685f2a1503ad2a1daa75f22af1f1643"
+    },
+    {
+      "key": "unit4/daemon/gate/v2-unit-evidence.json",
+      "bytes": 9887,
+      "sha256": "cef93aab533f479c75bcccad60130115a7b938101bc4604e6700260c2643717d"
+    },
+    {
+      "key": "unit5/daemon/gate/unit.junit.xml",
+      "bytes": 493686,
+      "sha256": "a2d0936e9d554ddc4250e67d6f7c7b1536eaaed49481bf0db0786ad4a932479a"
+    },
+    {
+      "key": "unit5/daemon/gate/unit.progress.jsonl",
+      "bytes": 2272023,
+      "sha256": "481b878a3b185534cfd3dbcd1b0b83625301230deb7aafd5ed1e595e9a485cd1"
+    },
+    {
+      "key": "unit5/daemon/gate/unit.quarantine.json",
+      "bytes": 263201,
+      "sha256": "23d34800e0f1d27fb5c8b11c0f96d428289c4cae66bcb8ac1dd6a8b6c82503e5"
+    },
+    {
+      "key": "unit5/daemon/gate/v2-unit-evidence.json",
+      "bytes": 9486,
+      "sha256": "a3ed62c4285f6d4f5e4a1edf9cfca472a075351537a3aca2249ceba20d94dbc8"
+    },
+    {
+      "key": "smoke/smoke/attempts/06ea6c9d-4759-48a5-acf1-e2e1ea262f1b/0004-terminal.json",
+      "bytes": 1594,
+      "sha256": "7d5f17c7f5fe08dd7a5428423e56485a7cca50d044c9f8c9784a694f95b64717"
+    },
+    {
+      "key": "smoke/smoke/gate/smoke.progress.jsonl",
+      "bytes": 63195,
+      "sha256": "e1ec49dba5602e76615ead6fe4516b89592ddd52ca5adb4f4cdcad8f31c475f2"
+    },
+    {
+      "key": "smoke/smoke/gate/v2-smoke-evidence.json",
+      "bytes": 3809,
+      "sha256": "3a2bb952a9cad7d14625e57e1f39adb4de69242fa99005f51e5406c09af55194"
+    },
+    {
+      "key": "hosted_final_summary",
+      "bytes": 9998,
+      "sha256": "a1670e6d1c9caeb0a5bf6013000ce6f215e915a372771e39b159f7fe1c85e84c"
+    },
+    {
+      "key": "hosted_final_run",
+      "bytes": 32469,
+      "sha256": "8651d1690baec3fd29a9d89a2ebf4f59c6f2248e9f621932f7defe75272ff211"
+    },
+    {
+      "key": "hosted_smoke_log",
+      "bytes": 133952,
+      "sha256": "381338f0a554cd652d65afa9441c41a2c817e195a0681820a08c1ef0e973f4a3"
+    },
+    {
+      "key": "hosted_contracts_log",
+      "bytes": 192170,
+      "sha256": "cf13376ede1a1947a5465c3703798d7b7966b6676c3d140f2c3f9994de609bb4"
+    },
+    {
+      "key": "hosted_web_log",
+      "bytes": 161683,
+      "sha256": "17ac06005659751728b5ff83ddd8c2124e2fc3f6b13fe08ead75c98889339afb"
     }
   ]
 }

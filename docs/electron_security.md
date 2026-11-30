@@ -53,8 +53,8 @@ for source inspection and does not establish production-window isolation.
 
 ## Runtime and tooling updates
 
-The desktop currently locks Electron 44.9.3 and requires at least that version
-within the 44.x series. This includes the upstream mitigation for compromised
+The desktop currently locks Electron 44.11.6 and declares a minimum of 44.9.3
+within the 44.x series. These versions include the upstream mitigation for compromised
 intermediate certificates ([official advisory](https://github.com/electron/electron/security/advisories/GHSA-jr5w-w6x2-84p9)).
 Electron is declared as a development dependency but is the desktop runtime;
 `npm audit --omit=dev` alone does not cover it.

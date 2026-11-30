@@ -85,7 +85,8 @@ on this web host's loopback interface. See [mic authentication and migration](..
 
 | Route | Purpose |
 |---|---|
-| `/` | `renderer/dist/web/web.html` with the computed config injected as `window.__PENTACLE_CONFIG__` |
+| `/` | `renderer/dist/web/next/index.html` with the computed config injected as `window.__PENTACLE_CONFIG__` |
+| `/legacy/` | the retained `renderer/dist/web/web.html` frontend with the same computed config |
 | `/api/config` | the same computed config as JSON — byte-identical to what `window.cc.getConfig()` returns |
 | `/api/health` | connection count plus the frozen served build SHA/id and daemon schema/protocol compatibility identity |
 | `/login` | GET the token form, POST the token to mint the auth cookie — present only in token auth; `404` under `--auth tailscale` |
@@ -348,9 +349,10 @@ profile-switching UX.
 
 ## Build
 
-`npm run build:web` → `renderer/dist/web/`. `scripts/build-web.js` derives
+`npm run build:web` → `renderer/dist/web/`, including the Next frontend under
+`next/`. For the retained legacy frontend, `scripts/build-web.js` derives
 `web.html` from `renderer/index.html` rather than maintaining a second source
-page. The UMD and classic scripts (`confirm_dialog.js`, the
+page. Its UMD and classic scripts (`confirm_dialog.js`, the
 dashboard registry and boards, the prebuilt chat-core and cosmic bundles) stay
 `<script src>` tags — a CommonJS wrapper would redirect their `window` globals
 to `module.exports` — and `app.js` is bundled behind shims for `path` and

@@ -10,9 +10,11 @@ Merge `d3ad36ff` combines both histories. Eighteen conflicts were resolved by
 combining fork credential behavior with upstream assembly, protocol metadata,
 web model authorization, delivery handoff tracking and test changes. The scoped
 stream and mobile-summary grouping keys are both retained. The dependency lock
-retains the fork's security boundaries and adopts the newer official locked
-Electron 44.11.6 and electron-builder 26.18.0 versions (fork base: 44.9.3 and
-26.15.3), plus the upstream runtime packages.
+retains the fork's security boundaries and desktop compatibility dependencies.
+The regenerated merged lock resolves Electron 44.11.6 and electron-builder
+26.18.0 (fork base: 44.9.3 and 26.15.3); these are fork compatibility resolutions,
+not official dependencies, because current upstream removed them. The lock also
+includes the new upstream runtime packages.
 
 ## Repairs and negative controls
 
@@ -123,7 +125,7 @@ same failing predicates. Two soak-marked restore/watermark fixtures also fail
 identically on both sources when explicitly selected with `-m soak`. A third
 soak-marked case imported a new unauthenticated `await_spawn` RPC; it is repaired
 and passes. This accounts for 178 ordinary residual failures plus two existing
-soak-fixture failures; final hosted inventory comparison remains required.
+soak-fixture failures. Final hosted inventory comparison confirms exactly that set.
 
 The unit gate intentionally keeps out-of-directory soak cases blocking, as
 `test_unit_separates_exhaustive_and_retains_out_of_directory_soak` explicitly
@@ -143,22 +145,47 @@ unchanged fork with the same watchdog. It is retained as a failure; no skip or
 quarantine was added. Final full local smoke at `6c46f233` completes all 83 cases:
 82 passed and only that inherited handoff timeout failed. The full 32-case
 socket file and one projection case also pass separately. The final supported
-hosted smoke receipt is pending.
+hosted smoke remains red and incomplete as described below.
 
 The supported smoke target stops on its first failure and uses a thread
 watchdog. The local signal-watchdog run is complementary diagnostic evidence,
 not a claim that the supported hosted smoke passed. Final review must preserve
 that limitation and inspect owned-resource cleanup.
 
+## Final hosted readback
+
+Run `46471144646` tests code `6c46f233` using merge checkout
+`c241f5bed5b5c704afb4da9cfa2c2b0cdafeabd1`, parents `0578f306` and `6c46f233`.
+Its tree `6ef6c3d0336860fd2b71b8fe093bc45de2576080` equals the code candidate tree.
+Contract, frontend, web and CLI/shared jobs pass. All six unit shards finish:
+14,725 passed, exactly 180 freshly reproduced inherited failures, 20 skipped and
+115 passing subtests. The case inventory is unchanged from the prior complete
+run, no new skip appears, and no unexpected/missing failure ID remains.
+All unit journals finish and source integrity stays clean before/after.
+
+Supported smoke collects all 83 cases and completes 68 before the inherited
+handoff test's 300-second thread watchdog exits pytest. Its result is
+`missing_junit` / `journal_incomplete`, not a test pass. The attempt reports no
+cleanup failure and GitHub completes its job orphan-process cleanup, but this
+target emits no positive per-resource cleanup receipt after that exit. Keep
+this explicit limitation. The complementary full local signal-watchdog run
+unwinds its fixtures and executes all 83 cases (82 passed/one same baseline
+timeout). The independent real Electron smoke positively verifies owned
+daemon, Electron, tmux and credential cleanup.
+
+`hosted-final.json` binds every partition, failure inventory, source identity
+and raw receipt digest. Independent review confirms the inherited predicates
+and complete unit inventories. The aggregate correctly remains red; this is
+a classified source integration, not full certification or runtime activation.
+
 ## Pending closure
 
-Finish the final hosted run and exact failure-inventory comparison, pin its
-tested merge/tree and selection receipts, seal raw-evidence digests, obtain
-independent final code/test/docs QA, then promote and read back the remote.
+Obtain the independent final code/test/docs verdict and bounded documentation
+readback, then promote and verify the remote plus unchanged running process.
 The public failure comparison records counts and causes; private raw JUnit,
 logs and process receipts retain the per-case details.
 
 Raw local/hosted logs, process proofs and synthetic credential artifacts remain
-outside public source. Final evidence will bind their digests without exposing
+outside public source. The evidence manifests bind their digests without exposing
 private host configuration. Live main and its authenticated daemon remain at
 the recorded preimage throughout validation.

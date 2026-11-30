@@ -97,9 +97,12 @@ and official is integrated through `318f05bb`. User's Codex bypass policy is
 included. Browser/CLI/shared/Node/auth/mic/core/native checks pass within the
 bounds recorded in `_artifacts/validation.md`. The complete hosted unit run is
 red; fresh paired baseline classifications preserve that fact. Final hosted
-run `46471144646` covers the latest fixture repairs; independent prerequisite QA
+run `46471144646` covers the latest fixture repairs and finishes with exactly
+the 180 reproduced inherited unit failures; its supported smoke remains
+incomplete at the inherited handoff timeout. No new failure or lost case is
+present. Independent prerequisite QA
 accepted the Linux split equivalent to the unavailable local loopback-alias
-gate. Next: seal the final inventory/evidence, independent final QA, remote
+gate. Next: independent final QA and documentation readback, remote
 recheck, fast-forward and normal push with continuity readback.
 Main and running services remain unchanged.
 

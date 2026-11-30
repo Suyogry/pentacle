@@ -6,6 +6,10 @@
   "dependency_versions_equal": true,
   "fresh_baseline_unit_failures_reproduced": 184,
   "expected_final_inherited_unit_failures": 180,
+  "actual_final_hosted_failures": 180,
+  "final_hosted_inventory_matches": true,
+  "final_case_inventory_unchanged": true,
+  "new_skips": [],
   "ordinary_unit_failures": 178,
   "soak_marked_unit_failures": 2,
   "candidate_only_unit_failures": [],
@@ -70,6 +74,6 @@
     "tests/smoke/test_connection_logging_socket.py::test_stalled_reader_overflow_isolated_from_healthy_reader",
     "tests/smoke/test_connection_logging_socket.py::test_wire_accounting_capability_filter_summary_and_delivered_dedup"
   ],
-  "comparison_method": "Compare identical node IDs and failing predicates. Normalize object/mock addresses, fixture paths, timestamps and audit UUIDs. Installed-service messages differ in incidental welcome-byte diagnostics and process-repr truncation; both fail exit66 with authentication_required. Supplemental six and soak restore/watermark causes match on fresh executions. Final hosted inventory readback remains pending.",
+  "comparison_method": "Compare identical node IDs and failing predicates. Normalize object/mock addresses, fixture paths, timestamps and audit UUIDs. Installed-service messages differ in incidental welcome-byte diagnostics and process-repr truncation; both fail exit66 with authentication_required. Supplemental six and soak restore/watermark causes match on fresh executions. Final hosted readback exactly matches the expected180 inherited failures with no missing case or new skip.",
   "private_expected_inventory_sha256": "8881397f0df401925216d2836d20c84a3b41ff3771420671f979c4380b0c8627"
 }

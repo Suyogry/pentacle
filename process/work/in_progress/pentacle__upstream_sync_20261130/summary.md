@@ -20,7 +20,9 @@ resolved, native lane/preload, web build and authenticated fixture compatibility
 repaired. User accepts official Codex bypass. Browser/Node/CLI/shared/core/mic/
 contract/native checks pass within the documented input bounds. Complete hosted
 units expose inherited failures; fresh paired comparisons and their limitations
-are recorded in `_artifacts/validation.md`. Final hosted run `46471144646`,
-failure inventory and independent final QA remain before normal promotion/push.
+are recorded in `_artifacts/validation.md`. Final hosted run `46471144646` finishes
+with 180 exactly matched inherited unit failures and the same inherited smoke
+timeout; no case is lost and no new skip appears. Independent final QA and
+documentation readback remain before normal promotion/push.
 No selection or quarantine was weakened. Main, live daemon and separate feature
 refs remain unchanged.
