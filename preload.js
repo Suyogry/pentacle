@@ -102,6 +102,8 @@ contextBridge.exposeInMainWorld('cc', {
   // daemon's send.result echoes the same id back on the frame channel. Additive;
   // legacy chatSend (above) is untouched and still the default composer path.
   chatSendCorrelated: (hostId, sessionName, text, requestId, optimisticId, attachments, reply) => ipcRenderer.invoke('chat-stream:send', hostId || 'local', sessionName, text, requestId, optimisticId, attachments, reply),
+  chatSendReceipt: (streamId, requestId, originalRequest) => ipcRenderer.invoke('chat-stream:send-receipt', streamId, requestId, originalRequest),
+  workLanesShow: (laneId, options) => ipcRenderer.invoke('chat-stream:work-lanes-show', laneId, options || {}),
   chatTranscribeBlob: (payload) => ipcRenderer.invoke('chat-stream:transcribe-blob', payload || {}),
   chatUploadBlob: (payload) => ipcRenderer.invoke('chat-stream:upload-blob', payload || {}),
   chatOutboundCommit: (payload) => ipcRenderer.invoke('chat-stream:outbound-commit', payload || {}),

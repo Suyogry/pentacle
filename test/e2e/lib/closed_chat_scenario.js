@@ -14,9 +14,11 @@ async function fixtureRequest(runtime, streamId, message) {
       error ? reject(error) : resolve(value);
     };
     ws.on('error', finish);
-    ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', client: 'test', subscribe: { all: true } })));
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', client: 'test',
+      from_stream_id: streamId, stream_token: token, subscribe: { all: true } })));
     ws.on('message', raw => {
       const frame = JSON.parse(raw);
+      if (frame.type === 'hello.error') return finish(new Error(`fixture authentication refused: ${frame.error_code}`));
       if (frame.type === 'snapshot') ws.send(JSON.stringify({ ...message,
         request_id: 'gate-fixture-control', from_stream_id: streamId, stream_token: token }));
       if (frame.request_id === 'gate-fixture-control') finish(null, frame);
