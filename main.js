@@ -43,7 +43,8 @@ const assetPopouts = createAssetPopoutManager({ BrowserWindow, appRoot: __dirnam
 // Electron-native channels are registered here, and they are listed in that
 // module's WEB_LOCAL / WEB_UNSUPPORTED so the websocket dispatcher can refuse
 // them with a reason.
-const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, assetPopouts, configError, configWarnings });
+const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, assetPopouts, configError, configWarnings,
+  authorizeLaneShow: sender => desktopPolicy.trusted(sender) });
 
 async function openPublicUrl(value) {
   try {

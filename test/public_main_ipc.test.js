@@ -8,6 +8,26 @@ const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '..');
 const realRequire = createRequire(path.join(root, 'main.js'));
 function harness(client, config = {}) { return require('./helpers/desktop_main').loadMain(client, config).invoke; }
+test('real desktop lane details admit owned windows and reject foreign, subframe and destroyed senders', async () => {
+  let calls = 0;
+  const lane = 'lane_fixture', revision = 'a'.repeat(64);
+  const detail = { type: 'work_lanes.show.ok', detail_revision: revision,
+    lane: { lane_id: lane, version: 1 }, projection: { lane_id: lane } };
+  const f = require('./helpers/desktop_main').loadMain({
+    snapshot: () => ({ work_lanes: { lanes: [{ lane_id: lane, detail_revision: revision, version: 1 }] } }),
+    workLanesShow: async () => { calls++; return detail; },
+  });
+  assert.deepEqual(await f.invoke('chat-stream:work-lanes-show', lane, {}), detail);
+  assert.equal(calls, 1);
+  const handler = f.handlers.get('chat-stream:work-lanes-show');
+  for (const event of [
+    { ...f.event, sender: { ...f.event.sender } },
+    { ...f.event, senderFrame: { url: f.event.senderFrame.url } },
+  ]) assert.throws(() => handler(event, lane, {}), /Untrusted/);
+  f.window.webContents.isDestroyed = () => true;
+  assert.throws(() => handler(f.event, lane, {}), /Untrusted/);
+  assert.equal(calls, 1, 'denied senders must not reach the lane delegate');
+});
 test('real main IPC returns the renderer catalog and preserves spawn host and tuple', async () => {
   const calls = [];
   const catalog = { profiles: { desktop_manual: {} }, catalog_version: 'public-v1' };
