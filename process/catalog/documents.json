@@ -223,6 +223,26 @@
     "owner": "maintainer"
   },
   {
+    "id": "spec_pentacle__upstream_sync_20261130",
+    "path": "work/in_progress/pentacle__upstream_sync_20261130/spec.md",
+    "title": "Integrate November 30 official Pentacle updates",
+    "type": "spec",
+    "canonical": false,
+    "updated_at": "2026-11-30",
+    "source_path": "work/in_progress/pentacle__upstream_sync_20261130/spec.md",
+    "tags": [
+      "pentacle",
+      "integration"
+    ],
+    "summary": "Merge official main while preserving fork security and accepting authorized Codex bypass.",
+    "related": [
+      "work_pentacle__upstream_sync_20261130"
+    ],
+    "status": "in_progress",
+    "machine": "local",
+    "owner": "maintainer"
+  },
+  {
     "id": "spec_pentacle_th_h1_2026_10",
     "path": "work/in_progress/pentacle__th-h1-bounded-root-suite/spec.md",
     "title": "TH-H1 bounded root suite",
@@ -337,6 +357,26 @@
     "summary": "Integrate current official main while preserving fork security, desktop compatibility, and feature branches.",
     "related": [
       "spec_pentacle__upstream_sync_20261121"
+    ],
+    "status": "in_progress",
+    "machine": "local",
+    "owner": "maintainer"
+  },
+  {
+    "id": "work_pentacle__upstream_sync_20261130",
+    "path": "work/in_progress/pentacle__upstream_sync_20261130/summary.md",
+    "title": "November 30 official integration checkpoint",
+    "type": "work",
+    "canonical": false,
+    "updated_at": "2026-11-30",
+    "source_path": "work/in_progress/pentacle__upstream_sync_20261130/summary.md",
+    "tags": [
+      "pentacle",
+      "integration"
+    ],
+    "summary": "Isolated upstream merge with authorized Codex bypass and preserved fork boundaries.",
+    "related": [
+      "spec_pentacle__upstream_sync_20261130"
     ],
     "status": "in_progress",
     "machine": "local",

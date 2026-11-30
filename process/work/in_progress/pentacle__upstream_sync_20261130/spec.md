@@ -29,6 +29,15 @@ Fork base: `0578f30661f16a9727f44d3617ffe6f503ddc20e`; official
 Simulation: 1002 upstream-only commits, 920 changed files, 18 conflicting files.
 Record exact checkout/remote/branch/base readbacks before implementation.
 
+The November 30 remote recheck found official advanced to
+`318f05bb8f795ac2b3cb1e687e66403fc7d071d9`: four additional commits touching
+only the daily-main/nightly-soak launch scripts and their two test files.
+Merge simulation against `87e2d5bb` is conflict-free. Integrate this bounded
+delta after independent scope review; run both complete changed Python files,
+shell syntax checks and inspect their environment/isolation behavior. The
+unchanged application/runtime/browser/credential gates retain their evidence;
+the exact final code still receives final review and remote readback.
+
 # Integration contract
 
 Preserve both histories and import official features, performance, recovery,
@@ -82,5 +91,13 @@ push only, with remote preimage/ref checks and process continuity readbacks.
 
 # Current checkpoint
 
-Isolated worktree established at fork preimage. Next: independent plan QA,
-then merge and resolve conflicts. Main and running services remain unchanged.
+Independent plan QA accepted `478a5cf1`. Merge and bounded integration repairs
+are committed through `87e2d5bb`; all eighteen conflicts are resolved. User's
+Codex bypass policy is included. Local CLI/shared/Node/auth/mic/core/desktop
+checks pass within the bounds recorded in `_artifacts/validation.md`. A fresh
+full browser gate and final dependency-patched Node gate are running. Hosted
+Linux run `46463858863` covers the daemon tiers unavailable behind the local
+macOS loopback-alias prerequisite; independent prerequisite QA accepted this
+split equivalent. Next: finish/classify all gates, freeze evidence, independent
+final QA, remote recheck, fast-forward and normal push with continuity readback.
+Main and running services remain unchanged.
