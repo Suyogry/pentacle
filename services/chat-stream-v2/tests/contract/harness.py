@@ -29,15 +29,20 @@ class Frame:
 
 
 class Client:
-    def __init__(self, url, **kwargs):
+    def __init__(self, url, *, token_path, **kwargs):
         self.socket = connect(url, open_timeout=REPLY_S, close_timeout=0.5,
                               max_size=None, proxy=None, **kwargs)
         self.frames: list[Frame] = []
+        self.token_path = token_path
+        self.welcome = None
+        self.hello_sent = False
 
     def receive(self, timeout=REPLY_S):
         raw = self.socket.recv(timeout=timeout, decode=False)
         frame = Frame(json.loads(raw), len(raw))
         self.frames.append(frame)
+        if frame.body.get('type') == 'welcome':
+            self.welcome = frame.body
         return frame
 
     def until(self, predicate, *, start, description, timeout=REPLY_S):
@@ -57,6 +62,12 @@ class Client:
         raise TimeoutError(f"{description} within {timeout}s; last frames {last}")
 
     def send(self, payload):
+        if payload.get('type') == 'hello':
+            from _shared.operator_client import operator_hello
+            assert self.welcome is not None, 'authenticate against this socket welcome'
+            payload = {**payload, **operator_hello(self.welcome, token_path=self.token_path,
+                subscribe=payload.get('subscribe', {}), request_id=payload.get('request_id'))}
+            self.hello_sent = True
         self.socket.send(json.dumps(payload))
 
     def wait_reply(self, request_id, *, start, timeout=REPLY_S):
@@ -64,6 +75,10 @@ class Client:
                           start=start, description=f"reply to {request_id}", timeout=timeout).body
 
     def call(self, verb, *, request_id=None, timeout=REPLY_S, **fields):
+        if verb != 'hello' and not self.hello_sent:
+            assert self.receive().body['type'] == 'welcome'
+            ready = self.call('hello', subscribe={'snapshot': False, 'mode': 'rpc'})
+            assert ready['type'] == 'ready', ready
         request_id = request_id or unique(verb)
         start = len(self.frames)
         self.send({"type": verb, "request_id": request_id, **fields})
@@ -164,7 +179,7 @@ class Contract:
             with_rpc.close()
 
     def client(self, **kwargs):
-        client = Client(self.daemon.url, **kwargs)
+        client = Client(self.daemon.url, token_path=self.daemon.operator_token_path, **kwargs)
         self.stack.callback(client.close)
         return client
 

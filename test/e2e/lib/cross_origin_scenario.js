@@ -5,9 +5,9 @@ const http = require('http');
 const WebSocket = require('ws');
 
 // Browser-isolation boundary for the unauthenticated loopback web host and the
-// loopback daemon exemption. A page on a different local origin, and a page
+// authenticated loopback daemon. A page on a different local origin, and a page
 // reached through a DNS-rebinding hostname, must not reach either operator
-// surface; the served same-origin app and Origin-less native clients must.
+// surface; the served same-origin app remains usable with its host credential.
 // Hermetic only: it needs the gate's own daemon port, CDP port and the Chrome
 // host-resolver rule web_gate.js installs for REBIND_HOST.
 const REBIND_HOST = 'pentacle-rebind.test';
@@ -208,12 +208,13 @@ async function crossOriginBoundary(ctx) {
   const hostPort = Number(new URL(url).port);
   const hello = { type: 'hello', client: 'pentacle', subscribe: { exclude_event_types: ['hosts.stats'] } };
 
-  // Positive controls: the served app's own origin and an Origin-less native tool.
+  // The served app works; native transport alone grants no daemon authority.
   const sameOrigin = await session.eval(probeSocketSource(`ws://127.0.0.1:${hostPort}/cc`, null));
   report.ok('the served same-origin page still opens the /cc bridge', sameOrigin.opened === true, sameOrigin);
   const native = await nativeDaemonProbe(daemonPort, hello);
-  report.ok('an Origin-less native loopback client is still admitted to the daemon',
-    native.opened && native.types.includes('hello') && native.types.includes('snapshot') && native.errorCodes.length === 0, native);
+  report.ok('an Origin-less native loopback client without credentials is refused',
+    native.opened && native.types.includes('hello.error') && !native.types.includes('snapshot')
+      && native.errorCodes.includes('authentication_required'), native);
 
   const foreign = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end('<!doctype html><title>pentacle-foreign-origin</title><p>foreign</p>');

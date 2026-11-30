@@ -60,6 +60,15 @@ def chat():
             tmux_namespace = TmuxNamespace(root, env=env)
             stack.callback(tmux_namespace.kill_server)
             daemon = RestartDaemon(root, tmux_namespace, tmux_namespace.wrapper)
+            from _shared.operator_auth import OperatorCredentialRegistry
+            directory = daemon.home / '.config' / 'pentacle-stream'
+            directory.mkdir(parents=True, mode=0o700)
+            registry = OperatorCredentialRegistry(directory / 'operator-credentials.json')
+            _, envelope = registry.issue('pentacle', label='isolated-contract-client')
+            daemon.operator_token_path = directory / 'contract.token'
+            descriptor = os.open(daemon.operator_token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'w') as token_file:
+                token_file.write(envelope)
             daemon.extra_env["PYTHONUSERBASE"] = env["PYTHONUSERBASE"]
             stack.callback(daemon.kill_quiet)
             tmux_namespace.start()

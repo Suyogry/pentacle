@@ -138,7 +138,8 @@ class RestartDaemon:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                reply = rpc(self.url, {"type": "spawn_status", "idempotency_key": "__probe__"}, timeout=5)
+                reply = rpc(self.url, {"type": "spawn_status", "idempotency_key": "__probe__"}, timeout=5,
+                            token_path=getattr(self, 'operator_token_path', None))
                 if reply.get("error_code") != "daemon_starting":
                     return
             except Exception:  # noqa: BLE001 - still starting
