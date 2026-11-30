@@ -97,9 +97,7 @@ class WorkflowControls(unittest.TestCase):
                 self.assertIn(step['continue-on-error'], (True, 'true'))
             if job_id == 'checks':
                 continue
-            if job_id == 'daemon':
-                self.assertEqual(job['needs'], ['daemon-unit'])
-            elif job_id == 'daemon-contract':
+            if job_id == 'daemon-contract':
                 self.assertNotIn('needs', job)
             else:
                 self.assertEqual(job['needs'], ['daemon-contract'])
