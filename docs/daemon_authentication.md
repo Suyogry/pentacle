@@ -7,9 +7,16 @@ and ping remain available; enrollment and satellite producers verify their own
 owner-issued codes or service secrets. There is no anonymous development mode.
 
 Authentication preserves the trusted operator's existing command authority.
+The November 30 integration adopts upstream's Codex launch policy with
+`--dangerously-bypass-approvals-and-sandbox`, as explicitly chosen by the fork
+owner. Codex worker processes therefore run without the Codex filesystem
+sandbox or approval prompts. Daemon authentication and seat credential checks
+still apply; filesystem isolation for a restricted worker requires a separate
+OS identity or sandbox outside Codex.
+
 Pentacle's web backend already supports operator proof authentication and keeps
-its credential out of the browser. This change adds no command approval prompts
-and does not change provider permission flags or existing authenticated seat
+its credential out of the browser. Authentication adds no command approval prompts
+and does not itself change provider permission flags or existing authenticated seat
 policies. An operator can still launch arbitrary shell commands as the daemon's
 OS user. The explicitly configured `PENTACLE_SEAT_OPERATOR_AUTHORITY=1` policy
 still elevates all internal authenticated seats; its default remains off.
