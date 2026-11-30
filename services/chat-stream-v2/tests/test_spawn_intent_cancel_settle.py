@@ -43,6 +43,11 @@ class HostTmux:
         self.live: set[str] = set()
         self.created = 0
         self.killed: list[str] = []
+        self.staged: dict[str, bytes] = {}
+
+    async def stage_text(self, path: str, data: bytes) -> None:
+        assert path and isinstance(data, bytes) and data
+        self.staged[path] = data
 
     async def has_session(self, name: str) -> bool:
         return name in self.live
