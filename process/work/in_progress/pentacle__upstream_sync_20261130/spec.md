@@ -60,10 +60,17 @@ push only, with remote preimage/ref checks and process continuity readbacks.
    metadata, inspect executions of fork advisory tests separately. Run daemon
    and CLI suites plus focused mic, Electron, sign-in, limits, seat/operator,
    anonymous denial, revocation/egress and new protocol/recovery regressions.
-   Use upstream gate infrastructure as supported; inventory failing prerequisites
-   and classify failures against the corresponding unchanged fork or official
-   inputs. Do not silently skip or weaken tests or reuse the Nov 21 broad result
-   for changed runtime/harness surfaces.
+   Use the supported `gate_env.py prepare`/preflight path and upstream toolchain
+   contract (Python 3.13, Node 22, macOS tmux 3.7 and usable Chrome). Require
+   `v2-merge` (contract, unit and smoke), `cli-pytest`, `shared-pytest`,
+   `npm-test`, and `web-gate`, plus named fork mic/Electron/authentication
+   regressions. Inventory failing prerequisites with a concrete resolution or
+   independent review of an adequate equivalent; unavailable gates cannot
+   silently become optional. Classify failures against corresponding unchanged
+   fork or official inputs. Do not weaken tests or reuse the Nov 21 broad result
+   for changed runtime/harness surfaces. Exercise applicable hosted checks on a
+   validation branch, with a validation-only draft PR if its trigger requires
+   one, auto-merge disabled and tested checkout identity recorded.
 5. Run a disposable real authenticated daemon/client rehearsal, including
    anonymous denial, operator stats/list, worker no-operator fallback and clean
    process/store/credential cleanup. No live personal daemon mutation.
