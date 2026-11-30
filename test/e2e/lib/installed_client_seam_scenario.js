@@ -13,7 +13,10 @@ const pin = root => execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { enc
 
 // Capture only real synthetic application frames. Welcome/auth/proof frames
 // never enter evidence. Keep raw response bytes for the mobile adapter replay.
-async function captureWire(port, frames, phase, runtimes) {
+async function captureWire(runtime, frames, phase, runtimes) {
+  const token = runtime.fixtureTokens?.[STREAM];
+  if (!token) throw new Error('client seam requires its isolated stream credential');
+  const port = runtime.fixtureDaemonPort;
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   ws.on('message', bytes => {
     const raw = bytes.toString();
@@ -26,6 +29,7 @@ async function captureWire(port, frames, phase, runtimes) {
     ws.once('open', resolve); ws.once('error', reject);
   });
   ws.send(JSON.stringify({ type: 'hello', client: 'client-seam-test',
+    from_stream_id: STREAM, stream_token: token,
     subscribe: { all: true, include_subagents: true, events_mode: 'summary', exclude_event_types: ['hosts.stats'] } }));
   return ws;
 }
@@ -71,7 +75,7 @@ async function installedClientSeam(ctx) {
   };
   let hook;
   try {
-    const first = await captureWire(runtime.fixtureDaemonPort, frames, 'initial', identity.producer_runtime); sockets.push(first);
+    const first = await captureWire(runtime, frames, 'initial', identity.producer_runtime); sockets.push(first);
     const snapshot = await waitFrame('snapshot', 'initial');
     report.ok('running candidate daemon advertises the pinned producer source',
       identity.producer_runtime[0]?.runtime_sha === identity.producer_sha, identity.producer_runtime);
@@ -146,7 +150,7 @@ async function installedClientSeam(ctx) {
     await session.eval("window.__clientSeam.phase = 'reconnect'; window.__seamSockets.at(-1).close()");
     await wait('window.__seamSockets.length >= 2 && window.__seamSockets.at(-1).readyState === 1', Boolean, 'real browser socket reconnect');
     await session.eval(`window.cc.requestStreamEvents({streamId:${JSON.stringify(STREAM)}, limit:20})`, { awaitPromise: true });
-    const second = await captureWire(runtime.fixtureDaemonPort, frames, 'reconnect', identity.producer_runtime); sockets.push(second);
+    const second = await captureWire(runtime, frames, 'reconnect', identity.producer_runtime); sockets.push(second);
     await waitFrame('snapshot', 'reconnect');
     report.ok('reconnected candidate daemon retains the pinned runtime source',
       identity.producer_runtime.at(-1)?.runtime_sha === identity.producer_sha, identity.producer_runtime);
