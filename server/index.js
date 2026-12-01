@@ -33,6 +33,7 @@ const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 const { parseForgeRoute } = require('../lib/forge_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
+const { createVoiceRoutes, isVoicePath } = require('./voice_routes');
 
 const DEFAULT_PORT = 7795;
 const DEFAULT_BIND = '127.0.0.1';
@@ -556,6 +557,7 @@ async function main(argv = process.argv.slice(2)) {
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = freezeWebDist(WEB_DIST);
   let bridge;
+  let voiceRoutes;
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
@@ -570,8 +572,14 @@ async function main(argv = process.argv.slice(2)) {
   // One daemon connection per host process, exactly as the desktop does; every
   // browser tab shares it and receives the frames as `chat-stream:frame` pushes.
   if (CONFIG.chatStream?.url) {
-    chatStreamClient.init(CONFIG, (frame) => bridge.broadcast('chat-stream:frame', frame));
+    chatStreamClient.init(CONFIG, (frame) => {
+      bridge.broadcast('chat-stream:frame', frame);
+      voiceRoutes?.onDaemonFrame(frame);
+    });
   }
+
+  voiceRoutes = createVoiceRoutes({ auth, chat: chatStreamClient });
+  CONFIG.features = { ...(CONFIG.features || {}), voiceCompanion: !!voiceRoutes.companion };
 
   const configJson = ccHandlers.publicConfig();
   // Authenticated private dashboard files (see server/private_dashboards.js).
@@ -588,6 +596,7 @@ async function main(argv = process.argv.slice(2)) {
     // Keep a malformed Design path from normalizing into another route. Also
     // reserve normalized aliases so they cannot reach the static file lookup.
     const rawPath = req.url.split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/\\]*/i, '');
+    if (isVoicePath(rawPath)) { void voiceRoutes.handle(req, res); return; }
     if (!auth && !loopbackRequestAllowed(req)) {
       if (isModelPath(rawPath)) res.writeHead(401, { 'content-type': CONTENT_TYPES['.json'], 'cache-control': 'private, no-store' })
         .end(JSON.stringify({ error: 'authentication required' }));
@@ -699,10 +708,15 @@ async function main(argv = process.argv.slice(2)) {
     socket.on('error', () => bridge.removeSocket(socket));
   });
 
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(args.port, args.bind, resolve);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(args.port, args.bind, resolve);
+    });
+  } catch (error) {
+    await voiceRoutes.close();
+    throw error;
+  }
   const actual = server.address();
   if (configError) console.warn(`[web] using fallback configuration: ${configError.message || configError}`);
   console.log(`[web] config ${configPath || '(fallback)'}`);
@@ -715,6 +729,7 @@ async function main(argv = process.argv.slice(2)) {
   // One close for everything the host owns, so a caller (tests, a harness) can
   // shut it down without leaking timers or terminal attachments.
   const close = async () => {
+    await voiceRoutes.close();
     try { await stopTerminals(); } catch {}
     try { chatStreamClient.destroy(); } catch {}
     bridge.closeAll();
@@ -726,7 +741,7 @@ async function main(argv = process.argv.slice(2)) {
   const shutdown = () => {
     close().finally(() => process.exit(0));
     // Give auth cancellation its bounded target-child cleanup interval.
-    setTimeout(() => process.exit(0), 5000).unref();
+    setTimeout(() => process.exit(0), voiceRoutes.companion ? 25000 : 5000).unref();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

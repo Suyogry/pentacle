@@ -663,6 +663,12 @@ function renderPopover() {
     }
     paintSettings();
     settingsFields = mountSettingsFields(popover, {reading, microphone});
+    if (config.features?.voiceCompanion === true) {
+      const voice = node('div', 'sidebar-setting', popover);
+      node('div', 'theme-heading', voice).textContent = 'Voice companion';
+      const link = node('a', 'sidebar-choice', voice);
+      link.href = '/voice/'; link.textContent = 'Talk to Pentacle';
+    }
   } else if (state.popover === 'limits') {
     const hostIds = Array.isArray(config.hostIds) && config.hostIds.length ? config.hostIds : ['local'];
     const hostOrder = hostIds.map(id => hostPresentation.streamHost(config, id));

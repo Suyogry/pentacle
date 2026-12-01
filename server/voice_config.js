@@ -1,0 +1,48 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const net = require('node:net');
+
+class VoiceError extends Error {
+  constructor(code, status = 400) { super(code); this.code = code; this.status = status; }
+}
+const fail = (code, status) => { throw new VoiceError(code, status); };
+function privateFile(filename) {
+  if (!path.isAbsolute(filename || '')) fail('voice_private_file_required', 503);
+  const stat = fs.lstatSync(filename);
+  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077)
+      || (process.getuid && stat.uid !== process.getuid()) || stat.size > 16384) {
+    fail('voice_private_file_unsafe', 503);
+  }
+  const value = fs.readFileSync(filename, 'utf8').trim();
+  if (!value || /[\r\n]/.test(value)) fail('voice_private_file_invalid', 503);
+  return value;
+}
+function readVoiceConfig(env = process.env) {
+  if (env.PENTACLE_VOICE_ENABLED !== '1') return { enabled: false };
+  let origin;
+  try { origin = new URL(env.PENTACLE_VOICE_ORIGIN); } catch { fail('voice_origin_required', 503); }
+  const host = origin.hostname.replace(/^\[|\]$/g, '');
+  const local = host === 'localhost' || host === '::1' || (net.isIPv4(host) && host.startsWith('127.'));
+  if (origin.username || origin.password || origin.search || origin.hash || origin.pathname !== '/'
+      || (origin.protocol !== 'https:' && !(local && origin.protocol === 'http:'))
+      || origin.origin !== env.PENTACLE_VOICE_ORIGIN) fail('voice_origin_invalid', 503);
+  const assistant = env.PENTACLE_VOICE_ASSISTANT_STREAM;
+  if (!/^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$/.test(assistant || '')) fail('voice_assistant_required', 503);
+  const stateDir = env.PENTACLE_VOICE_STATE_DIR;
+  if (!path.isAbsolute(stateDir || '')) fail('voice_state_directory_required', 503);
+  const model = env.PENTACLE_VOICE_MODEL || 'gpt-realtime-2.1';
+  if (!/^gpt-realtime[-.a-z0-9]*$/.test(model)) fail('voice_model_invalid', 503);
+  return { enabled: true, origin: origin.origin, authority: origin.host, assistant, stateDir, model,
+    keyFile: env.PENTACLE_VOICE_OPENAI_KEY_FILE || null,
+    // An environment key is supported on the server only. It is never returned
+    // in public config, status, exceptions or the client SDP response.
+    key: env.OPENAI_API_KEY || null, maxSessionMs: 30 * 60 * 1000, idleMs: 5 * 60 * 1000,
+    transcriptTimeoutMs: 12000, maxActive: 2 };
+}
+function providerKey(config) {
+  try { return config.keyFile ? privateFile(config.keyFile) : config.key || fail('voice_api_key_required', 503); }
+  catch (error) { if (error instanceof VoiceError) throw error; fail('voice_api_key_unavailable', 503); }
+}
+module.exports = { VoiceError, fail, privateFile, readVoiceConfig, providerKey };

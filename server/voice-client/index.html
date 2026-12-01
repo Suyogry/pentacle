@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Voice · Pentacle</title>
+  <link rel="stylesheet" href="/voice/style.css">
+  <script src="/voice/client.js" defer></script>
+</head>
+<body>
+  <main data-voice-app data-phase="checking">
+    <header><a class="brand" href="/" aria-label="Back to Pentacle">✦ <span>Pentacle</span></a><span class="badge">Voice companion</span></header>
+    <section class="conversation" aria-labelledby="voice-title">
+      <div class="orb" aria-hidden="true"><span>✦</span></div>
+      <p class="eyebrow">Your assistant, in conversation</p>
+      <h1 id="voice-title">Talk it through.</h1>
+      <p class="intro">Give a task, ask how it’s going, or explore an idea while your agents work.</p>
+      <div class="status" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="voice-status">Checking connection</span></div>
+      <div class="connection"><span id="mic-status">Microphone off</span><span aria-hidden="true">·</span><span id="backend-status">Checking home server</span></div>
+      <p id="voice-message" class="message" aria-live="polite"></p>
+      <div class="primary-controls"><button id="start" class="primary" disabled>Start conversation</button><button id="end" class="end" disabled>End conversation</button></div>
+      <div class="secondary-controls"><button id="mute" disabled aria-pressed="false">Mute microphone</button><button id="stop-speaking" disabled>Stop speaking</button><button id="enable-speaker" hidden>Enable speaker</button><button id="check">Check connection</button></div>
+      <p class="privacy">Voice uses OpenAI’s cloud speech API and may incur API usage charges. Your microphone starts only when you select Start. Leaving this page turns it off.</p>
+      <audio id="voice-audio" autoplay playsinline></audio>
+    </section>
+    <section class="activity" aria-labelledby="activity-title"><div class="section-heading"><h2 id="activity-title">From your assistant</h2><span>Work stays on your home server</span></div><p id="updates-empty" class="empty">Task updates will appear here. Ending voice leaves accepted work running.</p><ul id="updates"></ul></section>
+    <details class="transcript"><summary>Conversation transcript <span>Live view</span></summary><div id="transcript" aria-label="Conversation transcript"></div></details>
+    <footer>“Stop speaking” quiets the voice. To stop a task, ask Pentacle to cancel it.</footer>
+  </main>
+</body>
+</html>

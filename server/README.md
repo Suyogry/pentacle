@@ -77,6 +77,12 @@ node server --profile workstation \
 
 ## HTTP
 
+An optional [conversational voice companion](../docs/voice_companion.md) adds
+`/voice/` and authenticated `/api/voice/v1/*` routes. It is disabled by default,
+requires explicit web authentication even on loopback, keeps the provider key
+server-side and preserves the existing assistant's execution policies. Native
+CarPlay needs the matching mobile build and separate device qualification.
+
 With `features.mic` enabled, web authentication is required even on loopback:
 use `--token-file` or `--auth tailscale`. Mic operations use the same-origin
 `/cc` bridge. Configure the separate backend credential with `mic.tokenPath`

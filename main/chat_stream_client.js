@@ -753,7 +753,7 @@ try {
     return this.sendCommand({ type: 'account', action: 'status' }, 'account');
   }
 
-  sendMessage({ host, sessionName, streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, urgent } = {}) {
+  sendMessage({ host, sessionName, streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, urgent, timeoutMs } = {}) {
     // requestId (optional) flows through to sendCommand so a renderer-owned
     // optimistic send_id is used on the wire. Absent → legacy main-generated id.
     const targetId = streamId || `${host}:${sessionName}`;
@@ -784,14 +784,14 @@ try {
     return this.sendCommand(
       payload,
       'send',
-      { requestId },
+      { requestId, ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}) },
     );
   }
 
-  getSendReceipt({ streamId, requestId, originalRequest } = {}) {
+  getSendReceipt({ streamId, requestId, originalRequest, timeoutMs } = {}) {
     return this.sendCommand({ type: 'send.receipt.get', to_stream_id: streamId,
       ...(originalRequest ? { original_request: originalRequest } : {}) },
-    'send.receipt.get', { requestId, rawResponse: true });
+    'send.receipt.get', { requestId, rawResponse: true, ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}) });
   }
 
   transcribeBlob({ request_id, blob_sha, mime } = {}) {

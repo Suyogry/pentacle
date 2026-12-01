@@ -40,7 +40,7 @@ Each layer builds on the one below it.
 | Daemon | One Python daemon that runs sessions, spawns agents, carries messages and enforces the rules | [reports and assets](docs/report_assets.md), [governance tripwires](docs/governance_tripwires.md), [admission guards](docs/completion-admission-guards.md) |
 | Work tracking | Work streams (lanes), specs, QA gates, evidence and dashboards | [Work lanes](docs/web_work_lanes.md), [specs dashboard](docs/specs_dashboard.md), [dashboards](docs/dashboards_view.md) |
 | Assistant | The always-on agent you talk to: triage, delegation, follow-ups, durable questions | [Assistant](docs/assistant.md), [recovery](docs/assistant_recovery.md) and [transfer](docs/assistant_transfer.md) |
-| Surfaces | Web, mobile, terminal and voice | [Pentacle Web](server/README.md), [Pentacle Mobile](https://github.com/HJK6/pentacle-mobile), [voice answers](docs/web_voice_answers.md), [room microphone](docs/room_mic_conversation.md) |
+| Surfaces | Web, mobile, terminal and voice | [Pentacle Web](server/README.md), [Pentacle Mobile](https://github.com/HJK6/pentacle-mobile), [optional voice companion](docs/voice_companion.md), [voice answers](docs/web_voice_answers.md), [room microphone](docs/room_mic_conversation.md) |
 
 ## See it
 
