@@ -328,6 +328,7 @@ class VoiceCompanion {
       response: { metadata: { voice_turn: id, voice_playback_epoch: String(r.playbackEpoch) } } })) r.pending = null;
   }
   abandonResponse(r, response, state) {
+    r.transport?.retireResponse?.(response.request_event_id);
     const corrected = response.stale && r.epoch > response.epoch && !response.controlCancelled;
     if (!corrected) for (const item of response.items) item.consumed = true;
     if (r.pending === response) r.pending = null;

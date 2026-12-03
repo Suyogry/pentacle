@@ -105,7 +105,8 @@ class LocalSpeechProvider {
     const lifetime = new AbortController();
     let worker, model, heartbeat, closed = false, ready = false, generation = 0, epoch = 0, utterance = null;
     const responses = new Map(), requests = new Map();
-    const lost = () => { if (!closed) { closed = true; lifetime.abort(); clearInterval(heartbeat); worker?.terminate(); model?.terminate(); onLost(); } };
+    const invalidate = () => { if (utterance) utterance.audio = []; utterance = null; requests.clear(); responses.clear(); };
+    const lost = () => { if (!closed) { closed = true; invalidate(); lifetime.abort(); clearInterval(heartbeat); worker?.terminate(); model?.terminate(); onLost(); } };
     const write = (ws, value, max = 128 * 1024) => {
       if (closed || ws?.readyState !== WebSocket.OPEN || ws.bufferedAmount > max) throw new VoiceError('voice_speech_connection_lost', 503);
       ws.send(JSON.stringify(value));
@@ -116,10 +117,19 @@ class LocalSpeechProvider {
       generation++; utterance = null;
       control({ type: 'cancel', epoch, media_generation: generation });
     };
-    const current = value => utterance && value.utterance_id === utterance.utterance_id
+    const current = value => !closed && !lifetime.signal.aborted && utterance && value.utterance_id === utterance.utterance_id
       && value.response_id === utterance.response_id && value.epoch === epoch && value.media_generation === generation;
     const failReadback = () => {
+      if (closed) return;
       cancel(); onEvent({ type: 'voice.readback_failed' });
+    };
+    const retireResponse = eventId => {
+      for (const [turn, request] of requests) if (request.eventId === eventId) {
+        request.cancelled = true; requests.delete(turn);
+      }
+      for (const [responseId, response] of responses) if (response.eventId === eventId) {
+        response.cancelled = true; responses.delete(responseId);
+      }
     };
     const finishVerification = async u => {
       try {
@@ -157,7 +167,7 @@ class LocalSpeechProvider {
           const bytes = pcm(value.audio, 4800); u.bytes += bytes.length;
           if (u.bytes > MAX_AUDIO || typeof value.final !== 'boolean') throw new Error();
           u.audio.push(bytes);
-          if (value.final) { u.final = true; if (!u.bytes) failReadback(); else void finishVerification(u); }
+          if (value.final) { u.final = true; if (!u.bytes) failReadback(); else void finishVerification(u).catch(lost); }
         } else if (value.type === 'playback_started' || value.type === 'playback_finished') {
           const type = value.type === 'playback_started' ? 'output_audio_buffer.started' : 'output_audio_buffer.stopped';
           const event = { type, response_id: value.response_id };
@@ -172,6 +182,7 @@ class LocalSpeechProvider {
       if (event.type?.startsWith('voice.') || event.type?.startsWith('output_audio_buffer.')
           || event.type?.startsWith('response.output_audio')) return;
       if (event.type === 'session.updated') ready = true;
+      if (event.type === 'error' && typeof event.error?.event_id === 'string') retireResponse(event.error.event_id);
       if (event.type === 'input_audio_buffer.speech_started') {
         for (const response of responses.values()) response.cancelled = true;
         for (const request of requests.values()) request.cancelled = true;
@@ -221,7 +232,7 @@ class LocalSpeechProvider {
         const nextEpoch = typeof rawEpoch === 'string' && /^(0|[1-9][0-9]*)$/.test(rawEpoch) ? Number(rawEpoch) : NaN;
         if (!Number.isSafeInteger(nextEpoch) || nextEpoch < epoch || requests.size >= 2) throw new VoiceError('voice_speech_epoch_invalid', 502);
         if (nextEpoch > epoch) { epoch = nextEpoch; cancel(); }
-        requests.set(event.response.metadata.voice_turn, { cancelled: false });
+        requests.set(event.response.metadata.voice_turn, { cancelled: false, eventId: event.event_id });
       } else if (event.type === 'response.cancel') {
         const response = responses.get(event.response_id); if (response) response.cancelled = true;
         if (utterance?.response_id === event.response_id) cancel();
@@ -248,12 +259,12 @@ class LocalSpeechProvider {
       if (!ready || closed || deadline.aborted) throw new VoiceError('voice_speech_connection_lost', 503);
       const answer = await this.request('/v1/calls/' + id + '/offer', { sdp }, deadline, 15000);
       if (typeof answer.sdp !== 'string' || !answer.sdp.startsWith('v=0') || answer.sdp.length > 65536) throw new VoiceError('voice_speech_offer_invalid', 502);
-      return { sdp: answer.sdp, callId, send, close: async () => {
-        closed = true; lifetime.abort(); clearInterval(heartbeat); worker?.terminate(); model?.terminate();
+      return { sdp: answer.sdp, callId, send, retireResponse, close: async () => {
+        closed = true; invalidate(); lifetime.abort(); clearInterval(heartbeat); worker?.terminate(); model?.terminate();
         await this.hangup(callId);
       } };
     } catch (error) {
-      closed = true; lifetime.abort(); clearInterval(heartbeat); worker?.terminate(); model?.terminate();
+      closed = true; invalidate(); lifetime.abort(); clearInterval(heartbeat); worker?.terminate(); model?.terminate();
       await this.hangup(callId).catch(() => {});
       throw error instanceof VoiceError ? error : new VoiceError('voice_speech_unavailable', 503);
     }

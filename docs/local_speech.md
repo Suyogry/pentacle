@@ -40,6 +40,14 @@ directory. Configure a matching supported PyTorch CUDA wheel when needed, follow
 The optional worker has its own dependencies; do not install them into the room
 mic service or change the desktop's Node environment.
 
+Microsoft's inference helper currently requires Transformers 4.51.3, which has
+published advisories, including [malicious model configuration loading](https://github.com/advisories/GHSA-29pf-2h5f-8g72).
+This integration uses fixed offline VibeVoice/Qwen snapshots and does not expose
+general model loading, training, conversion or custom generation code to clients.
+Those restrictions are an application-specific mitigation, not a clean dependency
+audit. Diffusers is pinned to the compatible patched 0.39.0 release. Do not reuse
+this isolated environment to load arbitrary models or voice files.
+
 The download step pins the model, tokenizer, source and stock voice. It requires a
 new empty assets directory and downloads several GB. Runtime startup uses local
 files with Hugging Face offline mode, safetensors model weights, a checked stock
@@ -140,7 +148,7 @@ own compatible, independently qualified local synthesis service. It is unsuitabl
 as the default conversational setup until that service is qualified.
 
 The service must implement the authenticated health/PCM WebSocket contract in
-[the protocol](../process/work/in_progress/pentacle__vibevoice_speech/protocol.md).
+[the protocol](../process/work/in_progress/pentacle__vibevoice_speech/_artifacts/protocol.md).
 Set the worker's model to `external-1.5b` and configure:
 
 ```text

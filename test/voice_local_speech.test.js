@@ -55,6 +55,10 @@ async function fixture(t, options = {}) {
         transcriptions++; assert.equal(init.body.get('model'), 'gpt-4o-transcribe');
         const blob = init.body.get('file'); assert.equal(blob.type, 'audio/wav');
         assert.equal(Buffer.from(await blob.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
+        if (options.delayVerify) return new Promise((resolve, reject) => {
+          const abort = () => reject(new Error('fixture verification aborted'));
+          init.signal.addEventListener('abort', abort, { once: true }); if (init.signal.aborted) abort();
+        });
         return new Response(JSON.stringify({ text: verified }));
       }
       return fetch(url, init);
@@ -149,4 +153,38 @@ test('controller rejection at response.created fences synthesis before response.
   await f.start(); f.respond();
   await until(() => f.events.some(v => v.type === 'response.done'));
   assert.equal(f.controls.some(v => v.type === 'speak'), false);
+});
+
+for (const mode of ['provider rejection', 'controller timeout']) test(`${mode} retires response admission while late output remains fenced`, async t => {
+  const f = await fixture(t); const tr = await f.start();
+  for (let n = 1; n <= 2; n++) {
+    tr.send({ type: 'response.create', event_id: 'event' + n, response: { metadata: { voice_turn: 'turn' + n, voice_playback_epoch: '0' } } });
+    if (mode === 'provider rejection') {
+      f.modelEvent({ type: 'error', error: { event_id: 'event' + n } });
+      await until(() => f.events.some(v => v.error?.event_id === 'event' + n));
+    } else tr.retireResponse('event' + n);
+  }
+  assert.doesNotThrow(() => tr.send({ type: 'response.create', event_id: 'event3', response: { metadata: { voice_turn: 'turn3', voice_playback_epoch: '0' } } }));
+  f.modelEvent({ type: 'response.created', response: { id: 'old', metadata: { voice_turn: 'turn1', voice_playback_epoch: '0' } } });
+  f.modelEvent({ type: 'response.done', response: { id: 'old', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Do not replay.' }] }] } });
+  f.modelEvent({ type: 'response.created', response: { id: 'fresh', metadata: { voice_turn: 'turn3', voice_playback_epoch: '0' } } });
+  f.modelEvent({ type: 'response.done', response: { id: 'fresh', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Fresh reply.' }] }] } });
+  await until(() => f.controls.some(v => v.type === 'speak'));
+  assert.deepEqual(f.controls.filter(v => v.type === 'speak').map(v => v.response_id), ['fresh']);
+});
+
+for (const mode of ['worker loss', 'explicit close']) test(`${mode} contains pending readback verification and never releases stale audio`, async t => {
+  const f = await fixture(t, { delayVerify: true });
+  const tr = await f.start(() => ({ id: 'd', text: 'Do not delete production.', expires_at: Date.now() + 60000 }));
+  f.respond(); await until(() => f.controls.some(v => v.type === 'speak'));
+  const { utterance_id, response_id, epoch, media_generation } = f.controls.find(v => v.type === 'speak');
+  const identity = { utterance_id, response_id, epoch, media_generation };
+  f.workerEvent({ type: 'readback_audio', ...identity, audio: Buffer.alloc(4800).toString('base64'), final: false });
+  f.workerEvent({ type: 'readback_audio', ...identity, audio: '', final: true });
+  await until(() => f.counts().transcriptions === 1);
+  if (mode === 'worker loss') { f.workerEvent({ type: 'fault', code: 'fixture' }); await until(() => f.counts().lost === 1); }
+  else await tr.close();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(f.controls.some(v => v.type === 'release_readback'), false);
+  assert.equal(f.events.some(v => v.type === 'voice.output_audio_transcript.verified'), false);
 });

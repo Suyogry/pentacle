@@ -34,7 +34,8 @@ function fixture(t, overrides = {}) {
     }, ...overrides.chat };
   const provider = { hangup: async () => {}, create: async options => {
     options.onCreated('rtc_fixture_' + transports.length);
-    const transport = { sdp: 'v=0\r\nfixture-answer', sent: [], closed: 0,
+    const transport = { sdp: 'v=0\r\nfixture-answer', sent: [], retired: [], closed: 0,
+      retireResponse(eventId) { this.retired.push(eventId); },
       send(event) { this.sent.push(event); providerEvents.push(event); }, close: async function () { this.closed++; } };
     transports.push(transport); transport.emit = event => options.onEvent({ event_id: crypto.randomUUID(), ...event });
     return transport;
@@ -356,6 +357,7 @@ test('response creation rejection is correlated, recorded, and permits a fresh u
   tr.emit({ type: 'error', error: { event_id: first.event_id, code: 'invalid_request_error' } });
   assert.equal([...f.service.live.values()][0].pending, null);
   assert.equal(f.store.get('response', first.event_id).state, 'response_rejected');
+  assert.deepEqual(tr.retired, [first.event_id]);
   assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
   input(tr, 'new', 'Explain the analysis instead.', 'old'); response(tr, 'fresh', []);
   assert.equal(f.messages.length, 0);
@@ -367,6 +369,7 @@ test('unacknowledged response creation times out once and late responses cannot 
   f.advance(11000); f.service.sweep();
   assert.equal([...f.service.live.values()][0].pending, null);
   assert.equal(f.store.get('response', first.event_id).state, 'response_start_timeout');
+  assert.deepEqual(tr.retired, [first.event_id]);
   tr.emit({ type: 'response.created', response: { id: 'late', metadata: first.response.metadata } });
   tr.emit({ type: 'response.done', response: { id: 'late', status: 'completed', output: [call()] } });
   assert.equal(f.messages.length, 0);

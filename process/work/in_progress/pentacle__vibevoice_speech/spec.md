@@ -171,7 +171,8 @@ full conversation, accuracy or CarPlay qualification. Other OS/device cells and
 an actual external 1.5B implementation remain unqualified.
 
 Builder failures retained: newest Diffusers conflicts with the vendor-required
-Transformers; pin the compatible 0.35.2. Current restricted PyTorch cache loading
+Transformers; initially pinned compatible 0.35.2; advisory review then selected compatible
+patched 0.39.0, with actual MPS synthesis/cancellation repeated. Current restricted PyTorch cache loading
 required an allowlisted inert ModelOutput container adapter; weights_only stays
 true and the official voice digest is checked. First integrated media check found
 missing playback event names in the worker allowlist; fixed and replayed the same
@@ -179,8 +180,17 @@ real media fixture. Repeated interruption, stale audio, generated-readback input
 separation, exact negation checks and hung model cancellation have focused proof.
 
 Parent server1661d55c and mobile6d672bc source reviews remain accepted within their
-original bounds; parent server full supported npm gate passed. This new candidate
-still requires final supported regression gates and independent source review.
+original bounds; parent server full supported npm gate passed. Candidate6f11dfea passed the supported full npm gate (268 test files;
+attempt7f113c83-625d-42e8-99db-c7820b424a05) and independent source review
+rejected two reproduced lifecycle defects: abandoned admission slots and an
+unhandled verification rejection after control loss. A bounded repair retires
+matching provider errors and controller timeouts, invalidates closed readbacks,
+and contains asynchronous verification failure. Four targeted wire regressions
+were added; 84 focused Node and 17 worker checks pass. Diffusers0.39 real MPS
+inference/cancellation also pass. Metadata validation found the auxiliary wire
+contract belonged under _artifacts; it was relocated and its public link repaired.
+The finite next checkpoint is delta QA and final supported regression on this
+repair, preserving unchanged accepted media/security surfaces.
 Live API, native SDK/signing/entitlement/device and acoustic acceptance stay in
 the parent work. No API credential, microphone capture, paid session, service
 activation, push or merge is claimed. Raw evidence is retained privately outside
