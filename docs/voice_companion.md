@@ -198,3 +198,8 @@ those gates remain outstanding; source-only checks are not a CarPlay release.
 Protocol references: [Realtime voice activity detection](https://developers.openai.com/api/docs/guides/realtime-vad),
 [Realtime conversations](https://developers.openai.com/api/docs/guides/realtime-conversations),
 [server-side controls](https://developers.openai.com/api/docs/guides/voice-server-controls?api=realtime).
+# Local speech option
+
+See [optional local VibeVoice speech](local_speech.md) for Realtime-0.5B synthesis,
+portable device selection, measured readiness and the separate optional 1.5B
+service contract. Recognition/conversation still use the configured cloud provider.

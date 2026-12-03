@@ -34,15 +34,29 @@ function readVoiceConfig(env = process.env) {
   if (!path.isAbsolute(stateDir || '')) fail('voice_state_directory_required', 503);
   const model = env.PENTACLE_VOICE_MODEL || 'gpt-realtime-2.1';
   if (!/^gpt-realtime[-.a-z0-9]*$/.test(model)) fail('voice_model_invalid', 503);
+  const speechBackend = env.PENTACLE_VOICE_SPEECH_BACKEND || 'openai';
+  if (!['openai', 'vibevoice'].includes(speechBackend)) fail('voice_speech_backend_invalid', 503);
+  let speechURL = null;
+  if (speechBackend === 'vibevoice') speechURL = loopbackURL(env.PENTACLE_VOICE_SPEECH_URL || 'http://127.0.0.1:7795');
   return { enabled: true, origin: origin.origin, authority: origin.host, assistant, stateDir, model,
+    speechBackend, speechURL, speechTokenFile: env.PENTACLE_VOICE_SPEECH_TOKEN_FILE || null,
     keyFile: env.PENTACLE_VOICE_OPENAI_KEY_FILE || null,
     // An environment key is supported on the server only. It is never returned
     // in public config, status, exceptions or the client SDP response.
     key: env.OPENAI_API_KEY || null, maxSessionMs: 30 * 60 * 1000, idleMs: 5 * 60 * 1000,
     transcriptTimeoutMs: 12000, maxActive: 2 };
 }
+function loopbackURL(value) {
+  let url; try { url = new URL(value); } catch { fail('voice_speech_url_invalid', 503); }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (url.protocol !== 'http:' || !net.isIP(host) || !(host === '::1' || (net.isIPv4(host) && host.startsWith('127.')))
+      || url.username || url.password || url.pathname !== '/' || url.search || url.hash || url.origin !== value) {
+    fail('voice_speech_url_invalid', 503);
+  }
+  return url.origin;
+}
 function providerKey(config) {
   try { return config.keyFile ? privateFile(config.keyFile) : config.key || fail('voice_api_key_required', 503); }
   catch (error) { if (error instanceof VoiceError) throw error; fail('voice_api_key_unavailable', 503); }
 }
-module.exports = { VoiceError, fail, privateFile, readVoiceConfig, providerKey };
+module.exports = { VoiceError, fail, privateFile, readVoiceConfig, providerKey, loopbackURL };

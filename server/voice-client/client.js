@@ -21,6 +21,8 @@
     voice_origin_refused: 'Open Voice using the server’s configured address. Its private origin and Host must match.',
     session_limit: 'Another voice session is active. End it before starting a new one.',
     provider_unavailable: 'The speech provider is unavailable. Check the project’s model access, credits, and connection.',
+    voice_speech_unavailable: 'Local speech is not ready. Start the configured speech worker and check its model readiness.',
+    voice_speech_token_required: 'Configure the same private speech-worker credential on Pentacle’s server and its local speech worker.',
     unsupported: 'This browser cannot use live voice. Open this page in an updated browser over HTTPS or localhost.',
     microphone_denied: 'Microphone access was denied. Allow it in your browser’s site settings, then select Start conversation.',
     microphone_missing: 'No microphone is available. Connect one, then select Start conversation.',
@@ -110,6 +112,7 @@
         ready = value.protocol === 1 && value.enabled === true && value.ready === true;
         reason = ready ? '' : boundedText(value.reason, 100) || 'disabled';
         phase = ready ? 'ready' : 'setup'; error = ready ? '' : REASONS[reason] || 'Voice is not ready. Check the home server’s voice configuration and assistant connection.';
+        if (ready && value.speech?.performance_warning === true) notice = 'Local speech is ready, but this machine may need extra time to speak its replies.';
       } catch (caught) {
         if (destroyed || epoch !== currentEpoch || active) return state();
         phase = 'error'; ready = false; reason = caught.code; error = caught.message;
@@ -161,8 +164,8 @@
         onTranscript({ speaker: 'you', id: boundedText(event.item_id, 160), text: boundedText(event.transcript, 8000), final: true });
       } else if (event.type === 'response.output_audio_transcript.delta') {
         onTranscript({ speaker: 'pentacle', id: boundedText(event.item_id || event.response_id, 160), text: boundedText(event.delta, 2000), final: false });
-      } else if (event.type === 'response.output_audio_transcript.done') {
-        onTranscript({ speaker: 'pentacle', id: boundedText(event.item_id || event.response_id, 160), text: boundedText(event.transcript, 8000), final: true });
+      } else if (event.type === 'response.output_audio_transcript.done' || event.type === 'response.output_text.done') {
+        onTranscript({ speaker: 'pentacle', id: boundedText(event.item_id || event.response_id, 160), text: boundedText(event.transcript ?? event.text, 8000), final: true });
       } else if (event.type === 'output_audio_buffer.started') { phase = run.stopFence ? 'listening' : 'speaking'; emit(); }
       else if (event.type === 'output_audio_buffer.stopped' || event.type === 'input_audio_buffer.speech_started') { phase = 'listening'; emit(); }
       else if (event.type === 'error') {

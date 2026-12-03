@@ -15,6 +15,6 @@ related: [spec_pentacle__voice_companion]
 ---
 
 Independent spec QA accepted. Server/browser source and mobile source implemented
-on isolated feature branches; first independent QA repairs underway. Current live
+on isolated feature branches and independently accepted after repairs. Current live
 installation is unchanged. Native/provider/acoustic acceptance remains active and
 requires external prerequisites; this item is not complete or deployed.

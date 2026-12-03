@@ -256,6 +256,22 @@ test('failed or interrupted readback and vague answers cannot authorize a pendin
   assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
 });
 
+test('local speech requires verified audio evidence rather than output script or remote audio events', async t => {
+  const f = fixture(t); f.config.speechBackend = 'vibevoice';
+  await f.start(); const tr = f.transports[0]; const r = [...f.service.live.values()][0];
+  f.questions([{ question_id: 'local-q', state: 'open', envelope: { title: 'Query?', body: 'Run the query once?', options: [] } }]);
+  r.epoch = 1; await f.service.presentDecision(r, { epoch: 1 }, 'local-q');
+  r.decision.readback_response = 'readback';
+  const transcript = r.decision.spoken_prompt;
+  tr.emit({ type: 'response.output_text.done', response_id: 'readback', text: transcript });
+  tr.emit({ type: 'output_audio_buffer.stopped', response_id: 'readback' });
+  assert.equal(r.decision.readback_finished, false);
+  tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript });
+  assert.equal(r.decision.readback_finished, false);
+  tr.emit({ type: 'voice.output_audio_transcript.verified', response_id: 'readback', transcript });
+  assert.equal(r.decision.readback_finished, true);
+});
+
 test('follow-up keeps the selected voice task across side conversations and rejects foreign references', async t => {
   const f = fixture(t); await f.start(); const tr = f.transports[0];
   const drain = async () => {

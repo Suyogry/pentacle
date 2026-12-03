@@ -2,7 +2,8 @@
 const crypto = require('node:crypto');
 const { VoiceError, providerKey } = require('./voice_config');
 const { VoiceStore } = require('./voice_store');
-const { RealtimeProvider } = require('./voice_realtime');
+const { VoiceProvider } = require('./voice_provider');
+const { normalizeReadback } = require('./voice_local_speech');
 
 const uuid = () => crypto.randomUUID();
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -16,7 +17,7 @@ class VoiceCompanion {
   constructor({ config, chat, store, provider, now = Date.now }) {
     this.config = config; this.chat = chat; this.now = now;
     this.store = store || new VoiceStore(config.stateDir);
-    this.provider = provider || new RealtimeProvider(config);
+    this.provider = provider || new VoiceProvider(config);
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
     this.reconciling = new Map();
     this.timer = setInterval(() => this.sweep(), 1000); this.timer.unref?.();
@@ -36,8 +37,11 @@ class VoiceCompanion {
     try { providerKey(this.config); } catch (e) { reason = e.code || 'voice_api_key_unavailable'; }
     const backend = this.backendStatus();
     reason ||= !backend.backend_connected ? 'voice_backend_disconnected' : !backend.assistant_available ? 'voice_assistant_unavailable' : null;
+    const speech = this.provider.readiness?.() || { ready: true };
+    if (!speech.ready) reason ||= speech.reason || 'voice_speech_unavailable';
     return { protocol: 1, enabled: true, ready: !reason, reason, ...backend,
-      provider: 'openai-realtime', model: this.config.model };
+      provider: 'openai-realtime', model: this.config.model,
+      ...(this.config.speechBackend === 'vibevoice' ? { speech_backend: 'vibevoice', speech } : {}) };
   }
   saveSession(runtime, patch = {}) {
     runtime.record = this.store.put('session', runtime.record.id, runtime.record.owner, { ...runtime.record, ...patch });
@@ -93,6 +97,11 @@ class VoiceCompanion {
         context.push(...this.store.list('request', owner).filter(row => row.conversation_id === conversation.id && row.message_id)
           .slice(0, 8).reverse().map(row => ({ kind: 'task', request_id: row.request_id, state: row.state, original_speech: clipped(row.text, 700) })));
         runtime.transport = await this.provider.create({ sdp: input.sdp, owner, signal: AbortSignal.any([signal, runtime.abort.signal]), context,
+          getReadback: responseId => {
+            const d = runtime.decision;
+            return d?.state === 'presenting' && d.readback_response === responseId && !d.readback_interrupted && d.expires_at > this.now()
+              ? { id: d.decision_id, text: d.spoken_prompt, expires_at: d.expires_at } : null;
+          },
           onCreated: call_id => this.saveSession(runtime, { call_id }),
           onEvent: event => this.onProviderEvent(runtime, event),
           onLost: () => { this.track(this.closeSession(key, owner, 'voice_connection_lost')); },
@@ -245,7 +254,21 @@ class VoiceCompanion {
           { ...this.store.get('turn', turn.id), provider_playout_started_at: this.now() });
         break;
       }
+      case 'voice.output_pending':
+        // Reserve the output lane while local synthesis runs; no audible claim.
+        r.audioPlaying = true; break;
+      case 'voice.readback_failed':
+        if (r.decision) r.decision.readback_interrupted = true;
+        this.update(r, 'decision', 'The spoken question could not be verified. Please answer it on your phone.', 'readback_unverified');
+        break;
+      case 'response.output_text.done':
+        if (typeof event.text === 'string' && event.text.length <= 8000) this.store.put('dialogue',
+          digest([r.record.id, event.response_id, event.item_id]), r.record.owner,
+          { conversation_id: r.record.conversation_id, speaker: 'voice_companion', text: event.text, playback: 'unconfirmed', source: 'reply_text' });
+        break;
+      case 'voice.output_audio_transcript.verified':
       case 'response.output_audio_transcript.done':
+        if ((event.type === 'voice.output_audio_transcript.verified') !== (this.config.speechBackend === 'vibevoice')) break;
         if (typeof event.transcript === 'string' && event.transcript.length <= 8000) {
           this.store.put('dialogue', digest([r.record.id, event.response_id, event.item_id]), r.record.owner,
             { conversation_id: r.record.conversation_id, speaker: 'voice_companion', text: event.transcript, playback: 'unconfirmed' });
@@ -470,11 +493,9 @@ class VoiceCompanion {
   armDecision(r) {
     const d = r.decision;
     if (!d || !d.output_finished || !d.spoken_text || d.readback_interrupted || r.speaking) return;
-    const normalize = text => text.normalize('NFC').replace(/[‘’]/g, "'")
-      .replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
     // Provider output completion is not proof that a person heard it. It is
     // only an admission fence, plus transcript evidence that scope was spoken.
-    if (normalize(d.spoken_text) === normalize(d.spoken_prompt)) {
+    if (normalizeReadback(d.spoken_text) === normalizeReadback(d.spoken_prompt)) {
       d.readback_finished = true; d.armed_epoch = r.epoch;
     }
   }
@@ -630,6 +651,7 @@ class VoiceCompanion {
     this.closed = true; clearInterval(this.timer);
     await Promise.allSettled([...this.live.values()].map(r => this.closeSession(r.record.id, r.record.owner, 'host_stopped')));
     await Promise.allSettled([...this.jobs]);
+    this.provider.dispose?.();
     this.store.close();
   }
 }
