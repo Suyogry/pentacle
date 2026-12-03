@@ -118,8 +118,10 @@ playout; this implementation does not claim proof that a person heard a result.
 
 The companion can list ordinary open operator questions and present one at a time.
 The server binds its immutable question material, producer, digest and expiry to
-that voice session. It requires completed provider playout and transcript evidence
-that the full question, restrictions and options were spoken. Interrupted or
+that voice session. It defines an exact spoken prompt and requires completed
+provider playout plus a matching transcript. Normalization preserves negations,
+numbers, signs and operators; substring matches and paraphrases cannot arm an
+answer. Interrupted or
 incomplete readback cannot arm an answer. A subsequent finalized operator turn
 must answer within the 60-second window; vague/questioning answers are refused.
 Complex questions whose full readback exceeds the voice bound require the phone.
@@ -149,6 +151,14 @@ speaker; voice recognition is not a biometric authentication method.
 - At most two active voice sessions per host and six starts per minute. Sessions
   have a 30-minute absolute limit and a five-minute activity limit. There is no
   automatic paid-session retry. Start, ICE, ASR, sideband and shutdown are bounded.
+  Response creation has a ten-second acknowledgment bound; an acknowledged
+  response has a 45-second completion bound. Rejected, failed or cancelled current
+  turns are fenced without automatically regenerating inference or old commands.
+  New corrective speech remains eligible as a new turn.
+- Stop speaking returns a monotonic playback epoch. Clients stay locally quiet
+  until the latest stop is acknowledged and a fresh response carries that epoch.
+  Delayed old responses cannot undo the control, and queued notices wait for new
+  speech. Overlapping client stop requests are serialized.
 - A private `voice.sqlite` stores text, original request IDs, question bindings and
   receipts; it stores no audio or provider API key. SDP credentials are private
   while needed for idempotent setup and removed on close. Journal history has a

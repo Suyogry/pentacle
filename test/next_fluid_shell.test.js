@@ -941,7 +941,7 @@ test('real bridge mismatch reaches open and late tabs and clears after compatibl
   const start = hostSource.indexOf('  if (CONFIG.chatStream?.url) {');
   const end = hostSource.indexOf('\n  }', start);
   assert.ok(start >= 0 && end > start);
-  Function('CONFIG', 'chatStreamClient', 'bridge', hostSource.slice(start, end + 4))(CONFIG, client, bridge);
+  Function('CONFIG', 'chatStreamClient', 'bridge', 'voiceRoutes', hostSource.slice(start, end + 4))(CONFIG, client, bridge, null);
   const tab = () => {
     let listener = () => {};
     const receiver = { send(raw) { const message = JSON.parse(raw); if (message.event === 'chat-stream:frame') listener(message.args[0]); } };

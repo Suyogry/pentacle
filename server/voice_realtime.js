@@ -33,7 +33,7 @@ Do not read raw commands, file paths, logs, private reasoning, IDs or long lists
 Do not repeat acknowledgments or narrate every tool. Ask no extra permission for work already authorized.
 When asked to stop talking, yield immediately. Use end_conversation only for an explicit request to end the voice session.`;
 
-async function boundedText(response, maximum = 128 * 1024) {
+async function boundedText(response, maximum = 64 * 1024) {
   if (Number(response.headers.get('content-length') || 0) > maximum) throw new VoiceError('voice_provider_response_limit', 502);
   let bytes = 0; const chunks = [];
   for await (const chunk of response.body) {

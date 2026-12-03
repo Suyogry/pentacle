@@ -15,7 +15,7 @@ class Emitter {
   dispatch(type, event = {}) { for (const fn of [...(this.listeners.get(type) || [])]) fn(event); }
 }
 function harness(options = {}) {
-  let serial = 0, timerSerial = 0, micCalls = 0;
+  let serial = 0, timerSerial = 0, micCalls = 0, playbackEpoch = 0;
   const timers = new Map(), requests = [], states = [], transcripts = [], updates = [], pcs = [];
   const storage = new Map();
   const track = Object.assign(new Emitter(), { kind: 'audio', enabled: true, stopCount: 0, stop() { this.stopCount++; } });
@@ -41,12 +41,16 @@ function harness(options = {}) {
     const route = routes.get(url); if (route) return route(init);
     if (url.endsWith('/status')) return response({ protocol: 1, enabled: true, ready: true, backend_connected: true, assistant_available: true });
     if (url === '/api/voice/v1/sessions') return response({ protocol: 1, session_id: SESSION, conversation_id: CONVERSATION, sdp: 'v=0\no=server', expires_at: '2026-12-01T12:00:00Z' });
-    if (url.endsWith('/close') || url.endsWith('/stop-speaking')) return response({ ok: true });
+    if (url.endsWith('/stop-speaking')) return response({ ok: true, playback_epoch: ++playbackEpoch });
+    if (url.endsWith('/close')) return response({ ok: true });
     return response({ state: 'listening', backend_connected: true, updates: [] });
   };
   const controller = createController({ env, fetch, audio, setTimeout: (fn, ms) => { const key = ++timerSerial; timers.set(key, { fn, ms }); return key; }, clearTimeout: key => timers.delete(key), storage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }, onState: state => states.push(state), onTranscript: value => transcripts.push(value), onUpdates: value => updates.push(value) });
   async function tick(ms) { const due = [...timers].filter(([, item]) => item.ms === ms); for (const [key, item] of due) { if (timers.delete(key)) item.fn(); } await flush(); }
   return { controller, env, routes, audio, track, stream, timers, requests, states, transcripts, updates, pcs, storage, tick, micCalls: () => micCalls };
+}
+function responseCreated(h, playbackEpoch) {
+  h.pcs[0].channel.dispatch('message', { data: JSON.stringify({ type: 'response.created', response: { metadata: { voice_playback_epoch: playbackEpoch } } }) });
 }
 
 test('checking setup never opens a microphone or creates a provider session', async () => {
@@ -160,6 +164,127 @@ test('mute changes only capture and stop-speaking preserves task execution', asy
   const controls = h.requests.filter(item => item.init.method === 'POST').map(item => item.url);
   assert.deepEqual(controls, ['/api/voice/v1/sessions', '/api/voice/v1/sessions/' + SESSION + '/stop-speaking']);
   assert.equal(h.track.stopCount, 0); assert.equal(h.controller.state().phase, 'listening');
+  await h.controller.end();
+});
+
+test('stop-speaking stays muted through HTTP ack and old playback until a fresh fenced response', async () => {
+  const h = harness(); await h.controller.check(); await h.controller.start();
+  // Even a high epoch seen before Stop is not fresh evidence for this fence.
+  responseCreated(h, '100');
+  await h.controller.stopSpeaking();
+  assert.equal(h.audio.muted, true, 'HTTP ack alone must not release old buffered audio');
+  for (const value of ['0', '-1', '1.5', 'not-an-epoch', 1, null]) responseCreated(h, value);
+  h.pcs[0].channel.dispatch('message', { data: JSON.stringify({ type: 'output_audio_buffer.started' }) });
+  h.pcs[0].channel.dispatch('message', { data: JSON.stringify({ type: 'session.updated' }) });
+  assert.equal(h.audio.muted, true, 'old or invalid metadata and ordinary provider events cannot unmute');
+  responseCreated(h, '1');
+  assert.equal(h.audio.muted, false);
+  assert.equal(h.controller.state().playbackBlocked, false);
+  assert.equal(h.track.stopCount, 0, 'speaker control leaves microphone and accepted tasks running');
+  assert.equal(h.requests.filter(item => item.init.method === 'POST').length, 2, 'client sends no provider response or task control');
+  await h.controller.end();
+});
+
+test('a fresh fenced response before HTTP acknowledgement cannot unmute early', async () => {
+  const ack = deferred(); const h = harness(); await h.controller.check(); await h.controller.start();
+  h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', () => ack.promise);
+  const stopping = h.controller.stopSpeaking();
+  responseCreated(h, '3');
+  assert.equal(h.audio.muted, true);
+  ack.resolve(response({ ok: true, playback_epoch: 3 })); await stopping;
+  assert.equal(h.audio.muted, false, 'both fresh response and matching latest control ack now exist');
+  await h.controller.end();
+});
+
+test('overlapping stops require the latest local acknowledgement and its fenced response', async () => {
+  const firstAck = deferred(), secondAck = deferred(); const h = harness(); await h.controller.check(); await h.controller.start();
+  let controls = 0;
+  h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', () => (++controls === 1 ? firstAck : secondAck).promise);
+  const first = h.controller.stopSpeaking();
+  responseCreated(h, '1');
+  const second = h.controller.stopSpeaking();
+  assert.equal(controls, 1, 'new Stop stays pending until the earlier control settles');
+  firstAck.resolve(response({ ok: true, playback_epoch: 1 })); await first;
+  assert.equal(controls, 2);
+  assert.equal(h.audio.muted, true, 'superseded control ack cannot release latest Stop');
+  responseCreated(h, '1');
+  secondAck.resolve(response({ ok: true, playback_epoch: 2 })); await second;
+  assert.equal(h.audio.muted, true, 'response from the previous epoch is still fenced');
+  responseCreated(h, '2'); assert.equal(h.audio.muted, false);
+  await h.controller.end();
+});
+
+test('overlapping stops coalesce pending controls and preserve the newest fence', async () => {
+  const firstAck = deferred(), newestAck = deferred(); const h = harness(); await h.controller.check(); await h.controller.start();
+  let controls = 0;
+  h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', () => (++controls === 1 ? firstAck : newestAck).promise);
+  const first = h.controller.stopSpeaking(), superseded = h.controller.stopSpeaking(), newest = h.controller.stopSpeaking();
+  await superseded;
+  assert.equal(controls, 1);
+  firstAck.resolve(response({ ok: true, playback_epoch: 1 })); await first;
+  assert.equal(controls, 2, 'one in-flight plus only the latest pending request is sent');
+  responseCreated(h, '1'); assert.equal(h.audio.muted, true);
+  newestAck.resolve(response({ ok: true, playback_epoch: 2 })); await newest;
+  responseCreated(h, '2'); assert.equal(h.audio.muted, false);
+  responseCreated(h, '1');
+  assert.equal(h.audio.muted, false); assert.equal(h.controller.state().playbackBlocked, false);
+  await h.controller.end();
+});
+
+test('missing or invalid stop acknowledgements stay muted despite later provider responses', async () => {
+  for (const playback_epoch of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+    const h = harness(); await h.controller.check(); await h.controller.start();
+    h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', async () => response({ ok: true, playback_epoch }));
+    await h.controller.stopSpeaking();
+    responseCreated(h, '999');
+    assert.equal(h.audio.muted, true, String(playback_epoch));
+    assert.equal(h.controller.state().playbackBlocked, true);
+    assert.match(h.controller.state().notice, /Enable speaker/);
+    await h.controller.enableSpeaker(); assert.equal(h.audio.muted, false);
+    await h.controller.end();
+  }
+});
+
+test('explicit speaker recovery supersedes an outstanding stop but a newer Stop wins', async () => {
+  const ack = deferred(), play = deferred(); const h = harness(); await h.controller.check(); await h.controller.start();
+  h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', () => ack.promise);
+  const stopping = h.controller.stopSpeaking();
+  await h.controller.enableSpeaker(); assert.equal(h.audio.muted, false);
+  ack.resolve(response({ ok: true })); await stopping;
+  assert.equal(h.audio.muted, false, 'an old invalid ack cannot re-mute after explicit recovery');
+  h.audio.play = () => play.promise;
+  const enabling = h.controller.enableSpeaker();
+  h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', async () => response({ ok: true, playback_epoch: 2 }));
+  await h.controller.stopSpeaking();
+  play.resolve(); await enabling;
+  assert.equal(h.audio.muted, true, 'a speaker action begun before newer Stop cannot undo it');
+  responseCreated(h, '2'); assert.equal(h.audio.muted, false);
+  await h.controller.end();
+});
+
+test('ending voice discards queued stop controls and ignores late acknowledgements', async () => {
+  const ack = deferred(); const h = harness(); await h.controller.check(); await h.controller.start();
+  let controls = 0;
+  h.routes.set('/api/voice/v1/sessions/' + SESSION + '/stop-speaking', () => { controls++; return ack.promise; });
+  const first = h.controller.stopSpeaking(), pending = h.controller.stopSpeaking();
+  await h.controller.end(); await pending;
+  ack.resolve(response({ ok: true, playback_epoch: 1 })); await first;
+  responseCreated(h, '100');
+  assert.equal(controls, 1, 'ending cancels the queued request before it is sent');
+  assert.equal(h.controller.state().phase, 'closed');
+  assert.equal(h.controller.state().microphone, 'off'); assert.equal(h.track.stopCount, 1);
+  assert.equal(h.timers.size, 0);
+});
+
+test('a fresh playback fence never overrides a browser autoplay refusal', async () => {
+  const h = harness({ playFailure: true }); await h.controller.check(); await h.controller.start();
+  h.pcs[0].dispatch('track', { track: { kind: 'audio' }, streams: ['remote'] }); await flush();
+  await h.controller.stopSpeaking(); responseCreated(h, '1');
+  assert.equal(h.audio.muted, true); assert.equal(h.controller.state().playbackBlocked, true);
+  assert.match(h.controller.state().notice, /Enable speaker/);
+  h.audio.play = async () => {};
+  await h.controller.enableSpeaker();
+  assert.equal(h.audio.muted, false); assert.equal(h.controller.state().playbackBlocked, false);
   await h.controller.end();
 });
 

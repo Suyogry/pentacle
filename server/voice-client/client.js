@@ -56,6 +56,7 @@
       for (const handle of run.timers) clearTimer(handle);
       run.timers.clear();
       run.abort.abort();
+      if (run.pendingStop) { run.pendingStop.resolve(); run.pendingStop = null; }
       for (const track of run.stream?.getTracks() || []) { try { track.enabled = false; track.stop(); } catch {} }
       run.stream = null;
       try { run.channel?.close(); } catch {}
@@ -130,18 +131,39 @@
         if (run.abort.signal.aborted) abort(); else done();
       });
     }
+    function resumeFencedPlayback(run) {
+      const fence = run.stopFence;
+      if (!isCurrent(run) || !fence || fence.failed || fence.acknowledgedEpoch === null
+          || fence.observedEpoch === null || fence.observedEpoch < fence.acknowledgedEpoch) return;
+      // A HTTP acknowledgement alone cannot flush audio already buffered by
+      // WebRTC. Resume only for a response in the server's acknowledged epoch,
+      // observed after this latest local Stop. Provider events can arrive before
+      // the HTTP reply, but neither half can release the fence on its own.
+      run.stopFence = null;
+      run.playbackBlocked = run.autoplayBlocked;
+      audio.muted = run.autoplayBlocked;
+      notice = run.autoplayBlocked ? REASONS.playback_blocked : '';
+      emit();
+    }
     function providerEvent(run, raw) {
       if (!isCurrent(run) || typeof raw !== 'string' || raw.length > 65536) return;
       let event; try { event = JSON.parse(raw); } catch { return; }
       if (event.type === 'session.created' || event.type === 'session.updated') {
         run.providerReady = true; phase = 'listening'; emit();
+      } else if (event.type === 'response.created') {
+        const value = event.response?.metadata?.voice_playback_epoch;
+        const playbackEpoch = typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : NaN;
+        if (run.stopFence && Number.isSafeInteger(playbackEpoch)) {
+          run.stopFence.observedEpoch = Math.max(run.stopFence.observedEpoch ?? -1, playbackEpoch);
+          resumeFencedPlayback(run);
+        }
       } else if (event.type === 'conversation.item.input_audio_transcription.completed') {
         onTranscript({ speaker: 'you', id: boundedText(event.item_id, 160), text: boundedText(event.transcript, 8000), final: true });
       } else if (event.type === 'response.output_audio_transcript.delta') {
         onTranscript({ speaker: 'pentacle', id: boundedText(event.item_id || event.response_id, 160), text: boundedText(event.delta, 2000), final: false });
       } else if (event.type === 'response.output_audio_transcript.done') {
         onTranscript({ speaker: 'pentacle', id: boundedText(event.item_id || event.response_id, 160), text: boundedText(event.transcript, 8000), final: true });
-      } else if (event.type === 'output_audio_buffer.started') { phase = 'speaking'; emit(); }
+      } else if (event.type === 'output_audio_buffer.started') { phase = run.stopFence ? 'listening' : 'speaking'; emit(); }
       else if (event.type === 'output_audio_buffer.stopped' || event.type === 'input_audio_buffer.speech_started') { phase = 'listening'; emit(); }
       else if (event.type === 'error') {
         // Server status is authoritative for recoverable model errors. Never echo
@@ -168,7 +190,7 @@
         phase = 'error'; reason = 'unsupported'; error = REASONS.unsupported; emit(); return state();
       }
       checkAbort?.abort();
-      const run = { epoch: ++epoch, abort: new AbortController(), timers: new Set(), muted: false, sessionId: null, pc: null, stream: null, channel: null, providerReady: false, playbackBlocked: false };
+      const run = { epoch: ++epoch, abort: new AbortController(), timers: new Set(), muted: false, sessionId: null, pc: null, stream: null, channel: null, providerReady: false, playbackBlocked: false, autoplayBlocked: false, stopFence: null };
       active = run; phase = 'starting'; reason = ''; error = ''; notice = ''; emit();
       // A user may leave a permission prompt unanswered. End still invalidates
       // this run, and any late media result is stopped before it can be attached.
@@ -186,7 +208,7 @@
         run.pc.addEventListener('track', event => {
           if (!isCurrent(run) || event.track?.kind !== 'audio') return;
           audio.srcObject = event.streams?.[0] || new env.MediaStream([event.track]);
-          void Promise.resolve(audio.play()).catch(() => { if (isCurrent(run)) { run.playbackBlocked = true; notice = REASONS.playback_blocked; emit(); } });
+          void Promise.resolve(audio.play()).catch(() => { if (isCurrent(run)) { run.autoplayBlocked = true; run.playbackBlocked = true; notice = REASONS.playback_blocked; emit(); } });
         });
         run.pc.addEventListener('connectionstatechange', () => {
           if (!isCurrent(run)) return;
@@ -235,22 +257,53 @@
       for (const track of active.stream.getAudioTracks()) track.enabled = !active.muted;
       emit(); return state();
     }
-    async function stopSpeaking() {
+    function pumpStop(run) {
+      if (run.stopInFlight || !run.pendingStop) return;
+      const control = run.pendingStop; run.pendingStop = null;
+      if (!isCurrent(run)) { control.resolve(); return; }
+      run.stopInFlight = control;
+      void (async () => {
+        const fence = control.fence;
+        try {
+          const result = await request('/sessions/' + run.sessionId + '/stop-speaking', { body: { request_id: uuid() }, signal: run.abort.signal, timeout: 5000 });
+          if (!isCurrent(run) || run.stopFence !== fence) return;
+          if (!Number.isSafeInteger(result.playback_epoch) || result.playback_epoch < 1) throw new VoiceError('network_error');
+          fence.acknowledgedEpoch = result.playback_epoch;
+          resumeFencedPlayback(run);
+        } catch {
+          if (isCurrent(run) && run.stopFence === fence) { fence.failed = true; run.playbackBlocked = true; notice = 'Playback is muted locally. The server could not confirm stopping speech. Select Enable speaker when ready.'; emit(); }
+        } finally {
+          run.stopInFlight = null; control.resolve(); pumpStop(run);
+        }
+      })();
+    }
+    function stopSpeaking() {
       const run = active;
-      if (!run?.sessionId || !isCurrent(run)) return;
+      if (!run?.sessionId || !isCurrent(run)) return Promise.resolve();
       const stopEpoch = run.stopEpoch = (run.stopEpoch || 0) + 1;
-      // Immediate local silence; server cancellation prevents future queued audio.
+      const fence = { generation: stopEpoch, acknowledgedEpoch: null, observedEpoch: null, failed: false };
+      run.stopFence = fence;
+      // Every click silences immediately. Serialize HTTP controls so an earlier
+      // local Stop cannot reach the server after a later one; while one is in
+      // flight, only the newest pending Stop needs another request.
       audio.muted = true;
-      try {
-        await request('/sessions/' + run.sessionId + '/stop-speaking', { body: { request_id: uuid() }, signal: run.abort.signal, timeout: 5000 });
-        if (isCurrent(run) && run.stopEpoch === stopEpoch) { audio.muted = false; phase = 'listening'; emit(); }
-      } catch {
-        if (isCurrent(run) && run.stopEpoch === stopEpoch) { run.playbackBlocked = true; notice = 'Playback is muted locally. The server could not confirm stopping speech. Select Enable speaker when ready.'; emit(); }
-      }
+      phase = 'listening'; notice = 'Speech paused. Speak again when you’re ready.'; emit();
+      return new Promise(resolve => {
+        if (run.pendingStop) run.pendingStop.resolve();
+        run.pendingStop = { fence, resolve }; pumpStop(run);
+      });
     }
     async function enableSpeaker() {
       const run = active; if (!run) return;
-      try { await audio.play(); if (isCurrent(run)) { audio.muted = false; run.playbackBlocked = false; notice = ''; emit(); } } catch { if (isCurrent(run)) { notice = REASONS.playback_blocked; emit(); } }
+      const stopEpoch = run.stopEpoch || 0;
+      try {
+        await audio.play();
+        if (isCurrent(run) && (run.stopEpoch || 0) === stopEpoch) {
+          audio.muted = false; run.stopFence = null; run.autoplayBlocked = false; run.playbackBlocked = false;
+          if (run.pendingStop) { run.pendingStop.resolve(); run.pendingStop = null; }
+          notice = ''; emit();
+        }
+      } catch { if (isCurrent(run)) { run.autoplayBlocked = true; run.playbackBlocked = true; notice = REASONS.playback_blocked; emit(); } }
     }
     function destroy() { if (destroyed) return; const run = active; active = null; epoch++; destroyed = true; checkAbort?.abort(); release(run); void closeRemote(run?.sessionId, true); }
     return { check, start, end, setMuted, stopSpeaking, enableSpeaker, destroy, state };

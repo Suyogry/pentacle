@@ -135,7 +135,7 @@ test('session ownership, explicit close and audio stop preserve backend tasks', 
   const f = fixture(t); const s = await f.start();
   assert.throws(() => f.service.read(s.session_id, 'other'), /voice_session_unavailable/);
   assert.throws(() => f.service.stopSpeaking(s.session_id, 'other'), /voice_session_unavailable/);
-  assert.deepEqual(f.service.stopSpeaking(s.session_id, 'owner'), { state: 'speech_stopped', work_continues: true });
+  assert.deepEqual(f.service.stopSpeaking(s.session_id, 'owner'), { state: 'speech_stopped', work_continues: true, playback_epoch: 1 });
   assert.equal((await f.service.closeSession(s.session_id, 'owner')).state, 'closed');
   assert.equal(f.transports[0].closed, 1); assert.equal(f.messages.length, 0);
 });
@@ -235,7 +235,7 @@ test('decision readback requires complete scope, finished playout and a later ex
   tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript: 'Query permission. Allow a query?' });
   tr.emit({ type: 'output_audio_buffer.stopped', response_id: 'readback' });
   assert.equal(r.decision.readback_finished, false, 'omitted read-only/once restriction must not arm');
-  tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript: 'Query permission. Allow a read-only query once?' });
+  tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript: 'Query permission. Allow a read-only query once? Please say your decision.' });
   assert.equal(r.decision.readback_finished, true);
   tr.emit({ type: 'response.done', response: { id: 'readback', status: 'completed', output: [] } });
   input(tr, 'audio2', 'Yes, allow that read-only query once.', 'audio1');
@@ -249,7 +249,7 @@ test('failed or interrupted readback and vague answers cannot authorize a pendin
   const f = fixture(t); await f.start(); const r = [...f.service.live.values()][0];
   f.questions([{ question_id: 'q4', state: 'open', envelope: { title: 'Query?', body: 'Run the query once?', options: [] } }]);
   r.epoch = 1; const decision = await f.service.presentDecision(r, { epoch: 1 }, 'q4');
-  r.decision.output_finished = true; r.decision.spoken_text = 'Query? Run the query once?'; r.decision.readback_interrupted = true;
+  r.decision.output_finished = true; r.decision.spoken_text = 'Query? Run the query once? Please say your decision.'; r.decision.readback_interrupted = true;
   f.service.armDecision(r); assert.equal(r.decision.readback_finished, false);
   r.decision.readback_interrupted = false; f.service.armDecision(r); r.epoch = 2;
   await assert.rejects(f.service.answerDecision(r, { id: 'vague', epoch: 2, text: 'Maybe, I am not sure.' }, decision.decision_id), /voice_decision_answer_uncertain/);
@@ -296,4 +296,98 @@ test('a final transcript is immutable and generic approval cannot become an unbo
   assert.ok(tr.sent.some(e => e.item?.output?.includes('voice_decision_requires_bound_answer')));
   tr.emit({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'approval', transcript: 'Run all queries.' });
   await tick(); assert.equal(tr.closed, 1);
+});
+
+test('added negation, changed numbers and changed operators cannot arm a permission', async t => {
+  const f = fixture(t); await f.start(); const r = [...f.service.live.values()][0]; r.epoch = 1;
+  f.questions([{ question_id: 'exact', state: 'open', envelope: {
+    title: 'Query permission', body: 'Allow writes where amount <= 1.5 once?', options: [] } }]);
+  await f.service.presentDecision(r, { epoch: 1 }, 'exact');
+  r.decision.output_finished = true;
+  for (const spoken of [
+    'Query permission. Do not allow writes where amount <= 1.5 once? Please say your decision.',
+    'Query permission. Allow writes where amount <= 15 once? Please say your decision.',
+    'Query permission. Allow writes where amount >= 1.5 once? Please say your decision.',
+    'Query permission. Allow writes where amount <= -1.5 once? Please say your decision.',
+  ]) { r.decision.spoken_text = spoken; f.service.armDecision(r); assert.equal(r.decision.readback_finished, false, spoken); }
+  r.decision.spoken_text = 'Query permission. Allow writes where amount <= 1.5 once? Please say your decision.';
+  f.service.armDecision(r); assert.equal(r.decision.readback_finished, true);
+});
+
+for (const status of ['failed', 'cancelled', 'incomplete']) {
+  test(`${status} response consumes that turn without paid inference retry or later task revival`, async t => {
+    const f = fixture(t); await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
+    response(tr, 'failed', [], status); f.service.sweep();
+    assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
+    assert.equal([...f.service.live.values()][0].pending, null);
+    input(tr, 'new', 'Just explain what a compiler is.', 'old'); response(tr, 'fresh', []);
+    assert.equal(f.messages.length, 0);
+    const fresh = f.store.list('turn').find(turn => turn.item_ids.includes('new'));
+    assert.equal(fresh.text, 'Just explain what a compiler is.');
+  });
+}
+
+test('Stop Speaking while response creation is pending cannot regenerate the old command', async t => {
+  const f = fixture(t); const s = await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
+  f.service.stopSpeaking(s.session_id, 'owner'); response(tr, 'late-created', [call()], 'cancelled');
+  f.service.sweep(); assert.equal(f.messages.length, 0);
+  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
+});
+
+test('response creation rejection is correlated, recorded, and permits a fresh utterance only', async t => {
+  const f = fixture(t); await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
+  const first = tr.sent.find(e => e.type === 'response.create');
+  tr.emit({ type: 'error', error: { event_id: first.event_id, code: 'invalid_request_error' } });
+  assert.equal([...f.service.live.values()][0].pending, null);
+  assert.equal(f.store.get('response', first.event_id).state, 'response_rejected');
+  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
+  input(tr, 'new', 'Explain the analysis instead.', 'old'); response(tr, 'fresh', []);
+  assert.equal(f.messages.length, 0);
+});
+
+test('unacknowledged response creation times out once and late responses cannot dispatch', async t => {
+  const f = fixture(t); await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
+  const first = tr.sent.find(e => e.type === 'response.create');
+  f.advance(11000); f.service.sweep();
+  assert.equal([...f.service.live.values()][0].pending, null);
+  assert.equal(f.store.get('response', first.event_id).state, 'response_start_timeout');
+  tr.emit({ type: 'response.created', response: { id: 'late', metadata: first.response.metadata } });
+  tr.emit({ type: 'response.done', response: { id: 'late', status: 'completed', output: [call()] } });
+  assert.equal(f.messages.length, 0);
+  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
+});
+
+test('Stop Speaking fences old audio and queued notices until a new committed user turn', async t => {
+  const f = fixture(t); const s = await f.start(); const tr = f.transports[0]; const r = [...f.service.live.values()][0];
+  input(tr, 'old', 'Explain the task.'); const original = tr.sent.find(e => e.type === 'response.create');
+  assert.equal(original.response.metadata.voice_playback_epoch, '0');
+  assert.equal(f.service.stopSpeaking(s.session_id, 'owner').playback_epoch, 1);
+  response(tr, 'old-response', [], 'cancelled');
+  f.service.queueNotice(r, 'A task update arrived.');
+  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
+  input(tr, 'new', 'What was the result?', 'old');
+  const fresh = tr.sent.filter(e => e.type === 'response.create').at(-1);
+  assert.equal(fresh.response.metadata.voice_playback_epoch, '1');
+  assert.notEqual(fresh.response.metadata.voice_turn, original.response.metadata.voice_turn);
+});
+
+test('slow bounded provider setup starts the authenticated control lease only when the offer is ready', async t => {
+  const f = fixture(t); let resume;
+  const original = f.provider.create;
+  f.provider.create = async options => { await new Promise(resolve => { resume = resolve; }); return original(options); };
+  const start = f.start(); f.advance(26000); f.service.sweep();
+  assert.equal([...f.service.live.values()][0].closing, false);
+  resume(); const s = await start;
+  assert.equal(f.service.read(s.session_id, 'owner').state, 'listening');
+});
+
+test('an acknowledged response that never finishes is bounded without replaying old speech', async t => {
+  const f = fixture(t); const s = await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
+  const request = tr.sent.find(e => e.type === 'response.create');
+  tr.emit({ type: 'response.created', response: { id: 'stalled', metadata: request.response.metadata } });
+  for (let n = 0; n < 3; n++) { f.advance(16000); f.service.read(s.session_id, 'owner'); }
+  f.service.sweep();
+  assert.equal(f.store.get('response', request.event_id).state, 'response_finish_timeout');
+  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
+  assert.equal(f.messages.length, 0);
 });

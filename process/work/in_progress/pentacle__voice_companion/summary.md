@@ -5,7 +5,7 @@ type: work
 status: in_progress
 canonical: false
 created_at: '2026-12-01'
-updated_at: '2026-12-01'
+updated_at: '2026-12-02'
 source_path: work/in_progress/pentacle__voice_companion/summary.md
 machine: local
 owner: maintainer
@@ -14,5 +14,7 @@ summary: Server-owned conversational voice and native CarPlay client integration
 related: [spec_pentacle__voice_companion]
 ---
 
-Independent spec QA accepted. Implementation in progress. Existing runtime unchanged. Implementation and native/live
-acceptance remain outstanding; see spec.md for contract and prerequisites.
+Independent spec QA accepted. Server/browser source and mobile source implemented
+on isolated feature branches; first independent QA repairs underway. Current live
+installation is unchanged. Native/provider/acoustic acceptance remains active and
+requires external prerequisites; this item is not complete or deployed.
