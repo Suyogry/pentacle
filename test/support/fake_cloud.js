@@ -14,7 +14,8 @@ let shared = null; let users = 0;
 
 // One test CA per test file; released when the last user's test ends.
 function tlsFor(t) {
-  if (!shared) shared = createTestTls({ names: NAMES, ips: [] });
+  // The IP entry lets an IP-literal local profile verify without test seams.
+  if (!shared) shared = createTestTls({ names: NAMES, ips: ['127.0.0.1'] });
   users++;
   t.after(() => { if (--users === 0) { shared.cleanup(); shared = null; } });
   return shared;

@@ -10,7 +10,8 @@
 //
 // Request faults: status (status + code), first_byte (delayMs), stall
 // (afterBytes, delayMs), hang_upload, abort (afterBytes), short_eof
-// (bytes), odd_byte, redirect, cors, multipart.
+// (bytes), odd_byte, redirect, cors (wildcard CORS), origin_accepted (Origin
+// accepted without CORS headers), multipart.
 // Health faults: loading, revision, malformed, oversize, missing_field,
 // unauthorized, missing_route, status (status + code).
 // Lifecycle: await sim.sleep() refuses connections; await sim.wake() recovers.
@@ -61,7 +62,7 @@ function multipart(body, type) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function speechSimulator(t, { seed = 7, tokens = { stt: 'mac-stt-token-' + 's'.repeat(24), tts: 'mac-tts-token-' + 't'.repeat(24) },
+async function speechSimulator(t, { name = 'mac.test', seed = 7, tokens = { stt: 'mac-stt-token-' + 's'.repeat(24), tts: 'mac-tts-token-' + 't'.repeat(24) },
   models = { stt: 'local-stt', tts: 'local-tts' }, revision = 'rev-1', voice = 'default',
   transcript = () => 'simulated transcript', speech = (input, index) => Buffer.alloc(9600, 50 + (index % 50)) } = {}) {
   const tls = tlsFor(t);
@@ -83,7 +84,7 @@ async function speechSimulator(t, { seed = 7, tokens = { stt: 'mac-stt-token-' +
     const body = Buffer.concat(chunks);
     // Exact Host (the approved name and port) and no browser Origin.
     if (req.headers.host !== sim.host) return error(res, 421, 'invalid_request_error');
-    if (req.headers.origin !== undefined && fault?.kind !== 'cors') return error(res, 403, 'permission_denied');
+    if (req.headers.origin !== undefined && !['cors', 'origin_accepted'].includes(fault?.kind)) return error(res, 403, 'permission_denied');
     if (!capability) return error(res, 404, 'not_found');
     if (req.headers.authorization !== 'Bearer ' + sim.tokens[capability]) return error(res, 401, 'authentication_error');
     if (url.pathname.startsWith('/health/')) {
@@ -117,8 +118,7 @@ async function speechSimulator(t, { seed = 7, tokens = { stt: 'mac-stt-token-' +
             || wav.readUInt16LE(34) !== 16) return error(res, 415, 'unsupported_format');
         const pcm = wav.subarray(44);
         const text = await sim.transcript(pcm, entry);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        if (fault?.kind === 'cors') res.setHeader?.('access-control-allow-origin', '*');
+        res.writeHead(200, { 'content-type': 'application/json', ...(fault?.kind === 'cors' ? { 'access-control-allow-origin': '*' } : {}) });
         return res.end(JSON.stringify({ text }));
       }
       let input;
@@ -129,7 +129,7 @@ async function speechSimulator(t, { seed = 7, tokens = { stt: 'mac-stt-token-' +
       let audio = sim.speech(input.input, index);
       if (fault?.kind === 'odd_byte') audio = Buffer.concat([audio, Buffer.from([1])]);
       if (fault?.kind === 'short_eof') audio = audio.subarray(0, fault.bytes);
-      res.writeHead(200, { 'content-type': 'audio/pcm' });
+      res.writeHead(200, { 'content-type': 'audio/pcm', ...(fault?.kind === 'cors' ? { 'access-control-allow-origin': '*' } : {}) });
       let sent = 0;
       while (sent < audio.length) {
         if (res.destroyed) { sim.aborted++; return; }
@@ -160,14 +160,14 @@ async function speechSimulator(t, { seed = 7, tokens = { stt: 'mac-stt-token-' +
     fs.writeFileSync(sim.tokenFile[c], sim.tokens[c], { mode: 0o600 });
   }
   sim.port = await listen(0);
-  sim.host = 'mac.test:' + sim.port;
+  sim.host = name + ':' + sim.port;
   sim.origin = 'https://' + sim.host;
   sim.sleep = close;                    // Mac asleep: connections refused
   sim.wake = () => listen(sim.port);    // recovery on the same address
   t.after(close);
   // A local profile object for this service, as the loader would produce.
   sim.profile = (capability, change = {}) => ({ id: 'mac-' + capability, capability, route: 'local', protocol: 'openai-http',
-    origin: sim.origin, host: 'mac.test', base: sim.origin + '/v1', model: sim.models[capability],
+    origin: sim.origin, host: name, base: sim.origin + '/v1', model: sim.models[capability],
     voice: capability === 'tts' ? sim.voice : null, dialect: 'contract', credentialFile: sim.tokenFile[capability],
     credentialIdentity: 'sim:' + capability, enrolled: ['127.0.0.1'], ca: null, expectedRevision: sim.revision,
     receiptFile: null, ...change });
