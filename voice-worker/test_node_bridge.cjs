@@ -1,7 +1,9 @@
 'use strict';
-// Test-only bridge: runs the actual Node controller, pipeline and MediaWorker
-// client against a real media worker, with a loopback fake of the OpenAI API.
-// argv: <worker base URL> <worker token file>. Prints {"url"} when ready.
+// Test-only bridge: runs the actual Node controller, pipeline, router and
+// MediaWorker client against a real media worker. Reasoning and cloud speech
+// use an HTTPS loopback stand-in for the OpenAI API; in `local` mode STT and
+// TTS are routed local-first through the simulated Mac speech service.
+// argv: <worker base URL> <worker token file> [cloud|local]. Prints {"url"} when ready.
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -9,24 +11,25 @@ const os = require('node:os');
 const path = require('node:path');
 const { VoiceCompanion } = require('../server/voice_companion');
 const { MediaWorker } = require('../server/speech/media');
-const { OpenAISpeech, OpenAIResponses } = require('../server/speech/openai');
+const { fakeCloud } = require('../test/support/fake_cloud');
+const { speechSimulator } = require('../test/support/speech_simulator');
 
 const sse = events => events.map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join('');
 const tone = Array.from({ length: 12000 }, (_, i) => Math.round(8000 * Math.sin(2 * Math.PI * 440 * i / 24000)));
 const pcm = Buffer.alloc(tone.length * 2); tone.forEach((v, i) => pcm.writeInt16LE(v, i * 2));
+const SAID = 'Investigate the build, but do not modify production.';
 
 async function main() {
-  const [base, tokenFile] = process.argv.slice(2);
-  const state = { stt: [], tts: [], responses: 0, messages: [] };
-  const api = http.createServer(async (req, res) => {
-    const chunks = []; for await (const c of req) chunks.push(c);
-    const body = Buffer.concat(chunks);
+  const [base, tokenFile, mode = 'cloud'] = process.argv.slice(2);
+  const cleanups = [];
+  const t = { after: fn => cleanups.push(fn) }; // node:test-style cleanup for the shared fixtures
+  const state = { mode, stt: [], tts: [], responses: 0, messages: [], cloud_stt: 0, cloud_tts: 0, local_stt: 0, local_tts: 0 };
+  const cloud = await fakeCloud(t, async (req, res) => {
     if (req.url === '/v1/audio/transcriptions') {
-      const riff = body.indexOf('RIFF'); state.stt.push(body.readUInt32LE(riff + 40));
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ text: 'Investigate the build, but do not modify production.' }));
+      const riff = req.body.indexOf('RIFF'); state.stt.push(req.body.readUInt32LE(riff + 40)); state.cloud_stt++;
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ text: SAID }));
     } else if (req.url === '/v1/audio/speech') {
-      state.tts.push(JSON.parse(body).input);
+      state.tts.push(JSON.parse(req.body).input); state.cloud_tts++;
       res.writeHead(200, { 'content-type': 'audio/pcm' });
       for (let at = 0; at < pcm.length; at += 4801) res.write(pcm.subarray(at, at + 4801)); // odd chunk boundaries
       res.end();
@@ -40,22 +43,40 @@ async function main() {
       res.end(sse([{ type: 'response.created', response: { id } }, { type: 'response.completed', response: { id, status: 'completed', output } }]));
     } else { res.writeHead(404); res.end(); }
   });
-  await new Promise(r => api.listen(0, '127.0.0.1', r));
-  const origin = 'http://127.0.0.1:' + api.address().port;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-bridge-'));
+  cleanups.push(() => fs.rmSync(directory, { recursive: true, force: true }));
   const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, 'sk-fixture-' + 'k'.repeat(40), { mode: 0o600 });
   const config = { enabled: true, origin: 'http://127.0.0.1:7795', authority: '127.0.0.1:7795', assistant: 'home:assistant',
     stateDir: directory, keyFile, reasoningModel: 'reason-fixture', cloudSttModel: 'stt-fixture',
     cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture', mediaURL: base, mediaTokenFile: tokenFile,
     maxSessionMs: 1800000, idleMs: 300000, maxActive: 2 };
+  let loaded = cloud.profiles(config);
+  if (mode === 'local') {
+    const sim = await speechSimulator(t, {
+      transcript: audio => { state.stt.push(audio.length); state.local_stt++; return SAID; },
+      speech: input => { state.tts.push(input); state.local_tts++; return pcm; },
+    });
+    const profiles = ['stt', 'tts'].map(capability => {
+      const receiptFile = path.join(directory, capability + '.receipt.json');
+      const profile = sim.profile(capability, { receiptFile });
+      fs.writeFileSync(receiptFile, JSON.stringify({ receipt: 'pentacle-speech-qualification/1', capability, model: profile.model,
+        revision: profile.expectedRevision, origin: profile.origin, enrolled_addresses: profile.enrolled, contract_suite: 'pass',
+        created_at: new Date().toISOString(), accuracy: capability === 'stt' ? { set_version: 'bridge-1', utterances: 40,
+          critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null }), { mode: 0o600 });
+      return profile;
+    });
+    loaded = { ...loaded, source: 'file', policy: { stt: 'local-first', tts: 'local-first' }, profiles: [...profiles, ...loaded.profiles] };
+  }
   const chat = { connected: true,
     snapshot: () => ({ sessions: [{ stream_id: 'home:assistant', session_kind: 'assistant_composite', status: 'open' }] }),
     sendMessage: async input => { state.messages.push(input.text); return { action_committed: true, delivery: 'landed' }; },
     getSendReceipt: async () => ({ receipts: [] }), sendCommand: async () => ({}) };
   const media = new MediaWorker(config);
-  const companion = new VoiceCompanion({ config, chat, media,
-    speech: new OpenAISpeech(config, { origin }), responses: new OpenAIResponses(config, { origin }) });
-  for (let i = 0; i < 100 && !media.readiness().ready; i++) await new Promise(r => setTimeout(r, 20));
+  const companion = new VoiceCompanion({ config, chat, media, loaded, transport: cloud.transport });
+  await companion.cloudCheck.settled;
+  for (let i = 0; i < 100 && !(media.readiness().ready && [...companion.health.values()].every(h => h.ready())); i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
   let session = null;
   const control = http.createServer(async (req, res) => {
     const chunks = []; for await (const c of req) chunks.push(c);
@@ -67,15 +88,21 @@ async function main() {
         res.end(JSON.stringify({ sdp: session.sdp }));
       } else if (req.url === '/state') {
         if (session) companion.read(session.session_id, 'owner'); // keeps the authenticated control lease
-        res.end(JSON.stringify(state));
+        const status = companion.status();
+        res.end(JSON.stringify({ ...state, routes: { stt: status.speech.stt.route, tts: status.speech.tts.route } }));
       } else if (req.url === '/close') {
         res.end(JSON.stringify(await companion.closeSession(session.session_id, 'owner')));
       } else { res.writeHead(404); res.end(); }
     } catch (error) { res.writeHead(500); res.end(JSON.stringify({ error: error.code || String(error) })); }
   });
   await new Promise(r => control.listen(0, '127.0.0.1', r));
-  process.stdout.write(JSON.stringify({ url: 'http://127.0.0.1:' + control.address().port, ready: media.readiness().ready }) + '\n');
-  const stop = async () => { await companion.close(); api.close(); control.close(); fs.rmSync(directory, { recursive: true, force: true }); process.exit(0); };
+  process.stdout.write(JSON.stringify({ url: 'http://127.0.0.1:' + control.address().port,
+    ready: companion.status().ready && media.readiness().ready }) + '\n');
+  const stop = async () => {
+    await companion.close(); control.close();
+    for (const fn of cleanups.reverse()) { try { await fn(); } catch { /* best effort */ } }
+    process.exit(0);
+  };
   process.on('SIGTERM', stop);
 }
 main().catch(error => { process.stderr.write(String(error && error.stack || error)); process.exit(1); });

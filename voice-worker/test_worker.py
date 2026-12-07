@@ -297,6 +297,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_node_controller_and_real_worker_complete_a_cloud_turn_over_webrtc(self):
+        state = await self.node_turn("cloud")
+        self.assertEqual((state["cloud_stt"], state["local_stt"], state["local_tts"]), (1, 0, 0))
+        self.assertGreater(state["cloud_tts"], 0)
+
+    async def test_node_controller_and_real_worker_complete_a_local_first_turn_through_the_simulator(self):
+        state = await self.node_turn("local")
+        self.assertEqual(state["routes"], {"stt": "local", "tts": "local"})
+        self.assertEqual((state["local_stt"], state["cloud_stt"], state["cloud_tts"]), (1, 0, 0), "no cloud speech request")
+        self.assertGreater(state["local_tts"], 0)
+
+    async def node_turn(self, mode):
         import os
         import shutil
         with tempfile.TemporaryDirectory() as root:
@@ -305,7 +316,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             key.chmod(0o600)
             node = os.environ.get("PENTACLE_TEST_NODE") or shutil.which("node")
             child = await asyncio.create_subprocess_exec(node, str(Path(__file__).with_name("test_node_bridge.cjs")),
-                self.base, str(key), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                self.base, str(key), mode, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
                 ready = json.loads(await asyncio.wait_for(child.stdout.readline(), 10))
                 self.assertTrue(ready["ready"], "Node probed the real worker's media health")
@@ -348,6 +359,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.02)
                 self.assertEqual(self.service.calls, {}, "End released the worker call")
+                return state
             finally:
                 child.terminate()
                 try:
