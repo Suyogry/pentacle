@@ -18,9 +18,9 @@ server** only. On the home server:
 | --- | --- |
 | Media worker (`voice-worker/worker.py`) | Terminates WebRTC, detects where each utterance starts and ends (WebRTC VAD), and plays audio it is given. Runs no speech model and holds no credentials beyond its own loopback token. |
 | Web host (Node) | Owns sessions, turn authority, the OpenAI API key, conversation state, task dispatch and receipts. |
-| Speech-to-text | One completed utterance per request to OpenAI `/v1/audio/transcriptions`. |
+| Speech-to-text | One completed utterance per request to `/v1/audio/transcriptions`: OpenAI, or optionally your own local speech service first. |
 | Conversation | OpenAI Responses API (`store: false`); Pentacle keeps the bounded history. |
-| Text-to-speech | Streamed PCM from OpenAI `/v1/audio/speech`. |
+| Text-to-speech | Streamed PCM from `/v1/audio/speech`: OpenAI, or optionally your local speech service first. |
 
 Recognition, conversation and speech output are separately configured. Speech
 services return audio or text only; they receive no task, daemon or tool authority.
@@ -33,9 +33,10 @@ Pro/Business plans may have API credits that must first be activated for an API
 organization; see [API credit benefits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
 The speaking voice is AI-generated; the Voice page says so before you start.
 
-A local-first option, where a separately operated speech service (for example on
-a Mac) handles STT and TTS with automatic cloud fallback, is planned and not yet
-implemented. Its interface contract is in
+Optionally, a speech service you run yourself (for example on a Mac) can handle
+STT and TTS first, with automatic fallback to OpenAI. See
+[Local speech service](#local-speech-service-optional) below. Its interface
+contract is in
 [the speech routing work item](../process/work/in_progress/pentacle__speech_routing/_artifacts/mac_service_contract.md).
 
 ## Server setup
@@ -116,6 +117,110 @@ Enter this **web host's** HTTPS origin and web-login token in the native voice
 settings, or choose Tailscale identity mode. The native client never receives the
 OpenAI key. Native CarPlay requires the separate iOS build, entitlement and
 qualification described in the mobile repository's voice guide.
+
+### Local speech service (optional)
+
+Without further setup, speech uses the `PENTACLE_VOICE_CLOUD_*` variables above.
+To add your own service, write a private profiles file (owner-owned, mode `0600`,
+at most 64 KiB) and name it in the web host's launch environment:
+
+```sh
+export PENTACLE_VOICE_SPEECH_PROFILES="$HOME/.config/pentacle-voice/speech-profiles.json"
+```
+
+With a profiles file, remove the `PENTACLE_VOICE_CLOUD_STT_MODEL`,
+`_TTS_MODEL` and `_TTS_VOICE` variables (keeping both is a startup error). The
+reasoning variables and key stay as they are.
+
+```json
+{
+  "version": 1,
+  "policy": { "stt": "local-first", "tts": "local-first" },
+  "profiles": [
+    { "id": "mac-stt", "capability": "stt", "route": "local", "protocol": "openai-http",
+      "base_url": "https://mac.example-tailnet.ts.net/v1", "model": "local-stt",
+      "credential_file": "/private/path/mac-stt.token", "error_dialect": "contract",
+      "enrolled_addresses": ["100.101.102.103"], "ca_file": null,
+      "expected_revision": "your-pinned-revision",
+      "qualification_receipt": "/private/path/mac-stt.receipt.json" },
+    { "id": "mac-tts", "capability": "tts", "route": "local", "protocol": "openai-http",
+      "base_url": "https://mac.example-tailnet.ts.net/v1", "model": "local-tts", "voice": "default",
+      "credential_file": "/private/path/mac-tts.token", "error_dialect": "contract",
+      "enrolled_addresses": ["100.101.102.103"], "ca_file": null,
+      "expected_revision": "your-pinned-revision",
+      "qualification_receipt": "/private/path/mac-tts.receipt.json" },
+    { "id": "openai-stt", "capability": "stt", "route": "cloud", "protocol": "openai-http",
+      "base_url": "https://api.openai.com/v1", "model": "<transcription-model>",
+      "credential_file": "/private/path/openai.key", "error_dialect": "openai" },
+    { "id": "openai-tts", "capability": "tts", "route": "cloud", "protocol": "openai-http",
+      "base_url": "https://api.openai.com/v1", "model": "<speech-model>", "voice": "<voice-name>",
+      "credential_file": "/private/path/openai.key", "error_dialect": "openai" }
+  ]
+}
+```
+
+- `policy` per capability: `local-first` (local when ready, otherwise cloud),
+  `cloud-only` or `local-only` (never falls back). At most one local and one
+  cloud profile per capability.
+- `enrolled_addresses` lists every address your service's name may resolve to
+  (private ranges, CGNAT/Tailscale `100.64.0.0/10`, or loopback). A name that
+  resolves anywhere else is refused before anything is sent. Cloud names may
+  never resolve to private or special addresses; voice stays not ready until
+  they resolve correctly.
+- Each credential file belongs to exactly one service. Reusing a key, including
+  through a symlink, hard link or copy, is refused, so your OpenAI key can never
+  be sent to your own service and the reverse.
+- `ca_file` (optional) trusts a private CA for that profile only.
+- Requests never follow redirects and never use a system proxy.
+- Unknown keys or any invalid value stop voice from starting with a
+  `voice_speech_*` reason.
+
+**Qualifying the service.** A local profile is used only with a valid
+qualification receipt for exactly that origin, address set, model and revision.
+Run the client contract suite against your service:
+
+```sh
+node scripts/speech_contract_check.js --profiles "$PENTACLE_VOICE_SPEECH_PROFILES" \
+  --profile mac-tts --receipt-out /private/path/mac-tts.receipt.json
+```
+
+It prints the requests it will make, sends six bounded requests (health, auth,
+one real transcription or synthesis, errors and browser-Origin refusal) to that
+profile only, never contacts a cloud profile, and writes the receipt (`0600`)
+only if every check passes. A TTS profile is then usable. A local STT profile
+additionally needs a recorded accuracy result (`accuracy` in the receipt: at
+least 40 utterances, 20 critical cases, no false dispatch, intent rate at least
+0.95 and not below cloud). The contract suite writes `accuracy: null`, so local
+STT stays unused until that accuracy run is recorded. Restart the web host after
+writing a receipt. A revision change needs a new receipt.
+
+**Routing.** The web host checks `GET /health/ready/<stt|tts>` every 5 seconds
+(1 second deadline, no inference). Local is used only while its last check is
+good and recent. Two failed local requests within 30 seconds pause local use for
+15 seconds, then three good checks at least 5 seconds apart restore it; an
+authentication or quota error needs the same three good checks. Readiness is
+shared by all sessions on the host.
+
+- Recognition: the route is fixed when a spoken turn starts. Local is tried
+  first (3 s), then cloud once (12 s), within 15 s overall. A cloud attempt is
+  not started with less than 1.5 s left. Local is never re-adopted mid-turn.
+- Speech: the route is chosen per reply. If local fails before any audio, that
+  sentence is synthesized on cloud; if it fails mid-sentence, the queued audio
+  is cleared and the sentence restarts once on cloud. The rest of that reply
+  stays on cloud. Stop, new speech and End still interrupt immediately.
+- Fallback happens only for busy, unavailable, connection or authentication
+  failures. A policy refusal, quota, invalid input, malformed response or empty
+  transcript is never retried elsewhere.
+- Quota exhaustion blocks only the profile that reported it until the host
+  restarts. A healthy local route keeps working while the cloud profile is
+  blocked.
+
+`GET /api/voice/v1/status` reports, per capability, `speech.stt` and
+`speech.tts`: the policy, current route (`local`, `cloud` or `unavailable`),
+local state (`ready`, `not_ready`, `stale`, `circuit_open`, `setup_needed` or
+`unqualified`), model and revision, and the cloud profile's state
+(`configured_unverified`, `verified` or `quota_blocked`). It never includes
+credentials, addresses or receipt contents.
 
 ## Conversation and task behavior
 
@@ -205,7 +310,7 @@ voice is not biometric authentication.
   120 spoken segments, 120 reasoning requests and 120 turns. Utterances are at
   most 60 seconds; a group at most four utterances and 60 seconds of audio.
 - Replies are spoken as at most 8 sentence segments (1,600 characters). Speech
-  requests have first-byte (3 s), stall (2 s), attempt (45 s) and reply (60 s)
+  requests have first-byte (3 s cloud, 1.5 s local), stall (2 s), attempt (45 s) and reply (60 s)
   deadlines. At most 2 seconds of audio is queued ahead of playback.
 - Raw audio stays in memory and is discarded after recognition, failure or End.
   A private `voice.sqlite` stores text, request IDs, question bindings and
@@ -221,18 +326,24 @@ that web host normally, and stop the media worker.
 ## Validation and acceptance boundary
 
 ```sh
-node --test test/speech_core.test.js test/voice_companion_server.test.js test/voice_companion_browser.test.js
+node --test test/speech_core.test.js test/speech_transport.test.js test/speech_readiness.test.js \
+  test/speech_router.test.js test/speech_contract_check.test.js \
+  test/voice_companion_server.test.js test/voice_companion_browser.test.js
 cd voice-worker && <media-venv>/bin/python -m unittest test_worker
 ```
 
 `node test/voice_companion_visual.cjs` checks responsive browser assets with
-fixture responses. The Node suites drive the actual controller with real HTTP
-adapters against a loopback fake of the OpenAI API. The worker suite runs real
-WebRTC, real WebRTC VAD on silence, and a cross-process test in which a WebRTC
-microphone reaches one dispatched task and audible spoken receipt through the
-real worker and Node controller (set `PENTACLE_TEST_NODE` to choose Node).
+fixture responses. The Node suites drive the actual controller, router and
+transport over HTTPS loopback fakes of the OpenAI API and of the local speech
+service contract (`test/support/speech_simulator.js`, with switchable faults),
+using a test CA created per run with the system `openssl`. The worker suite runs
+real WebRTC, real WebRTC VAD on silence, and a cross-process test in which a
+WebRTC microphone reaches one dispatched task and audible spoken receipt through
+the real worker and Node controller, once on cloud speech and once local-first
+through the simulator (set `PENTACLE_TEST_NODE` to choose Node).
 
 These tests do not establish recognition accuracy, live provider compatibility,
+your own speech service's behaviour beyond the client contract suite,
 latency, acoustic behavior (echo, noise, quiet speech), native SDK compilation or
 CarPlay operation. Before everyday use, qualify the live provider, the signed
 native build, locked-phone operation, interruptions, car routes and task accuracy.
