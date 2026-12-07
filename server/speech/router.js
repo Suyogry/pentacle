@@ -9,8 +9,9 @@
 // re-checks readiness. Losing readiness applies at once; regaining it applies
 // only from the next group or reply.
 const { OpenAISpeech } = require('./openai');
+const { RealtimeSpeech } = require('./realtime');
 const { SpeechError } = require('./contract');
-const { requestClass } = require('./readiness');
+const { requestClass, receiptVerbatim } = require('./readiness');
 
 const STT = { overallMs: 15000, localMs: 3000, cloudMs: 12000, cloudFloorMs: 1500 };
 const TTS = { localFirstByteMs: 1500, cloudFirstByteMs: 3000 };
@@ -19,7 +20,13 @@ const REPLY_MEMORY = 256;
 class Router {
   constructor({ loaded, transport, health = new Map(), now = Date.now, adapter }) {
     this.loaded = loaded; this.health = health; this.now = now;
-    const make = adapter || (profile => new OpenAISpeech({ profile, loaded, transport }));
+    // Adapter by protocol. Realtime TTS plays progressively only while the
+    // local profile's current ready record declares verbatim_tts.
+    const make = adapter || (profile => profile.protocol === 'openai-realtime-ws'
+      ? new RealtimeSpeech({ profile, loaded, transport,
+        verbatim: (checked => () => checked && !!this.health.get(profile.id)?.ready()
+          && this.health.get(profile.id)?.declared?.verbatim_tts === true)(receiptVerbatim(profile)) })
+      : new OpenAISpeech({ profile, loaded, transport }));
     this.routes = {};
     for (const capability of ['stt', 'tts']) {
       const pick = route => loaded.profiles.find(p => p.capability === capability && p.route === route) || null;
@@ -140,8 +147,8 @@ class Router {
     const r = this.routes[capability];
     const route = this.localUsable(capability) ? 'local' : this.cloudUsable(capability) ? 'cloud' : 'unavailable';
     return { policy: r.policy, route,
-      local: r.local ? { ...(this.health.get(r.local.id)?.view() || {}), verified: this.verified.has(r.local.id) } : null,
-      cloud: r.cloud ? { state: this.blocked.has(r.cloud.id) ? 'quota_blocked' : this.verified.has(r.cloud.id) ? 'verified'
+      local: r.local ? { ...(this.health.get(r.local.id)?.view() || {}), protocol: r.local.protocol, verified: this.verified.has(r.local.id) } : null,
+      cloud: r.cloud ? { protocol: r.cloud.protocol, state: this.blocked.has(r.cloud.id) ? 'quota_blocked' : this.verified.has(r.cloud.id) ? 'verified'
         : 'configured_unverified', model: r.cloud.model } : null,
       fallback: r.policy === 'local-first' && !!r.cloud };
   }

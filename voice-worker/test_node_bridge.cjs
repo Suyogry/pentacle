@@ -2,8 +2,9 @@
 // Test-only bridge: runs the actual Node controller, pipeline, router and
 // MediaWorker client against a real media worker. Reasoning and cloud speech
 // use an HTTPS loopback stand-in for the OpenAI API; in `local` mode STT and
-// TTS are routed local-first through the simulated Mac speech service.
-// argv: <worker base URL> <worker token file> [cloud|local]. Prints {"url"} when ready.
+// TTS are routed local-first through the simulated Mac speech service; in
+// `local-ws` mode the same routes use the Realtime WebSocket protocol.
+// argv: <worker base URL> <worker token file> [cloud|local|local-ws]. Prints {"url"} when ready.
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -51,15 +52,17 @@ async function main() {
     cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture', mediaURL: base, mediaTokenFile: tokenFile,
     maxSessionMs: 1800000, idleMs: 300000, maxActive: 2 };
   let loaded = cloud.profiles(config);
-  if (mode === 'local') {
+  if (mode === 'local' || mode === 'local-ws') {
+    const protocol = mode === 'local-ws' ? 'openai-realtime-ws' : 'openai-http';
     const sim = await speechSimulator(t, {
       transcript: audio => { state.stt.push(audio.length); state.local_stt++; return SAID; },
       speech: input => { state.tts.push(input); state.local_tts++; return pcm; },
     });
     const profiles = ['stt', 'tts'].map(capability => {
       const receiptFile = path.join(directory, capability + '.receipt.json');
-      const profile = sim.profile(capability, { receiptFile });
-      fs.writeFileSync(receiptFile, JSON.stringify({ receipt: 'pentacle-speech-qualification/1', capability, model: profile.model,
+      const profile = sim.profile(capability, { receiptFile, protocol });
+      fs.writeFileSync(receiptFile, JSON.stringify({ receipt: 'pentacle-speech-qualification/1', capability, model: profile.model, protocol,
+        ...(protocol === 'openai-realtime-ws' && capability === 'tts' ? { verbatim_tts: true } : {}),
         revision: profile.expectedRevision, origin: profile.origin, enrolled_addresses: profile.enrolled, contract_suite: 'pass',
         created_at: new Date().toISOString(), accuracy: capability === 'stt' ? { set_version: 'bridge-1', utterances: 40,
           critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null }), { mode: 0o600 });

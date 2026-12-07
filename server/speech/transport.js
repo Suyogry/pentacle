@@ -121,6 +121,52 @@ class Transport {
   }
 }
 
+// One Realtime WebSocket (Wave 2b), under the same policy as `request`: the
+// approved origin only, every resolved address admitted and pinned, SNI and
+// certificate verification on the approved name, no agent or proxy, no
+// redirects and no compression. Resolves with the open socket; any upgrade
+// answer other than 101 rejects with the classified SpeechError.
+Transport.prototype.socket = async function socket(profile, url, { headers = {}, signal, maxPayload = 256 * 1024,
+  handshakeMs = this.timeoutMs } = {}) {
+  const target = new URL(url);
+  if (target.protocol !== 'wss:' || 'https://' + target.host !== profile.origin) {
+    throw new SpeechError('protocol', 'voice_speech_origin_refused');
+  }
+  if (signal?.aborted) throw signal.reason || new Error('aborted');
+  const pinned = await this.addresses(profile, target.hostname);
+  const ca = profile.ca || this.ca || undefined;
+  const WebSocket = require('ws');
+  const { errorFrom } = require('./contract');
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer); signal?.removeEventListener('abort', onAbort);
+      if (error) { try { ws.terminate(); } catch { /* not open */ } reject(error); } else resolve(value);
+    };
+    const ws = new WebSocket(target.href, {
+      ca, rejectUnauthorized: true, perMessageDeflate: false, followRedirects: false, maxPayload,
+      lookup: (hostname, options, callback) => {
+        if (options && options.all) callback(null, pinned.map(address => ({ address, family: net.isIP(address) })));
+        else callback(null, pinned[0], net.isIP(pinned[0]));
+      },
+      headers: { ...headers, Host: target.host },
+    });
+    const timer = setTimeout(() => finish(new Error('handshake timeout')), handshakeMs);
+    const onAbort = () => finish(signal.reason || new Error('aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    ws.once('unexpected-response', (request, response) => {
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        response.destroy(); finish(new SpeechError('protocol', 'voice_speech_redirect_refused')); return;
+      }
+      errorFrom({ status: response.statusCode, body: response }, profile.dialect)
+        .then(error => finish(error), () => finish(new SpeechError('protocol')));
+    });
+    ws.once('open', () => finish(null, ws));
+    ws.once('error', error => finish(error));
+  });
+};
+
 async function defaultResolver(host) {
   const list = await dns.promises.lookup(host, { all: true, verbatim: true });
   return list.map(entry => entry.address);

@@ -116,7 +116,7 @@ async function localMac(t, api) {
   });
 }
 
-function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' } } = {}) {
+function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' }, protocol = 'openai-http' } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'));
   const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, 'sk-fixture-' + 'k'.repeat(40), { mode: 0o600 });
   const config = { enabled: true, origin: 'http://127.0.0.1:7795', authority: '127.0.0.1:7795',
@@ -143,8 +143,9 @@ function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { st
     // qualification receipt for exactly this service.
     const profiles = ['stt', 'tts'].filter(c => policy[c] !== 'cloud-only').map(capability => {
       const receiptFile = path.join(directory, capability + '.receipt.json');
-      const profile = local.profile(capability, { receiptFile });
-      fs.writeFileSync(receiptFile, JSON.stringify({ receipt: 'pentacle-speech-qualification/1', capability, model: profile.model,
+      const profile = local.profile(capability, { receiptFile, protocol });
+      fs.writeFileSync(receiptFile, JSON.stringify({ receipt: 'pentacle-speech-qualification/1', capability, model: profile.model, protocol,
+        ...(protocol === 'openai-realtime-ws' && capability === 'tts' ? { verbatim_tts: true } : {}),
         revision: profile.expectedRevision, origin: profile.origin, enrolled_addresses: profile.enrolled, contract_suite: 'pass',
         created_at: '2026-12-06T10:00:00Z', accuracy: capability === 'stt' ? { set_version: 'fixture-1', utterances: 40,
           critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null }), { mode: 0o600 });
@@ -769,6 +770,41 @@ test('the Wave 1 authority chain in local-first mode: local STT and TTS, one con
   assert.ok(mac.requests.some(r => r.path === '/health/ready/stt') && mac.requests.some(r => r.path === '/health/ready/tts'));
 });
 
+// ---- Wave 2b: the same authority chain with both local capabilities on Realtime
+test('the Wave 1 authority chain over local Realtime sockets: one controller effect, cloud speech untouched', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api);
+  const f = fixture(t, { api, local: mac, protocol: 'openai-realtime-ws' });
+  api.script.push({ output: [fnCall('pentacle_request')] }, { output: [message('Sent.')] });
+  await f.start();
+  f.say('Investigate the build, but do not modify production.');
+  await until(() => f.messages.length === 1, 'dispatch');
+  await until(() => api.localTts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
+  assert.equal(f.messages.length, 1);
+  assert.equal(api.localStt.length, 1, 'recognized locally'); assert.equal(api.stt.length, 0);
+  assert.deepEqual(api.localTts, api.tts, 'every spoken line synthesized locally');
+  const sockets = mac.requests.filter(r => r.method === 'UPGRADE');
+  assert.ok(sockets.length >= 2 && sockets.every(r => r.host === mac.host));
+  assert.equal(mac.requests.filter(r => r.method === 'POST').length, 0, 'no HTTP speech request');
+  assert.ok(sockets.every(r => r.events.filter(e => e.type === 'response.create' || e.type === 'input_audio_buffer.commit').length === 1),
+    'one response or commit per socket');
+  assert.equal(f.store.list('request')[0].state, 'accepted');
+});
+
+test('local Realtime failover: a refused socket moves speech to cloud with no extra controller effect', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api);
+  const f = fixture(t, { api, local: mac, protocol: 'openai-realtime-ws' });
+  mac.wsFault.stt = { kind: 'upgrade_status', status: 503, code: 'service_unavailable' };
+  mac.wsFault.tts = { kind: 'upgrade_status', status: 503, code: 'service_unavailable' };
+  api.script.push({ output: [fnCall('pentacle_request')] }, { output: [message('Sent.')] });
+  await f.start();
+  f.say('Investigate the build, but do not modify production.');
+  await until(() => f.messages.length === 1, 'dispatch');
+  await until(() => api.tts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
+  assert.equal(f.messages.length, 1, 'exactly one controller effect');
+  assert.equal(api.stt.length, 1, 'one cloud transcription after the local refusal');
+  assert.equal(api.localStt.length, 0); assert.equal(api.localTts.length, 0);
+});
+
 test('status reports every capability route, local readiness and cloud state without secrets or addresses', async t => {
   const api = await fakeOpenAI(t); const mac = await localMac(t, api);
   const f = fixture(t, { api, local: mac, policy: { stt: 'local-first', tts: 'cloud-only' } });
@@ -776,10 +812,11 @@ test('status reports every capability route, local readiness and cloud state wit
   const status = f.service.status();
   assert.equal(status.ready, true);
   assert.deepEqual(status.speech.stt, { policy: 'local-first', route: 'local',
-    local: { state: 'ready', model: 'local-stt', revision: 'rev-1', declared: {}, verified: false },
-    cloud: { state: 'configured_unverified', model: 'stt-fixture' }, fallback: true });
+    local: { state: 'ready', model: 'local-stt', revision: 'rev-1', declared: { protocols: ['openai-http', 'openai-realtime-ws'] },
+      protocol: 'openai-http', verified: false },
+    cloud: { protocol: 'openai-http', state: 'configured_unverified', model: 'stt-fixture' }, fallback: true });
   assert.deepEqual(status.speech.tts, { policy: 'cloud-only', route: 'cloud', local: null,
-    cloud: { state: 'configured_unverified', model: 'tts-fixture' }, fallback: false });
+    cloud: { protocol: 'openai-http', state: 'configured_unverified', model: 'tts-fixture' }, fallback: false });
   assert.deepEqual(status.listening, { route: 'local', model: 'local-stt', verified: false }, 'verified only after a real request');
   assert.equal(status.speaking.route, 'cloud'); assert.equal(status.speaking.voice, 'voice-fixture');
   const text = JSON.stringify(status);

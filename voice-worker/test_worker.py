@@ -307,6 +307,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((state["local_stt"], state["cloud_stt"], state["cloud_tts"]), (1, 0, 0), "no cloud speech request")
         self.assertGreater(state["local_tts"], 0)
 
+    async def test_node_controller_and_real_worker_complete_a_local_realtime_turn_through_the_simulator(self):
+        state = await self.node_turn("local-ws")
+        self.assertEqual(state["routes"], {"stt": "local", "tts": "local"})
+        self.assertEqual((state["local_stt"], state["cloud_stt"], state["cloud_tts"]), (1, 0, 0), "no cloud speech request")
+        self.assertGreater(state["local_tts"], 0)
+
     async def node_turn(self, mode):
         import os
         import shutil

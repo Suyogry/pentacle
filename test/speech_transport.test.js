@@ -169,7 +169,7 @@ test('a valid profiles file loads; secrets and addresses stay canonical', t => {
 test('profile configuration refusals', t => {
   const cases = {
     voice_speech_profiles_conflict: [doc => doc, { PENTACLE_VOICE_CLOUD_STT_MODEL: 'x' }],
-    voice_speech_protocol_unsupported: [doc => { doc.profiles[0].protocol = 'openai-realtime-ws'; }],
+    voice_speech_profile_invalid: [doc => { doc.profiles[0].protocol = 'openai-realtime-wss'; }],
     voice_speech_base_url_invalid: [doc => { doc.profiles[0].base_url = 'http://mac.test/v1'; }],
     'voice_speech_base_url_invalid ': [doc => { doc.profiles[0].base_url = 'https://mac.test/v1/'; }],
     '  voice_speech_base_url_invalid': [doc => { doc.profiles[0].base_url = 'https://u:p@mac.test/v1'; }],

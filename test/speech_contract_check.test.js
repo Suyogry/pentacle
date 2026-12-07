@@ -13,14 +13,14 @@ const { fakeCloud, tlsFor } = require('./support/fake_cloud');
 const { speechSimulator } = require('./support/speech_simulator');
 const { runContractCheck } = require('../scripts/speech_contract_check');
 
-async function rig(t) {
+async function rig(t, protocol = 'openai-http') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-contract-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const keyFile = path.join(dir, 'openai.key'); fs.writeFileSync(keyFile, 'sk-cloud-' + 'q'.repeat(40), { mode: 0o600 });
   const cloud = await fakeCloud(t, (req, res) => { res.writeHead(500); res.end(); });
   const sim = await speechSimulator(t);
   const base = cloud.profiles({ keyFile, cloudSttModel: 'cloud-stt', cloudTtsModel: 'cloud-tts', cloudTtsVoice: 'alloy' });
-  const loaded = { ...base, policy: { stt: 'local-first', tts: 'local-first' }, profiles: [sim.profile('stt'), sim.profile('tts'), ...base.profiles] };
+  const loaded = { ...base, policy: { stt: 'local-first', tts: 'local-first' }, profiles: [sim.profile('stt', { protocol }), sim.profile('tts', { protocol }), ...base.profiles] };
   const run = async profileId => { const lines = []; const result = await runContractCheck({ loaded, profileId, transport: cloud.transport, log: l => lines.push(l) }); return { ...result, lines }; };
   return { sim, cloud, loaded, run };
 }
@@ -34,7 +34,8 @@ test('the conformant simulator passes both capabilities; requests are listed fir
     assert.equal(result.lines.filter(l => /^  \w+: /.test(l)).length, 6);
     assert.ok(result.lines.findIndex(l => /^(PASS|FAIL) /.test(l)) > 6, 'the list precedes every request');
     assert.deepEqual(Object.keys(result.receipt).sort(), ['accuracy', 'capability', 'contract_suite', 'created_at', 'enrolled_addresses',
-      'model', 'origin', 'receipt', 'revision']);
+      'model', 'origin', 'protocol', 'receipt', 'revision']);
+    assert.equal(result.receipt.protocol, 'openai-http');
     assert.equal(result.receipt.accuracy, null); assert.equal(result.receipt.contract_suite, 'pass');
     assert.equal(result.receipt.origin, r.sim.origin); assert.deepEqual(result.receipt.enrolled_addresses, ['127.0.0.1']);
   }
@@ -84,6 +85,38 @@ test('every observable fault mode fails the suite; a clean short EOF is the docu
   // short reply on the client; the service-side suite owns this case.
   r.sim.fault.tts = { kind: 'short_eof', bytes: 2400 };
   assert.equal((await r.run('mac-tts')).pass, true, 'documented exception');
+  assert.equal(r.cloud.requests.length, 0);
+});
+
+test('Realtime profiles: the conformant simulator passes; each Realtime fault fails; the receipt records protocol and verbatim', async t => {
+  const r = await rig(t, 'openai-realtime-ws');
+  for (const capability of ['stt', 'tts']) {
+    const result = await r.run('mac-' + capability);
+    assert.equal(result.pass, true, capability + ': ' + JSON.stringify(result.results.filter(x => !x.pass)));
+    assert.equal(result.results.length, capability === 'tts' ? 7 : 6);
+    assert.equal(result.receipt.protocol, 'openai-realtime-ws');
+    assert.equal(result.receipt.verbatim_tts, capability === 'tts' ? true : undefined);
+  }
+  const upgrades = r.sim.requests.filter(x => x.method === 'UPGRADE');
+  assert.equal(upgrades.length, 4 + 5, 'stt: valid, wrong credential, invalid input, origin; tts adds cancel');
+  assert.equal(r.sim.requests.filter(x => x.method !== 'UPGRADE' && !x.path.startsWith('/health')).length, 0, 'no HTTP speech request');
+  const faults = {
+    stt: [['health', { kind: 'http_only' }], ['wsFault', { kind: 'wrong_item' }], ['wsFault', { kind: 'origin_accepted' }],
+      ['wsFault', { kind: 'upgrade_status', status: 503, code: 'model_loading' }], ['wsFault', { kind: 'flood', count: 70 }],
+      ['wsFault', { kind: 'redirect' }]],
+    tts: [['health', { kind: 'http_only' }], ['wsFault', { kind: 'paraphrase' }], ['wsFault', { kind: 'function_call' }],
+      ['wsFault', { kind: 'text_output' }], ['wsFault', { kind: 'oversize' }], ['wsFault', { kind: 'ignore_cancel' }],
+      ['wsFault', { kind: 'origin_accepted' }], ['wsFault', { kind: 'no_transcript' }]],
+  };
+  for (const [capability, list] of Object.entries(faults)) {
+    for (const [where, fault] of list) {
+      r.sim.reset();
+      r.sim[where][capability] = { ...fault };
+      const result = await r.run('mac-' + capability);
+      assert.equal(result.pass, false, capability + ' ' + where + ' ' + JSON.stringify(fault));
+      assert.equal(result.receipt, null);
+    }
+  }
   assert.equal(r.cloud.requests.length, 0);
 });
 

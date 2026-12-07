@@ -1,5 +1,5 @@
 'use strict';
-// Speech provider profiles (Wave 2a). Loaded once at host start from a
+// Speech provider profiles (Wave 2a; Realtime WebSocket protocol in 2b). Loaded once at host start from a
 // private JSON file named by PENTACLE_VOICE_SPEECH_PROFILES; without it, the
 // Wave 1 cloud variables define one OpenAI STT and one OpenAI TTS profile.
 // Every rule here fails closed: an invalid file stops voice from starting.
@@ -13,6 +13,7 @@ const OPENAI_ORIGIN = 'https://api.openai.com';
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const POLICIES = ['local-first', 'cloud-only', 'local-only'];
+const PROTOCOLS = ['openai-http', 'openai-realtime-ws'];
 const KEYS = {
   common: ['id', 'capability', 'route', 'protocol', 'base_url', 'model', 'credential_file', 'error_dialect'],
   tts: ['voice'],
@@ -53,8 +54,7 @@ function checkProfile(raw, seen, openai) {
   for (const key of Object.keys(raw)) if (!allowed.has(key)) fail('voice_speech_profile_unknown_key');
   if (!ID.test(raw.id || '') || seen.has(raw.id)) fail('voice_speech_profile_id_invalid');
   seen.add(raw.id);
-  if (raw.protocol === 'openai-realtime-ws') fail('voice_speech_protocol_unsupported');
-  if (raw.protocol !== 'openai-http') fail('voice_speech_profile_invalid');
+  if (!PROTOCOLS.includes(raw.protocol)) fail('voice_speech_profile_invalid');
   if (!NAME.test(raw.model || '')) fail('voice_speech_model_invalid');
   if (capability === 'tts' && !NAME.test(raw.voice || '')) fail('voice_speech_voice_invalid');
   const { origin, host } = originOf(raw.base_url);
@@ -62,7 +62,7 @@ function checkProfile(raw, seen, openai) {
   const dialect = raw.error_dialect ?? (route === 'local' ? 'contract' : null);
   if (route === 'local' ? dialect !== 'contract' : !['openai', 'generic'].includes(dialect)) fail('voice_speech_dialect_invalid');
   if (origin === openai && dialect !== 'openai') fail('voice_speech_dialect_invalid');
-  const profile = { id: raw.id, capability, route, protocol: 'openai-http', origin, host, base: origin + '/v1',
+  const profile = { id: raw.id, capability, route, protocol: raw.protocol, origin, host, base: origin + '/v1',
     model: raw.model, voice: capability === 'tts' ? raw.voice : null, dialect, credentialFile: raw.credential_file,
     enrolled: [], ca: null, expectedRevision: null, receiptFile: null };
   if (route === 'cloud') {

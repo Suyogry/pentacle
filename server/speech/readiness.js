@@ -40,6 +40,9 @@ function qualified(profile) {
       || value.model !== profile.model || value.revision !== profile.expectedRevision || value.origin !== profile.origin
       || !sameSet(value.enrolled_addresses, profile.enrolled) || value.contract_suite !== 'pass'
       || typeof value.created_at !== 'string' || Number.isNaN(Date.parse(value.created_at))) return false;
+  // A receipt qualifies only its own protocol; receipts written before Wave 2b
+  // carry no protocol and mean openai-http.
+  if ((value.protocol ?? 'openai-http') !== profile.protocol) return false;
   if (profile.capability === 'tts') return true;
   const a = value.accuracy;
   return !!a && typeof a === 'object' && shortText(a.set_version, 100)
@@ -48,6 +51,13 @@ function qualified(profile) {
     && a.critical_preserved === true && a.false_dispatch === 0
     && finite(a.intent_rate) && a.intent_rate <= 1 && a.intent_rate >= 0.95
     && finite(a.cloud_intent_rate) && a.cloud_intent_rate <= 1 && a.intent_rate >= a.cloud_intent_rate;
+}
+
+// True only when this profile's valid receipt records that the contract suite
+// checked verbatim Realtime output (transcript equal to the input).
+function receiptVerbatim(profile) {
+  if (profile.route !== 'local' || profile.protocol !== 'openai-realtime-ws' || profile.capability !== 'tts' || !qualified(profile)) return false;
+  try { return JSON.parse(readPrivate(profile.receiptFile, 16384).text).verbatim_tts === true; } catch { return false; }
 }
 
 // ---- probe classification --------------------------------------------------
@@ -95,7 +105,10 @@ function readyRecord(record, profile) {
       && Array.isArray(record.output_formats) && record.output_formats.includes('pcm16le-mono-24000')
       && record.streaming_output === true && finite(record.last_warmup_first_byte_ms)
       && finite(record.last_warmup_real_time_factor))) return null;
-  return declared(record, c);
+  const out = declared(record, c);
+  // A Realtime profile needs the service to declare that protocol.
+  if (out && profile.protocol === 'openai-realtime-ws' && !(out.protocols || []).includes('openai-realtime-ws')) return null;
+  return out;
 }
 
 // Outcome of one completed probe: good | not_ready | transient | setup.
@@ -305,5 +318,5 @@ class CloudCheck {
   close() { this.closed = true; this.clearTimer(this.timer); this.resolve?.(); }
 }
 
-module.exports = { Health, Prober, CloudCheck, qualified, classifyResponse, classifyError, requestClass, declared,
+module.exports = { receiptVerbatim, Health, Prober, CloudCheck, qualified, classifyResponse, classifyError, requestClass, declared,
   PROBE_INTERVAL_MS, PROBE_DEADLINE_MS, STALE_MS, CIRCUIT_HOLD_MS, CIRCUIT_WINDOW_MS };
