@@ -260,6 +260,12 @@ test('accept-failed: records operator acceptance of a sealed failed attempt 1 an
   assert.equal(qualified(r.profile, LOCAL), false, 'a failed attempt alone does not qualify');
   assert.throws(() => accept({ policy: 'local-first' }), /local-only/);
   assert.throws(() => accept({ reasoningInfo: { reasoning_provider: 'codex', reasoning_model: 'haiku' } }), /not the configured reasoner/);
+  const receiptFile = r.profile.receiptFile;
+  fs.mkdirSync(receiptFile + '.contract'); // the backup write fails
+  assert.throws(() => accept(), /EISDIR/, 'receipt write fails');
+  fs.rmdirSync(receiptFile + '.contract');
+  assert.ok(!r.lines().some(l => l.type === 'accepted'), 'no acceptance logged when the receipt was not written');
+  assert.equal(JSON.parse(fs.readFileSync(receiptFile, 'utf8')).accuracy, null);
   assert.equal(accept().state, 'accepted');
   const a = r.receipt().accuracy;
   assert.equal(a.decision, 'operator_accepted'); assert.equal(a.critical_preserved, false); assert.equal(a.attempt, 1);

@@ -268,8 +268,8 @@ function acceptFailed({ set, profile, policy, reasoningInfo, log = console.log }
       ...metrics, reference_intent_rate: first.reference_intent_rate, cloud_intent_rate: null, baseline: 'none',
       reasoning_provider: first.reasoning_provider, reasoning_model: first.reasoning_model, cli_version: first.cli_version,
       decision: 'operator_accepted', accepted_at: new Date().toISOString() };
-    attempts.append({ type: 'accepted', attempt_id: first.attempt_id, decision: 'operator_accepted' });
     writeAccuracy(profile.receiptFile, accuracy);
+    attempts.append({ type: 'accepted', attempt_id: first.attempt_id, decision: 'operator_accepted' });
     log('Recorded your acceptance of failed attempt 1 (intent ' + (metrics.intent_rate * 100).toFixed(1) + '%, critical preserved '
       + metrics.critical_preserved + '). Restart the web host to use local STT.');
     return { state: 'accepted', accuracy };

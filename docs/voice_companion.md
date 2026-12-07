@@ -310,6 +310,9 @@ The receipt then records the attempt's measured numbers with
 `decision: "operator_accepted"`. Acceptance cannot waive the minimum set size,
 the reasoner binding or zero false dispatches: an attempt where a "do not do it"
 item became a task can never be accepted. It never qualifies `local-first`.
+Acceptance covers only that STT model revision and that reasoning model: a new
+STT revision needs its own run, and changing the reasoning provider or model
+leaves this revision unqualified for the same set (its first attempt is used).
 A spoken request reaches the assistant as transcribed, without a confirmation
 step, so an accepted model's misheard words can change a task. If the Mac sleeps, the
 connection drops or the CLI is busy, the run stops without counting those
