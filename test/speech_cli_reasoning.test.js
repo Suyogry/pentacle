@@ -207,6 +207,15 @@ test('CLI trust: ownership and permissions, identity hash and package version', 
   assert.equal(cliTrusted(path.join(dir, 'missing'), TRUST), null);
 });
 
+test('CLI trust: production default refuses a CLI under a shared sticky directory', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-shared-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.chmodSync(dir, 0o1777);
+  const bin = path.join(dir, 'cli'); fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
+  assert.equal(cliTrusted(bin), null, 'no options: shared 1777 parent refused');
+  assert.equal(cliTrusted(bin, TRUST), null, 'stopAt above the shared directory does not widen trust');
+});
+
 test('CLI trust: group write is allowed only for the user\'s own private group', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-upg-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
