@@ -48,11 +48,17 @@ function qualified(profile, context = {}) {
   if ((value.protocol ?? 'openai-http') !== profile.protocol) return false;
   if (profile.capability === 'tts') return true;
   const a = value.accuracy;
+  // An operator may accept a sealed first attempt that missed the intent or
+  // critical bars (local-only; see the accuracy run's --accept-failed). Size,
+  // zero false dispatches and the reasoner binding are never waived.
+  const accepted = !!a && a.decision === 'operator_accepted' && typeof a.accepted_at === 'string' && !Number.isNaN(Date.parse(a.accepted_at))
+    && (context.policy ?? 'local-first') === 'local-only';
   return !!a && typeof a === 'object' && shortText(a.set_version, 100)
+    && (a.decision === undefined || accepted)
     && Number.isInteger(a.utterances) && a.utterances >= 40
     && Number.isInteger(a.critical_cases) && a.critical_cases >= 20
-    && a.critical_preserved === true && a.false_dispatch === 0
-    && finite(a.intent_rate) && a.intent_rate <= 1 && a.intent_rate >= 0.95
+    && typeof a.critical_preserved === 'boolean' && (a.critical_preserved || accepted) && a.false_dispatch === 0
+    && finite(a.intent_rate) && a.intent_rate >= 0 && a.intent_rate <= 1 && (a.intent_rate >= 0.95 || accepted)
     && a.attempt === 1 && !!context.reasoning
     && a.reasoning_provider === context.reasoning.provider && a.reasoning_model === context.reasoning.model
     // Without a cloud route there is no baseline: local-only needs an

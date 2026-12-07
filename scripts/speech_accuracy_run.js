@@ -6,6 +6,8 @@
 //   set -a; . /path/to/web.env; set +a
 //   node scripts/speech_accuracy_run.js --set test/fixtures/speech_accuracy/set-v1.json \
 //     --recordings /private/dir --profile mac-stt [--resume]
+// After a failed attempt 1 (local-only policy, zero false dispatches) the
+// operator may accept it instead: --set FILE --profile ID --accept-failed
 // Only a sealed first attempt for (set version, items, STT model, revision)
 // can qualify. Every attempt is logged beside the receipt before scoring.
 const crypto = require('node:crypto');
@@ -226,6 +228,7 @@ async function scoreRun({ set, recordings, profile, stt, reasoning, reasoningInf
     + '%, critical preserved ' + metrics.critical_preserved + ', false dispatches ' + metrics.false_dispatch);
   if (!passed) {
     if (attempt.attempt !== 1) log('Only attempt 1 can qualify; this profile stays unqualified for this set and model revision.');
+    else if (metrics.false_dispatch === 0) log('To use this model anyway under a local-only policy, record your acceptance with --accept-failed.');
     return { state: 'failed', attempt: attempt.attempt, metrics };
   }
   const accuracy = { set_version: set.set_version, items_digest: set.items_digest, recordings_digest: recordings.digest,
@@ -235,6 +238,42 @@ async function scoreRun({ set, recordings, profile, stt, reasoning, reasoningInf
   writeAccuracy(profile.receiptFile, accuracy);
   log('Receipt updated with the accuracy result. Restart the web host to use local STT.');
   return { state: 'passed', attempt: 1, metrics, accuracy };
+}
+
+// Operator acceptance of a sealed, failed first attempt (local-only policy).
+// Nothing is re-scored: the receipt records the attempt's measured metrics
+// with decision "operator_accepted". Zero false dispatches, the size minimums
+// and the reasoner binding are never waived.
+function acceptFailed({ set, profile, policy, reasoningInfo, log = console.log }) {
+  const lock = path.join(path.dirname(profile.receiptFile), 'accuracy-attempts.lock');
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); } catch { refuse('another accuracy run holds ' + lock + ' (remove it only if no run is active)'); }
+  try {
+    if (policy !== 'local-only') refuse('acceptance of a failed attempt is only possible under a local-only STT policy');
+    contractReceipt(profile);
+    const attempts = new AttemptLog(path.join(path.dirname(profile.receiptFile), 'accuracy-attempts.jsonl'));
+    const key = sha(JSON.stringify([set.set_version, set.items_digest, profile.model, profile.expectedRevision]));
+    const first = attempts.lines.find(l => l.type === 'started' && l.key === key && l.attempt === 1);
+    if (!first) refuse('no attempt 1 exists for this set and model revision');
+    const sealed = attempts.sealed(first.attempt_id);
+    if (!sealed || sealed.outcome !== 'failed') refuse('attempt 1 is ' + (sealed ? sealed.outcome : 'still open') + '; only a sealed failed attempt can be accepted');
+    if (sealed.false_dispatch !== 0) refuse('attempt 1 started a task from a negative utterance; that is never accepted');
+    if (sealed.utterances < 40 || sealed.critical_cases < 20) refuse('attempt 1 is below the minimum size');
+    if (first.reasoning_provider !== reasoningInfo.reasoning_provider || first.reasoning_model !== reasoningInfo.reasoning_model) {
+      refuse('attempt 1 was measured with ' + first.reasoning_provider + '/' + first.reasoning_model + ', not the configured reasoner');
+    }
+    const metrics = Object.fromEntries(['utterances', 'critical_cases', 'critical_preserved', 'false_dispatch', 'intent_rate', 'wer'].map(k => [k, sealed[k]]));
+    const accuracy = { set_version: set.set_version, items_digest: set.items_digest, recordings_digest: first.recordings_digest,
+      attempt: 1, resumes: attempts.lines.filter(l => l.type === 'resume' && l.attempt_id === first.attempt_id).length,
+      ...metrics, reference_intent_rate: first.reference_intent_rate, cloud_intent_rate: null, baseline: 'none',
+      reasoning_provider: first.reasoning_provider, reasoning_model: first.reasoning_model, cli_version: first.cli_version,
+      decision: 'operator_accepted', accepted_at: new Date().toISOString() };
+    attempts.append({ type: 'accepted', attempt_id: first.attempt_id, decision: 'operator_accepted' });
+    writeAccuracy(profile.receiptFile, accuracy);
+    log('Recorded your acceptance of failed attempt 1 (intent ' + (metrics.intent_rate * 100).toFixed(1) + '%, critical preserved '
+      + metrics.critical_preserved + '). Restart the web host to use local STT.');
+    return { state: 'accepted', accuracy };
+  } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
 }
 
 function interrupted(attempts, attempt, resumes, id, reason, log) {
@@ -260,19 +299,21 @@ function writeAccuracy(file, accuracy) {
 }
 
 function parse(argv) {
-  const out = { resume: false };
+  const out = { resume: false, accept: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--resume') { out.resume = true; continue; }
+    if (k === '--accept-failed') { out.accept = true; continue; }
     if (!['--set', '--recordings', '--profile'].includes(k) || argv[i + 1] === undefined) return null;
     out[k.slice(2)] = argv[++i];
   }
+  if (out.accept) return out.set && out.profile && !out.recordings && !out.resume ? out : null;
   return out.set && out.recordings && out.profile ? out : null;
 }
 
 async function main(argv = process.argv.slice(2), env = process.env) {
   const options = parse(argv);
-  if (!options) { console.error('usage: node scripts/speech_accuracy_run.js --set FILE --recordings DIR --profile ID [--resume]'); return 2; }
+  if (!options) { console.error('usage: node scripts/speech_accuracy_run.js --set FILE (--recordings DIR [--resume] | --accept-failed) --profile ID'); return 2; }
   const { readVoiceConfig } = require('../server/voice_config');
   const { loadProfiles } = require('../server/speech/profiles');
   const { Transport } = require('../server/speech/transport');
@@ -288,6 +329,11 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     const loaded = loadProfiles(env, config);
     const profile = loaded.profiles.find(p => p.id === options.profile);
     if (!profile || profile.capability !== 'stt' || profile.route !== 'local') refuse('not a local STT profile: ' + options.profile);
+    if (options.accept) {
+      acceptFailed({ set: readSet(options.set), profile, policy: loaded.policy?.stt,
+        reasoningInfo: { reasoning_provider: config.reasoningProvider, reasoning_model: config.reasoningModel } });
+      return 0;
+    }
     const transport = new Transport();
     const adapter = profile.protocol === 'openai-realtime-ws' ? new RealtimeSpeech({ profile, loaded, transport, verbatim: () => false })
       : new OpenAISpeech({ profile, loaded, transport });
@@ -314,4 +360,4 @@ async function main(argv = process.argv.slice(2), env = process.env) {
 }
 
 if (require.main === module) main().then(code => { process.exitCode = code; });
-module.exports = { runAccuracy, readSet, readWav, readRecordings, AttemptLog, contractReceipt, MAX_RESUMES };
+module.exports = { runAccuracy, acceptFailed, readSet, readWav, readRecordings, AttemptLog, contractReceipt, MAX_RESUMES };

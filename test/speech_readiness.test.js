@@ -293,6 +293,21 @@ test('Wave 2c: a local-only STT receipt has no baseline, binds the reasoner and 
   assert.equal(qualified(variant({ intent_rate: 0.94 }), LOCAL), false, 'the 0.95 bar stays');
   assert.equal(qualified(variant({ false_dispatch: 1 }), LOCAL), false);
   assert.equal(qualified(variant({ critical_preserved: false }), LOCAL), false);
+  // Operator acceptance waives only the intent and critical bars, under local-only.
+  const ACCEPT = { decision: 'operator_accepted', accepted_at: '2026-12-07T23:40:00Z', intent_rate: 0.935, critical_preserved: false };
+  assert.equal(qualified(variant(ACCEPT), LOCAL), true, 'an accepted failed attempt qualifies local-only');
+  assert.equal(qualified(variant(ACCEPT), { ...LOCAL, policy: 'local-first' }), false, 'never local-first');
+  assert.equal(qualified(variant({ ...ACCEPT, cloud_intent_rate: 0.9, baseline: 'cloud' }), { ...LOCAL, policy: 'local-first' }), false,
+    'never local-first, even with a baseline the attempt beat');
+  assert.equal(qualified(variant({ ...ACCEPT, false_dispatch: 1 }), LOCAL), false, 'false dispatches are never waived');
+  assert.equal(qualified(variant({ ...ACCEPT, utterances: 39 }), LOCAL), false, 'size is never waived');
+  assert.equal(qualified(variant({ ...ACCEPT, attempt: 2 }), LOCAL), false, 'only attempt 1 can be accepted');
+  assert.equal(qualified(variant({ ...ACCEPT, reasoning_model: 'other' }), LOCAL), false, 'reasoner binding kept');
+  assert.equal(qualified(variant({ ...ACCEPT, accepted_at: undefined }), LOCAL), false, 'acceptance needs a time');
+  assert.equal(qualified(variant({ ...ACCEPT, decision: 'accepted' }), LOCAL), false, 'unknown decision');
+  assert.equal(qualified(variant({ decision: 'other' }), LOCAL), false, 'an unknown decision voids even a passing record');
+  assert.equal(qualified(variant({ ...ACCEPT, intent_rate: 1.2 }), LOCAL), false);
+  assert.equal(qualified(variant({ ...ACCEPT, critical_preserved: 'no' }), LOCAL), false);
   // The cloud-baseline rule still applies to local-first.
   assert.equal(qualified(profile(t, 'stt', 443, receiptFor(stt, { accuracy: { ...receiptFor(stt).accuracy, baseline: 'none' } })), CTX), false);
 });

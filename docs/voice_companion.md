@@ -296,7 +296,22 @@ measured with: changing either makes local STT unqualified again. Every
 attempt is logged in `accuracy-attempts.jsonl` beside the receipt before
 scoring, and **only the first attempt** for a set and STT model revision can
 qualify: if it fails, local STT stays unused until the model revision changes
-or a new set with new sentences is recorded. If the Mac sleeps, the
+or a new set with new sentences is recorded, unless you accept it.
+
+To use the model anyway under `stt: local-only`, accept the failed first attempt
+(same environment; nothing is re-scored):
+
+```sh
+node scripts/speech_accuracy_run.js --set test/fixtures/speech_accuracy/set-v1.json \
+  --profile mac-stt --accept-failed
+```
+
+The receipt then records the attempt's measured numbers with
+`decision: "operator_accepted"`. Acceptance cannot waive the minimum set size,
+the reasoner binding or zero false dispatches: an attempt where a "do not do it"
+item became a task can never be accepted. It never qualifies `local-first`.
+A spoken request reaches the assistant as transcribed, without a confirmation
+step, so an accepted model's misheard words can change a task. If the Mac sleeps, the
 connection drops or the CLI is busy, the run stops without counting those
 items; continue the same attempt with `--resume` (up to 3 times). Only one run
 may be active at a time. The contract check refuses to overwrite a receipt that

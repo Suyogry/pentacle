@@ -828,3 +828,34 @@ Not in 2a/2b: Realtime WebSocket (2b), emotion/Test voice/wording and the
 voice-down phrase (3), UI (4), live Mac/OpenAI/device runs and the STT accuracy
 run (5). External: OpenAI project access, the user's Mac service, Xcode/CarPlay
 entitlement and devices.
+
+Wave 2c deployed (2026-12-07): 3fe7aab4 on the voice host with per-turn Claude CLI
+reasoning (claude-haiku-5-5, effort low), STT and TTS local-only, no OpenAI key.
+Review accepted with advisories; npm-test and web-gate pass on 3fe7aab4; the CLI
+live check passed against the real state dir. Private receipt
+deploy-3fe7aab4-origin-server.md (preimage and rollback recorded).
+
+Local STT accuracy attempt 1 for set-v1 and local-stt revision
+938b61f33a7b-sha256:987bd3e141c7 sealed FAILED: intent 93.5% (bar 95%), critical
+preserved false, false dispatches 0, WER 4.6%. Product STT errors changing
+meaning: r04 "leave main alone" -> "leave me alone", r07 "Rename" -> "Retame",
+r17 "build" -> "bill", r20 "fast tests" -> "fastest" (also an intent miss); minor
+r01 "payments" -> "payment", r16 "welcome" -> "welcomed". Harness defects: the
+recorder shows silence-item directions as a sentence to read (z01 was read
+aloud) and z02 contains the spoken completion message; y04 "Yes, go ahead"
+without context was routed to pentacle_decisions (label versus reasoning
+question). By design this model and revision cannot qualify; STT stays
+unavailable. Next action: user decision on the STT model (a new model or
+revision opens a fresh attempt 1), then fix the recorder silence prompts and
+settle the y04 label before re-recording. Evidence:
+wave2c-accuracy-run.log, wave2c-accuracy-attempts.jsonl.
+
+User decision 2026-12-07: accept the Cohere STT model ("accept cohere model, I was
+too aggressive on the tests"). Amendment: the accuracy run gains
+`--accept-failed`, which records an operator acceptance of a sealed failed
+attempt 1 (decision "operator_accepted", measured metrics unchanged) under a
+local-only STT policy. qualified() honours it only under local-only; the size
+minimums, attempt 1, the reasoner binding and zero false dispatches are never
+waived. The status display is unchanged (acceptance is visible in the receipt
+and the attempts log). Docs state that requests are passed to the assistant as
+transcribed. Negative controls: wave2d-negative-controls.log.

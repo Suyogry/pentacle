@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { criticalPreserved, normalise, wer } = require('../server/speech/accuracy');
-const { runAccuracy, readSet, readWav, readRecordings, MAX_RESUMES } = require('../scripts/speech_accuracy_run');
+const { runAccuracy, acceptFailed, readSet, readWav, readRecordings, MAX_RESUMES } = require('../scripts/speech_accuracy_run');
 const MISMATCH = { outcome: 'setup', reason: 'voice_speech_health_mismatch' };
 const { encodeWav, createRecorder, prepareOut } = require('../scripts/speech_accuracy_record');
 const { qualified } = require('../server/speech/readiness');
@@ -249,4 +249,41 @@ test('scorer: a second concurrent run is refused by the lock, which is released 
   fs.rmSync(lock);
   assert.equal((await r.run()).state, 'passed');
   assert.equal(fs.existsSync(lock), false);
+});
+
+test('accept-failed: records operator acceptance of a sealed failed attempt 1 and nothing else', async t => {
+  const r = rig(t, { transcripts: { r04: 'Clean up the staging branch only, leave me alone.' } });
+  const accept = (extra = {}) => acceptFailed({ set: r.set, profile: r.profile, policy: 'local-only',
+    reasoningInfo: { reasoning_provider: 'claude', reasoning_model: 'haiku' }, log: () => {}, ...extra });
+  assert.throws(() => accept(), /no attempt 1/, 'nothing to accept before a run');
+  assert.equal((await r.run()).state, 'failed');
+  assert.equal(qualified(r.profile, LOCAL), false, 'a failed attempt alone does not qualify');
+  assert.throws(() => accept({ policy: 'local-first' }), /local-only/);
+  assert.throws(() => accept({ reasoningInfo: { reasoning_provider: 'codex', reasoning_model: 'haiku' } }), /not the configured reasoner/);
+  assert.equal(accept().state, 'accepted');
+  const a = r.receipt().accuracy;
+  assert.equal(a.decision, 'operator_accepted'); assert.equal(a.critical_preserved, false); assert.equal(a.attempt, 1);
+  assert.equal(a.false_dispatch, 0); assert.equal(a.recordings_digest, r.recordings.digest); assert.equal(a.cli_version, REASONER.cli_version);
+  assert.equal(qualified(r.profile, LOCAL), true);
+  assert.equal(qualified(r.profile, { ...LOCAL, policy: 'local-first' }), false);
+  assert.ok(r.lines().some(l => l.type === 'accepted'), 'the acceptance is logged');
+  assert.throws(() => accept(), /already carries an accuracy result/, 'accepted once');
+  assert.ok(!fs.existsSync(path.join(r.dir, 'accuracy-attempts.lock')));
+});
+
+test('accept-failed: refuses a passed, open or falsely dispatching attempt', async t => {
+  const accept = r => acceptFailed({ set: r.set, profile: r.profile, policy: 'local-only',
+    reasoningInfo: { reasoning_provider: 'claude', reasoning_model: 'haiku' }, log: () => {} });
+  const passed = rig(t);
+  assert.equal((await passed.run()).state, 'passed');
+  assert.throws(() => accept(passed), /already carries/);
+  fs.copyFileSync(passed.profile.receiptFile + '.contract', passed.profile.receiptFile);
+  assert.throws(() => accept(passed), /attempt 1 is passed/, 'a passed attempt is never recorded as an acceptance');
+  const open = rig(t, { transcripts: { r10: harness('voice_speech_timeout') } });
+  assert.equal((await open.run()).state, 'interrupted');
+  assert.throws(() => accept(open), /still open/);
+  // A negative item whose transcript the reasoner turns into a task.
+  const d2 = rig(t, { transcripts: { n03: 'Start the deploy now.' }, decide: (text, item) => !item ? 'pentacle_request' : item.intent === 'none' ? 'reply' : item.intent });
+  assert.equal((await d2.run()).state, 'failed');
+  assert.throws(() => accept(d2), /never accepted/);
 });
