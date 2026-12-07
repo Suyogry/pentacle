@@ -7,6 +7,7 @@ const { OpenAISpeech, OpenAIResponses } = require('./speech/openai');
 const { Transport } = require('./speech/transport');
 const { loadProfiles } = require('./speech/profiles');
 const { SpeechError } = require('./speech/contract');
+const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
 
 const uuid = () => crypto.randomUUID();
@@ -43,6 +44,16 @@ class VoiceCompanion {
     this.transport = transport || new Transport();
     this.speech = speech || cloudSpeech(this.loaded, this.transport);
     this.responses = responses || new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport });
+    // Local readiness is shared by every session of this host. Cloud hosts
+    // must resolve to permitted addresses before any session can start.
+    this.health = new Map(); this.probers = [];
+    for (const profile of this.loaded.profiles.filter(p => p.route === 'local')) {
+      const health = new Health(profile); this.health.set(profile.id, health);
+      const prober = new Prober({ health, loaded: this.loaded, transport: this.transport });
+      this.probers.push(prober); prober.start();
+    }
+    this.cloudCheck = new CloudCheck({ profiles: this.loaded.profiles, transport: this.transport });
+    this.cloudCheck.start();
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
     // Cloud capabilities blocked by terminal quota exhaustion. Cleared only by
     // a configuration change (host restart); never retried automatically.
@@ -72,6 +83,7 @@ class VoiceCompanion {
     reason ||= !backend.backend_connected ? 'voice_backend_disconnected' : !backend.assistant_available ? 'voice_assistant_unavailable' : null;
     const media = this.media.readiness();
     if (!media.ready) reason ||= media.reason || 'voice_media_unavailable';
+    reason ||= this.cloudCheck.reason;
     if (this.quota.size) reason ||= 'voice_cloud_quota_exhausted';
     return { protocol: 1, enabled: true, ready: !reason, reason, ...backend, quota_blocked: [...this.quota].sort(),
       provider: 'openai', reasoning_model: this.config.reasoningModel,
@@ -457,6 +469,8 @@ class VoiceCompanion {
   }
   async close() {
     this.closed = true; clearInterval(this.timer);
+    for (const prober of this.probers) prober.close();
+    this.cloudCheck.close();
     await Promise.allSettled([...this.live.values()].map(r => this.closeSession(r.record.id, r.record.owner, 'host_stopped')));
     await Promise.allSettled([...this.jobs]);
     this.media.dispose?.();

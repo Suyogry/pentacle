@@ -15,6 +15,7 @@ const { createVoiceRoutes } = require('../server/voice_routes');
 const { createAuth } = require('../server');
 const { readVoiceConfig } = require('../server/voice_config');
 const { fakeCloud } = require('./support/fake_cloud');
+const { Transport } = require('../server/speech/transport');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(predicate, message = 'condition', ms = 4000) {
@@ -126,9 +127,12 @@ function fixture(t, { chat: chatOverrides = {}, api } = {}) {
   const service = new VoiceCompanion({ config, chat, store, media,
     loaded: api.profiles(config), transport: api.transport });
   t.after(async () => { await service.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const f = { service, config, store, chat, messages, commands, media, api,
+  // Sessions start only after the cloud host check passes (packet section 1).
+  const cloudChecked = service.cloudCheck.settled;
+  const f = { service, config, store, chat, messages, commands, media, api, cloudChecked,
     questions: value => { questions = value; },
-    start: (owner = 'owner', extra = {}) => service.create(owner, { request_id: crypto.randomUUID(), sdp: 'v=0\r\noffer', ...extra }),
+    start: async (owner = 'owner', extra = {}) => { await cloudChecked;
+      return service.create(owner, { request_id: crypto.randomUUID(), sdp: 'v=0\r\noffer', ...extra }); },
     link: () => media.links.at(-1),
     runtime: () => [...service.live.values()].at(-1),
     // One detected utterance: onset, audio, end. Returns its utterance_id.
@@ -164,6 +168,9 @@ test('voice is disabled by default; models are explicit and the media worker def
 
 test('missing cloud models leave voice not ready instead of silently choosing one', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  assert.deepEqual([f.service.status().ready, f.service.status().reason], [false, 'voice_speech_cloud_dns_pending'],
+    'not ready until the cloud host check passes');
+  await f.cloudChecked;
   assert.equal(f.service.status().ready, true);
   for (const key of ['reasoningModel', 'cloudSttModel', 'cloudTtsVoice']) {
     const saved = f.config[key]; f.config[key] = null;
@@ -172,6 +179,17 @@ test('missing cloud models leave voice not ready instead of silently choosing on
   }
   assert.equal(f.service.status().speaking.ai_generated, true);
   assert.equal(f.service.status().listening.verified, false, 'cloud stays unverified until a real request succeeds');
+});
+
+test('a cloud host resolving to a private address keeps voice not ready and refuses every session', async t => {
+  const api = await fakeOpenAI(t);
+  // Same name and server, but without the test-only address allowance.
+  api.transport = new Transport({ resolver: async () => ['127.0.0.1'] });
+  const f = fixture(t, { api }); await f.cloudChecked;
+  assert.equal(f.service.status().ready, false);
+  assert.equal(f.service.status().reason, 'voice_speech_cloud_private_address');
+  await assert.rejects(f.start(), e => e.code === 'voice_speech_cloud_private_address');
+  assert.equal(api.stt.length + api.tts.length + api.responses.length, 0);
 });
 
 test('a valid final group reaches the actual controller once, with original call_id and a server-rendered receipt', async t => {

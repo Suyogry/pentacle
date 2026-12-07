@@ -733,7 +733,19 @@ single-request assertion added. Negative control: without testCloudAddresses
 30 network tests fail, 17 non-network pass. New fixture: no environment
 variable or profile key reaches the test seams. Focused voice suites 84/84.
 
-Next action: readiness/circuits (packet section 3), router with
-Speaker.refence (4), status (5), simulator and contract script (6), fixtures
-and negative controls (7). External: OpenAI project access, the user's Mac
-service, Xcode/CarPlay entitlement and devices.
+Third 2a slice: server/speech/readiness.js — qualification receipt gate
+(static unqualified), probe classifier with optional capability fields as
+untrusted display data, the section 3 state table (fake clock), fixed-rate
+probe loop (5s, 1s deadline, 16KiB) over HTTPS with the profile credential, and
+the startup cloud host check (private address permanent; DNS retried every 10s
+for 5 minutes, 31 lookups, then failed). The companion runs one prober per
+local profile, reports the cloud check reason in status and refuses sessions
+until it passes; probers stop on close. Tests: test/speech_readiness.test.js
+9/9 three runs; nine mutation negative controls each caught
+(wave2a-readiness-negative-controls.log); server fixture now waits for the
+cloud check and asserts the pending state first. Focused voice suites 94/94.
+
+Next action: router with Speaker.refence and request outcomes feeding Health
+(packet section 4), status fields (5), simulator and contract script (6),
+fixtures and negative controls (7). External: OpenAI project access, the
+user's Mac service, Xcode/CarPlay entitlement and devices.
