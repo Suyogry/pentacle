@@ -760,9 +760,22 @@ the HTTPS Mac-contract simulator with switchable faults and sleep/wake.
 test/speech_router.test.js 10/10 (fixtures 1-4, 7, 8 at router level); seven
 mutation negative controls each caught (wave2a-router-negative-controls.log).
 
-Next action: companion-level fixtures (status fields, Wave 1 authority chain in
-local-first through the simulator, readback regeneration routed to cloud),
-contract-check script and its acceptance (section 6), tracked items
-(question digest at release, lease-fenced turn), then implementation review
-and gates. External: OpenAI project access, the user's Mac service,
-Xcode/CarPlay entitlement and devices.
+Fifth 2a slices: companion fixtures through the simulator (0f5604d0:
+local-first authority chain, status fields without secrets, local readback
+auth failure regenerated once on cloud, Mac sleep mid-session); contract-check
+script and acceptance (19e43ed9: conformant simulator passes, every observable
+fault fails, origin_accepted added after its negative control initially passed,
+clean short EOF is the documented exception, CLI writes a 0600 receipt with
+only production loader and transport); tracked items (50778cf8: question
+digest rechecked at readback release; lease-fenced turn fails with the repeat
+request on recovery, never re-reasoned or joined to new speech); real-worker
+authority run in cloud and local-first modes (1ae3e286, worker 16/16,
+wave2a-worker.log); docs (c4d57972). Negative controls for each slice in
+wave2a-router-negative-controls.log and wave2a-readiness-negative-controls.log.
+
+Next action: independent implementation review of 5205764e..HEAD and the
+supported npm-test and web-gate on the reviewed candidate; then push. Not in
+2a: Realtime WebSocket (2b), emotion/Test voice/wording and the voice-down
+phrase (3), UI (4), live Mac/OpenAI/device runs and the STT accuracy run (5).
+External: OpenAI project access, the user's Mac service, Xcode/CarPlay
+entitlement and devices.
