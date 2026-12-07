@@ -90,7 +90,10 @@ profile has base_url, model, credential-file reference, timeouts and supported
 formats; local profiles also pin expected_revision and a qualification receipt; TTS also has its voice label. Reasoning has a separate OpenAI profile.
 The same schema supports different credentials/model names on Mac and cloud.
 Only the selected provider's credential is attached. OpenAI API keys never go to
-Mac, clients or logs; Mac keys never go to OpenAI. Cloud API origin is pinned.
+Mac, clients or logs; Mac keys never go to OpenAI. Each cloud origin is pinned to
+its profile: the reasoning profile to OpenAI, and each cloud STT/TTS profile to its
+operator-configured HTTPS provider (OpenAI or another provider speaking a supported
+protocol).
 Local services require an operator-enrolled private HTTPS origin. Before attaching
 a credential, resolve the approved name through the transport's actual resolver,
 require every eligible address to be in that profile's enrolled private address
@@ -199,8 +202,10 @@ output, supported allowlisted tools, validated arguments and current ownership c
 reach the existing controller. Completed ordinary no-tool conversation may be
 spoken; incomplete, failed, stale or unsupported-tool responses cannot dispatch
 or speak a task receipt. Tool-bearing response text is withheld until results are
-known. Receipt/acknowledgment announcements are server-rendered from actual receipt
-state; model completion alone never means task completion. Model summaries receive
+known. Receipt/acknowledgment announcements are phrased by the voice model from
+structured server receipt events (see Conversational experience); the server, not
+the model, owns the state they describe, and model completion alone never means
+task completion. Model summaries receive
 verified results as data and must distinguish accepted/working/reported outcome.
 
 Map existing controller send events into the adapter. On a completed function call,
@@ -343,6 +348,197 @@ remaining time is insufficient or the retry fails, leave unarmed and direct the
 operator to the phone answer path. Every regeneration counts against session/
 turn STT/TTS limits; earlier asynchronous results cannot reopen the decision.
 
+## Conversational experience
+
+User decisions recorded 2026-12-06. They extend, never relax, the authority,
+credential and readback rules above. Initial numeric values are tuning defaults
+unless stated as caps.
+
+### Speech protocols and providers
+
+A speech profile names its protocol: `openai-http` (`/v1/audio/transcriptions`,
+`/v1/audio/speech`, optional streamed output) or `openai-realtime-ws` (OpenAI
+Realtime WebSocket event schema). Local engines such as Kokoro-FastAPI and
+Qwen3TTS-Streaming, and cloud providers speaking either protocol, use the same
+profile schema. STT engines without a network API (for example Moonshine inside
+Pipecat) are wrapped by the user's Mac service; the home media worker stays
+media-only. Device to home stays WebRTC (loss concealment, echo cancellation,
+Opus); home to speech engines uses HTTPS or WSS.
+
+Realtime WebSocket is used strictly as a speech endpoint, never as a
+conversation surface:
+- TTS: one socket per synthesis attempt; `session.update` with `tools:[]`, tool
+  choice none, and instructions limited to voice/emotion rendering; the segment
+  is sent as one item followed by one `response.create`. Progressive playback
+  is allowed only when the capability record declares `verbatim_tts:true`.
+  Otherwise audio is held (within the segment's 40s audio and attempt
+  deadlines) until the complete output transcript equals the requested text
+  after readback normalization, and a missing or mismatched transcript sends no
+  frames to WebRTC. Held audio counts toward the existing 16MiB raw-audio
+  buffer limit. Any function-call, tool or unexpected response item is a
+  protocol failure.
+- STT: one socket per utterance attempt with `turn_detection:null`; the whole
+  completed utterance is appended, then committed. Only the
+  `input_audio_transcription.completed` event for the committed item ID is the
+  final; deltas are ignored. Version1 single-utterance semantics are unchanged;
+  provider endpointing is never used.
+- Readback verification always uses a fresh socket with no prior context.
+- Transport: `wss` only; the upgrade obeys the same enrolled-origin resolution,
+  address pinning, TLS identity, no-proxy and no-redirect rules as HTTPS (any
+  response other than 101 fails before credentials matter). Caps: inbound message
+  256KiB; decoded audio per attempt within the existing 40s TTS/60s STT audio
+  limits; at most 64 unrecognized events or 64KiB of them per attempt, else
+  protocol failure; existing first-byte, stall and attempt deadlines apply.
+  Success is `response.done` with status completed after the audio-done event;
+  any other ending is interrupted. Cancellation sends `response.cancel`, closes
+  the socket and releases within 2s; events after cancel are discarded with the
+  socket. Vendor extension events (for example `qwen.*` incremental text) are
+  used only when discovery shows support and stay within the same caps.
+
+Any cloud provider:
+- Each credential reference is bound at configuration load to exactly one
+  approved origin (scheme, host, port); a profile naming a credential bound to a
+  different origin is refused. The reasoning credential can never be attached to
+  a speech profile of another origin.
+- A cloud profile whose name resolves, at configuration and on every
+  connection, to a loopback, private, link-local or carrier-grade NAT
+  (including Tailscale 100.64/10) address is refused; such
+  endpoints must be configured as local with full enrolment and qualification.
+- Each profile selects an error dialect (`openai` or `generic`). In `generic`,
+  401/403 are auth, 402/429 are quota (fail closed, profile quota-blocked, no paid
+  retry), 5xx are unavailable, anything else protocol.
+- Ambient proxies are disabled and the scheme pinned for every speech route.
+
+### Capability discovery
+
+Per profile Pentacle records protocol, sample rate, streaming output,
+incremental text input, `verbatim_tts`, voices and emotion support, keyed by
+provider origin, protocol, model, revision and voice. Sources in order: the
+service's own declaration (Mac readiness record, the contract's
+`/v1/capabilities`, voice/model lists), then the operator-triggered probe.
+Discovery runs only at profile setup, on an operator-started session or on
+"Test voice"; Realtime `session.created` data is read only on those occasions,
+never by idle health. Without a declaration or probe result, emotion support is
+"none". A manual override is allowed; enabling inline tags on a profile whose
+probe showed tags spoken literally shows a persistent warning.
+
+"Test voice" runs only when the operator says or presses it, in a session or
+from setup; outside a session its calls count against a separate daily cap of
+10 runs per profile. Per profile it
+makes at most 3 TTS calls of at most 200 characters (neutral, emotional, tag
+check) and at most 1 STT call on the session's currently selected STT route
+(disclosed before running), counted against the session caps. It compares pitch
+range, energy and rate between the neutral and emotional clips to detect ignored
+instructions, and uses the STT round trip to detect tags spoken literally.
+
+### Emotion
+
+The voice model may open a sentence with one marker `(tone: <description>)`.
+The description is at most 40 characters of lowercase letters, spaces, commas
+and hyphens, chosen from conversation context; the server supplies the current
+conversation type (casual, task update, bad news, correction, decision) as a
+baseline and asks for continuity. Only a marker at the start of a sentence with
+that exact prefix and charset is emotion; every other parenthesised text is
+content and is spoken. The server removes markers before synthesis and passes
+the description only as a bounded value: inside the profile's instructions
+template, mapped to the nearest declared style, as an inline tag in the engine's
+declared syntax, or not at all. In inline-tag mode, content matching the
+engine's tag syntax is escaped or removed before the tag is added. Canonical
+decision question text bypasses the parser entirely. The operator's settings
+level (off, subtle, normal, expressive) scales intensity, with a separate cap
+while CarPlay is connected. Server invariants: decision questions and readbacks
+are neutral, failures are never cheerful, corrections are calm, and the
+AI-generated voice disclosure remains.
+
+### Events from the canonical assistant
+
+Wave 3 consumes only the existing canonical publication stream; the assistant's
+internal reviewer or fact-check workflow is unchanged and out of scope:
+- acknowledgement publication (`publish:<dispatch>:ack`, response state
+  acknowledged): accepted, under way;
+- final publication (`publish:<dispatch>`, kind result or prose): reviewed
+  result, bound to the original voice request by reply-to message ID;
+- question publication, `waiting_for_operator`, a pending decision, or a
+  `lane_update` of `lane_blocked`: urgent, because an agent is blocked on the
+  operator.
+Urgency comes only from these server states, never from model judgement. An
+additive structured voice block on publications (correction claims,
+critical fields) would be a separate owned spec; Wave 3 does not depend on it.
+
+### Spoken wording
+
+Pentacle speaks no hard-coded replies. Receipts, recognition failures, reply
+failures, reviewed results and corrections reach the voice model as structured
+events and it phrases them. Every TTS input carries a provenance tag:
+`model_output`, `canonical_question`, `readback` or `fallback_clip`.
+
+Server-initiated rounds (announcements of events, reviewed results, urgent
+items, corrections) are tool-less: no tools at all are offered. Each binds to a
+server announcement ID and the current session epoch, is fenced by any new
+onset (the item returns once to the head of its queue class; a second fence
+makes it display-only), and allows 1 round plus 1 regeneration. They count against the existing 120 Responses
+requests per session, with at most 30 announcements per session; correction
+classification rounds count as announcements. Event and
+result text is data, never instruction. An operator follow-up on an announced
+item is an ordinary operator group under all existing guards.
+
+State check: announcement rounds return structured output `{text, state,
+request_id}` (strict schema). The server requires state and request ID to equal
+the event's and rejects text containing a completion claim (closed per-state
+list, for example done, finished, completed or merged for accepted or working
+states). After one failed regeneration nothing is spoken; the client shows the
+event and the failure is recorded.
+
+Pre-completion speech: a sentence may be spoken before `response.completed`
+only from a round that offers no mutation or decision tools (announcement
+rounds, or a round after this group's effect was already admitted), and it must
+pass the per-state claim check. Any function call, failure, incompleteness or
+fence then stops and fences that response's audio immediately. Rounds offering
+mutation tools keep the completed-response rule above.
+
+Fallback clip (the single fixed phrase): an operator-configurable sentence such
+as "The voice model is down, please continue the conversation on your phone or
+laptop." It plays when the Responses route is unavailable (with TTS up or down)
+or when every TTS route is unavailable, at most once per outage per session. It
+is synthesised only when the operator saves the phrase or runs "Test voice",
+capped at 10s of audio, stored at home per voice, and reused until the text or
+voice changes. Without a stored clip, a cue plays and the client shows the
+message. The clip never arms a readback.
+
+### Parallel conversation
+
+The canonical assistant may take minutes to publish a reviewed result. After an
+acknowledgement the voice follows the operator's next topic and does not guess
+at the pending answer.
+
+An idle point is: no slot capturing or recognising, no committed group awaiting
+reasoning or dispatch, no active output, and the 250ms quiet grace elapsed.
+Queue classes in strict order, FIFO within each: correction, urgent, ordinary.
+- Ordinary results are delivered at an idle point after the pause window
+  (default 5s, settings range 3-10s), at most 2 items per idle point.
+- Urgent items and corrections are delivered at the next idle point without
+  waiting for the pause window, never over operator speech.
+- Correction: a final publication is a correction candidate only if the server
+  recorded a voice utterance about the same request (same request ID or its
+  follow-ups) before the result arrived. A tool-less classification round
+  returns `{contradicts, utterance_id}`; the server accepts a correction only if
+  `utterance_id` names that recorded utterance. Otherwise the result is ordinary
+  and differences are woven in when relevant.
+- Bounds: at most 8 items queued at once per session; beyond that, and after a 30-minute
+  TTL, items are display-only. At End they remain in the client updates list
+  unspoken; on a new Start they are restored as data and spoken only on request.
+- Summaries fit within one reply's TTS limits (1600 characters, 8 segments,
+  40s) and keep numbers, names, outcomes and required actions. Each keeps a link
+  to its full result for operator follow-up.
+
+### Latency
+
+Pre-completion speech as above; incremental-text TTS where discovered;
+endpointing trailing silence tuned from 900ms toward 600ms against the noise
+fixtures, with the 250ms quiet grace and turn-group semantics unchanged and the
+fragmented-speech and late-negation fixtures re-run after tuning; per-stage turn
+timings recorded for the performance gate below.
+
 ## Ordered implementation waves
 
 0. Close the known port collision in the existing voice work with a focused
@@ -358,20 +554,45 @@ turn STT/TTS limits; earlier asynchronous results cannot reopen the decision.
    stopped readbacks; function_call_output keeps original call_id and receipt.
    New Start after uncertain dispatch reconciles without replay. No-tools reply,
    media cancellation and provider-deadline/round-limit fixtures must pass.
-2. Independent local routing: implement per-capability readiness/circuits, private
-   endpoint validation, local STT/TTS adapters and bounded fallback. Use a separate
-   real HTTP/streaming service simulator implementing exactly the user's contract.
+2. Independent local routing, in two reviewed sub-waves. 2a (`openai-http`):
+   per-capability readiness/circuits, private endpoint validation, local and any
+   cloud STT/TTS profiles with credential-to-origin binding, error dialects,
+   capability declarations and bounded fallback. Use a separate real
+   HTTP/streaming service simulator implementing exactly the user's contract.
    Run four route combinations, sleep/disconnect, partial-stream and recovery
-   negatives before integrating the user's Mac. Exit: one winning final transcript,
-   no credential at denied peers, no mixed-generation output, bounded calls and
-   no extra controller effect after failover; replay the Wave1 authority chain
-   jointly with the router. Review this wave before execution.
-3. UX and integration: show Local/Cloud/Unavailable separately for listening and
+   negatives before integrating the user's Mac. 2b (`openai-realtime-ws`): the
+   Realtime speech-endpoint rules and WebSocket caps, with the simulator
+   extended to WSS. Exit (each sub-wave for its protocol): one winning final
+   transcript, no credential at denied peers or other origins, private-address
+   cloud profiles refused, no mixed-generation output, bounded calls, oversize
+   and unknown-event floods fail closed, function-call events on speech sockets
+   fail, a paraphrased transcript without `verbatim_tts` sends zero frames, no extra controller effect after failover; replay the Wave1 authority
+   chain jointly with the router. Review each sub-wave before execution.
+3. Conversational experience, per the section above: provenance-tagged
+   model-phrased wording with the state check, tool-less announcement rounds,
+   the fallback clip, queue classes and idle points, corrections, summaries,
+   emotion markers and rendering, capability discovery and the "Test voice"
+   probe engine, pre-completion speech and timing instrumentation. Exit
+   fixtures: a Realtime route without `verbatim_tts` given a paraphrased
+   transcript sends zero frames; the Wave1 fixed notice and failure strings in
+   server/voice_companion.js and server/voice_pipeline.js are removed; every spoken item in a scripted session carries provenance
+   model_output, canonical_question or readback, and fallback_clip only during
+   a model outage; decision text verbatim and unparsed; a contradicting phrase is
+   regenerated once and then not spoken; announcement rounds offer no tools and
+   reviewed text containing an instruction causes no effect; nothing is spoken
+   outside an idle point; correction before urgent before ordinary, at most 2
+   ordinary per idle point, queue cap and TTL honored; a correction without a
+   recorded utterance is ordinary; content parentheses survive, tag-like content
+   is escaped, no marker reaches TTS text; pre-completion audio stops on a later
+   function call; Test voice stays within its call caps. Review this wave
+   before execution.
+4. UX and integration: show Local/Cloud/Unavailable separately for listening and
    speaking, actionable profile errors and latency warning, bounded route history,
-   optional advanced config. Test actual browser and existing native protocol;
+   optional advanced config, emotion level and CarPlay cap, "Test voice",
+   discovered capabilities with override, and the fallback phrase. Test actual browser and existing native protocol;
    change native source only for a demonstrated needed additive field. Integrate
    user's Mac service against the same contract tests. No installed app assumption.
-4. Release qualification: freeze source; independent final QA; required supported
+5. Release qualification: freeze source; independent final QA; required supported
    default npm/web/native gates and cross-service fixtures; actual OpenAI project
    access, Mac/phone and CarPlay acoustic/failover validation. Publish to the
    personal fork via reviewable feature commits/draft PR, no auto-merge. Activation
@@ -463,21 +684,35 @@ default (negative control); actual web host (7795) and worker main (7798) bound
 simultaneously, then both released. Private bundle speech-routing-impl-20261206,
 wave0-*.log. Full supported npm gate is due on the committed candidate.
 
-Wave 1 (source, uncommitted, implemented): media-only home worker
-(voice-worker/worker.py, endpoint.py; aiohttp/aiortc/webrtcvad only) and Node
-cloud reference chain (server/speech/{contract,openai,turns,conversation,media,
-speaker}.js, server/voice_pipeline.js, rewritten voice_companion.js and config).
-The Realtime/home-VibeVoice modules, assets and tests are removed; b138e12b is the
-rollback. Focused gates on worktree diff sha256 5310891e...: Node22 speech_core +
-voice_companion_server + browser 64/64; worker 14/14 in the media-only Python3.13
-venv, including a cross-process real WebRTC turn against the real Node controller
-and a fake OpenAI origin. Negative controls (wave1-negative-controls*.log) catch
-every admission/guard fence; "end invalidates recognition" is redundant with the
-closed flag and recorded as such. Evidence: private bundle
-speech-routing-impl-20261206 (wave1-identity.txt, wave1-node.log,
-wave1-worker.log). No live OpenAI request, Mac service or device was exercised.
+Wave 0+1 committed on feat/voice-companion: f24655e4 (implementation) and
+4a214ec2 (review repairs); rollback b138e12b. Not pushed, merged or deployed.
+Independent implementation review rejected f24655e4 (F1 readback interleaving,
+F2 worker segment exhaustion, F3 Stop not fencing in-flight reasoning, F4 End not
+aborting Responses, F5 no quota block); each was reproduced RED, fixed with a
+regression test and caught by its negative control; the delta review accepted
+4a214ec2 with advisories. Supported gates on 4a214ec2: gate_env npm-test pass
+(267 files, 0 failed) and web-gate pass; also passed on f24655e4. Focused Node
+69/69 three runs; worker 15/15. No live OpenAI request, Mac service or device was
+exercised. Evidence (private bundle speech-routing-impl-20261206):
+review-wave1-impl.md, wave1-repair-red.log, wave1-repair-negative-controls.log,
+wave1-repair-node.log, wave1-repair-worker.log, gate-npm*/gate-web* and
+gate-attempts.json.
 
-Next action: commit the Wave 0+1 candidate on feat/voice-companion (user approval),
-run the full supported npm gate and web gate on that commit, then independent
-Wave 1 implementation review. Wave 2 (local routing, circuits, Mac contract
-simulator) is reviewed before it starts.
+Tracked into Wave 2 (accepted as non-blocking): playback flow-control counter
+should use cumulative acknowledged frames (a worker protocol field); question
+digest recheck at readback release; an authority run over the real worker;
+STT quota during readback verification is recorded as a TTS block; any quota
+block suppresses the repeat prompt even when only TTS is blocked; a turn fenced
+only by a lapsed control lease stays pending until new speech; Stop during
+readback synthesis adds no "answer on your phone" update.
+
+User design decisions of 2026-12-06 are recorded in "Conversational experience"
+with amended Wave 2 (2a HTTP, 2b Realtime WebSocket) and new Wave 3; independent
+spec review rejected the first draft (B1-B9), accepted the repair after one new
+finding (N1) was fixed: ACCEPT WITH ADVISORIES, all applied
+(review-spec-wave3.md).
+
+Next action: Wave 2a planning packet (protocol-typed HTTP routes, credential to
+origin binding, capability declaration, Mac contract simulator) and its review
+before execution. External: OpenAI project access, the user's Mac service, Xcode/
+CarPlay entitlement and devices.

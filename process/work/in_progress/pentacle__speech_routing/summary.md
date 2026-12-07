@@ -19,9 +19,9 @@ related:
 
 # Checkpoint
 
-Spec/contract QA accepted. Implementation commissioned 2026-12-06. Wave 0 (worker
-default port 7798) and Wave 1 (media-only worker, Node cloud STT/Responses/TTS
-reference chain with turn-group authority) implemented in source, uncommitted;
-focused gates pass. Next: commit candidate, full npm/web gate, independent Wave 1
-review; Wave 2 reviewed before start. External Mac/API/native/car acceptance
-remains active in the parent goal. See spec checkpoint for evidence locations.
+Wave 0+1 committed (f24655e4 plus review repairs 4a214ec2) on
+feat/voice-companion; independent implementation review accepted the repairs and
+the supported npm and web gates pass. Not pushed or deployed. The user's
+conversational-experience decisions are specified (new Wave 3, Wave 2 split into
+HTTP and Realtime WebSocket) and passed independent spec review. Next: Wave 2a
+packet and review. External Mac/API/native/car acceptance remains active.

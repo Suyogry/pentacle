@@ -52,6 +52,19 @@ TTS response uses `capability:"tts"`, its model/revision, `voices:["default"]`,
 `last_warmup_real_time_factor`. These are fields on the capability record, not a
 second nested object. STT and TTS readiness are independent.
 
+Optional capability fields (Pentacle extension; absent means unsupported):
+`protocols` (subset of `["openai-http","openai-realtime-ws"]`, default
+`["openai-http"]`), `incremental_text_input` and `verbatim_tts` (TTS), and
+`emotion` for TTS: `{"mode":"instructions"|"styles"|"inline_tags"|"none",
+"styles":[...],"tag_format":"...","intensity":{"min":0,"max":1}}` with at most
+32 styles of at most 40 characters. A declared emotion record replaces
+Pentacle's operator-triggered "Test voice" probe for that profile. The same
+fields may be served at `GET /v1/capabilities` under the same origin, per-
+capability credential and 16KiB limit as readiness; Pentacle reads it only at
+profile setup, operator-started sessions or "Test voice", never on idle health.
+STT engines without a network API (for example Moonshine in Pipecat) are wrapped
+by this service behind the same endpoints.
+
 For a reachable authenticated service with a missing/loading/busy capability,
 return HTTP200 and `{"protocol":"pentacle-speech/1","capability":"tts",
 "ready":false,"reason":"model_loading"}` (or `model_unavailable`/`overloaded`).
@@ -184,7 +197,10 @@ Pentacle will provide a standalone contract simulator and reusable client tests,
 so home-server development can proceed before the user's models are ready. The
 same tests must pass against the real Mac service before activation. Cover both
 capabilities independently, exact formats/identity, cold/warm readiness, partial
-chunks, cancellation, overload, auth, errors and service loss. Test STT accuracy
+chunks, cancellation, overload, auth, errors and service loss. When the service
+declares `openai-realtime-ws`, the same suite covers that protocol: upgrade
+refusal and redirect, oversize messages, unknown-event floods, late events after
+cancel, transcript mismatch and function-call events. Test STT accuracy
 on labelled speech separately: an API-compatible response is not evidence that
 the model recognized the intended words. No actual Mac performance or continuous
 streaming-STT support is claimed by this draft.
@@ -193,5 +209,14 @@ streaming-STT support is claimed by this draft.
 
 These standard endpoint shapes follow OpenAI's [file transcription guide](https://developers.openai.com/api/docs/guides/speech-to-text)
 and [speech synthesis guide](https://developers.openai.com/api/docs/guides/text-to-speech).
-Readiness and the optional diagnostic headers are Pentacle extensions. The user
-does not need to reproduce OpenAI Realtime, agent tools or the conversation API.
+Readiness, the optional capability fields and diagnostic headers are Pentacle
+extensions. The service may additionally offer the OpenAI Realtime WebSocket event
+schema for speech output or transcription and declare it in `protocols`. It is
+used only as a speech endpoint as defined in the spec's "Speech protocols and
+providers": `wss` only, one socket per attempt, `tools:[]`, no turn detection,
+single committed utterance for STT, verbatim output for TTS (progressive
+playback only with `verbatim_tts:true`, otherwise held until the transcript matches), 256KiB message cap,
+bounded unknown events, `response.done` completed as the only success and
+`response.cancel` plus close releasing within 2s. The service never needs agent
+tools or the conversation API; a function-call event on a speech socket is a
+protocol failure.
