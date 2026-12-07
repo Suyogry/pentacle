@@ -26,7 +26,7 @@ by implementation or installation checks.
 ## Tracking
 
 Intended and actual repository: Pentacle, authoritative origin
-https://github.com/Suyogry/pentacle.git, isolated pentacle-voice-companion checkout,
+the personal fork, isolated pentacle-voice-companion checkout,
 branch feat/voice-companion. Baseline accepted source commit
 1661d55ce286c84388fa38a9452abde28d481321; merge-base with origin/main
 593909f923f8655eb6dbb99166cde1a8af06473a. Original main remains untouched.

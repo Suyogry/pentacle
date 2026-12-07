@@ -27,7 +27,7 @@ until implemented and validated or explicitly handed off with their prerequisite
 ## Tracking
 
 Intended and actual server repository: pentacle, authoritative origin
-https://github.com/Suyogry/pentacle.git. Base origin/main and merge-base
+the personal fork. Base origin/main and merge-base
 593909f923f8655eb6dbb99166cde1a8af06473a. Isolated development checkout
 pentacle-voice-companion, branch feat/voice-companion. The running main checkout
 is not an implementation or deployment target. Mobile source is the separate

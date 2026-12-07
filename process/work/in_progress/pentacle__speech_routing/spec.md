@@ -41,7 +41,7 @@ cross-service contracts and failure handling under the repository operating prof
 
 ## Tracking and existing evidence
 
-Intended/actual repository: Pentacle, origin https://github.com/Suyogry/pentacle.git,
+Intended/actual repository: Pentacle, origin the personal fork,
 checkout pentacle-voice-companion, branch feat/voice-companion. Readbacks match.
 Planning base HEAD b138e12bf3b35bafed10fd5932357b77a0d200a4; merge-base origin/main
 593909f923f8655eb6dbb99166cde1a8af06473a. Original main and live installation
@@ -672,7 +672,7 @@ preimages and prove rollback with zero active new calls; never replay prior task
 
 Execution commissioned by the user on 2026-12-06 (Claude Code lead, in this
 checkout). Readbacks before editing: toplevel pentacle-voice-companion, origin
-https://github.com/Suyogry/pentacle.git, branch feat/voice-companion, merge-base
+the personal fork, branch feat/voice-companion, merge-base
 origin/main 593909f923f8655eb6dbb99166cde1a8af06473a, HEAD
 b138e12bf3b35bafed10fd5932357b77a0d200a4 (also the pinned rollback commit). The
 prior Codex lead's implementation turn ended at context compaction without edits.
@@ -718,7 +718,7 @@ committed (f047e1fa quota attribution, repeat prompt, Stop-during-readback
 update; 8c949a33 cumulative flow control, worker suite run). First 2a slice
 a5974748: pinned transport and profile loader with peer-safety, proxy and
 credential fixtures and negative controls; supported npm-test and web-gate pass
-on a5974748. Branch pushed to origin (Suyogry/pentacle) feat/voice-companion at
+on a5974748. Branch pushed to the personal fork feat/voice-companion at
 a5974748; no PR, merge or deployment.
 
 Second 2a slice: OpenAISpeech is per profile and OpenAIResponses uses a

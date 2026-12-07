@@ -16,8 +16,8 @@
 // unauthorized, missing_route, status (status + code).
 // Lifecycle: await sim.sleep() refuses connections; await sim.wake() recovers.
 //
-// Realtime WebSocket (Wave 2b) on /v1/realtime, modelled on the user's Mac
-// service (speech_service/realtime.py): TTS `?model=<tts model>`, STT
+// Realtime WebSocket (Wave 2b) on /v1/realtime, modelled on the Mac service
+// contract's Realtime schema: TTS `?model=<tts model>`, STT
 // `?intent=transcription`; same Host, Origin and token rules. Faults per
 // capability in sim.wsFault: upgrade_status (status, code), redirect,
 // oversize, flood (count, size), function_call, text_output, paraphrase,
