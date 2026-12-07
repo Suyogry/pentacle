@@ -17,7 +17,7 @@ const MESSAGES = {
   speech_stopped: ['utterance_id', 'reason'],
   playback_started: ['segment_id', 'generation'],
   playback_finished: ['segment_id', 'generation', 'frames'],
-  playback_progress: ['generation', 'queued'],
+  playback_progress: ['generation', 'queued', 'received'],
   playback_cleared: ['generation'],
 };
 
@@ -82,7 +82,9 @@ class MediaWorker {
   async open({ sdp, signal, onCreated, onEvent, onLost }) {
     const id = crypto.randomUUID(), callId = 'local_' + id;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
-    let ws, heartbeat, closed = false, queued = 0, inFlight = 0, waiters = [];
+    // Flow control for the current generation: bytes sent by Node and bytes
+    // the worker has played (received minus still queued), both cumulative.
+    let ws, heartbeat, closed = false, generation = 0, sent = 0, played = 0, waiters = [];
     const release = () => { const list = waiters; waiters = []; for (const wake of list) wake(); };
     const lost = () => {
       if (closed) return;
@@ -104,10 +106,10 @@ class MediaWorker {
         try { event.audio = decodePcm(value.audio, CHUNK); } catch { lost(); return; }
       } else if (value.type === 'speech_stopped' && !['silence', 'max_duration'].includes(value.reason)) { lost(); return; }
       else if (value.type === 'playback_progress') {
-        if (!Number.isSafeInteger(value.queued) || value.queued < 0) { lost(); return; }
-        queued = value.queued * FRAME; inFlight = 0; release();
+        if (!Number.isSafeInteger(value.queued) || value.queued < 0 || !Number.isSafeInteger(value.received) || value.received < 0) { lost(); return; }
+        if (value.generation === generation) { played = Math.max(played, value.received - value.queued * FRAME); release(); }
       } else if (value.type === 'playback_finished' && (!Number.isSafeInteger(value.frames) || value.frames < 0)) { lost(); return; }
-      else if (value.type === 'playback_cleared') { queued = 0; inFlight = 0; release(); }
+      else if (value.type === 'playback_cleared') release();
       try { onEvent(event); } catch { lost(); }
     };
     try {
@@ -134,17 +136,17 @@ class MediaWorker {
         closed: () => closed,
         // Passive client display events only; the worker allowlists types.
         event: event => write({ type: 'event', event }),
-        clear: generation => { queued = 0; inFlight = 0; release(); write({ type: 'clear', generation }); },
+        clear: next => { generation = next; sent = 0; played = 0; release(); write({ type: 'clear', generation: next }); },
         // Waits while 2 s of audio is outstanding. `current()` is rechecked
         // after every wait; returns false when the segment was fenced.
         async play(segmentId, generation, pcm, final, current) {
           for (let at = 0; at < pcm.length || (final && at === 0); at += CHUNK) {
             const piece = pcm.subarray(at, at + CHUNK);
-            while (!closed && queued + inFlight + piece.length > OUTSTANDING) await new Promise(wake => waiters.push(wake));
+            while (!closed && sent - played + piece.length > OUTSTANDING) await new Promise(wake => waiters.push(wake));
             if (closed || !current()) return false;
             const last = final && at + CHUNK >= pcm.length;
             write({ type: 'play', segment_id: segmentId, generation, audio: piece.toString('base64'), final: last });
-            inFlight += piece.length;
+            sent += piece.length;
             if (!pcm.length) break;
           }
           return true;

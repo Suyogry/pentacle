@@ -78,13 +78,15 @@ class PlaybackTrack(AudioStreamTrack):
                 self.call.finished(segment["segment_id"])
                 self.call.emit("playback_finished", segment_id=segment["segment_id"],
                                generation=segment["generation"], frames=segment["frames"])
+                if not self.queue:
+                    self.call.progress()
                 continue
             if not segment["started"]:
                 segment["started"] = True
                 self.call.emit("playback_started", segment_id=segment["segment_id"], generation=segment["generation"])
             segment["frames"] += 1
             if segment["frames"] % 10 == 0:
-                self.call.emit("playback_progress", generation=segment["generation"], queued=len(self.queue))
+                self.call.progress()
             data = chunk
             break
         frame = AudioFrame(format="s16", layout="mono", samples=FRAME_BYTES // 2)
@@ -118,10 +120,16 @@ class Call:
         self.generation = 0
         self.segments = {}
         self.retired = deque(maxlen=256)  # recently finished segment ids; never reused
+        self.received = 0  # audio bytes accepted for the current generation
         self.track = PlaybackTrack(self)
         vad = vad_factory()
         self.endpoint = Endpointer(lambda frame: vad.is_speech(frame, VAD_RATE), self.endpoint_event)
         self.spawn(self.expire_setup())
+
+    def progress(self):
+        # Cumulative counters let the controller compute outstanding audio
+        # exactly, including chunks still in transit when this was emitted.
+        self.emit("playback_progress", generation=self.generation, queued=len(self.track.queue), received=self.received)
 
     def finished(self, segment_id):
         if self.segments.pop(segment_id, None) is not None:
@@ -269,6 +277,7 @@ class Call:
             self.generation = generation
             self.track.clear()
             self.segments.clear()
+            self.received = 0
             self.emit("playback_cleared", generation=generation)
             return
         if generation < self.generation:
@@ -283,6 +292,7 @@ class Call:
             raise SpeechFailure("speech_audio_invalid") from None
         if len(audio) % 2 or len(audio) > MAX_PLAY_CHUNK:
             raise SpeechFailure("speech_audio_invalid")
+        self.received += len(audio)
         segment = self.segments.get(value["segment_id"])
         if segment is None and value["segment_id"] in self.retired:
             raise SpeechFailure("speech_segment_closed")

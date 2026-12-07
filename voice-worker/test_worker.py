@@ -194,6 +194,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         identity = await self.reserve()
         call = self.service.calls[identity]
         finished = []
+        progress = []
         ids = []
         for _ in range(70):
             segment = str(uuid.uuid4())
@@ -206,12 +207,21 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 event = call.outgoing.get_nowait()
                 if event["type"] == "playback_finished":
                     finished.append(event["segment_id"])
+                elif event["type"] == "playback_progress":
+                    progress.append(event)
         self.assertFalse(call.closed)
+        # An emptied queue reports cumulative bytes so the controller's
+        # outstanding-audio estimate never forgets chunks in transit.
+        self.assertEqual(len(progress), 70)
+        self.assertEqual(progress[-1], {"type": "playback_progress", "call_id": identity, "generation": 0,
+                                        "queued": 0, "received": 70 * 960})
         self.assertEqual(finished, ids)
         self.assertEqual(call.segments, {})
         with self.assertRaises(SpeechFailure):  # a finished id is never reopened
             call.message({"type": "play", "call_id": identity, "segment_id": ids[-1], "generation": 0,
                           "audio": base64.b64encode(LOUD[:960]).decode(), "final": True})
+        call.message({"type": "clear", "call_id": identity, "generation": 1})
+        self.assertEqual(call.received, 0)
 
     async def connected(self, mic):
         identity = await self.reserve()
