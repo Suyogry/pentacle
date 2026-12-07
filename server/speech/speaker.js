@@ -152,15 +152,15 @@ class Speaker {
   // isolated STT inside 10 s, release within the 12 s held TTL, then wait for
   // the dedicated drained event with every frame transmitted.
   // `check()` re-validates question/lease/epoch after every await.
-  async readback({ id, text, verify, check, expiresAt }) {
+  async readback({ id, text, verify, check, expiresAt, release = async () => true }) {
     // Exclusive output: fence anything already playing, then hold the output
     // slot through synthesis and verification so no other reply can start.
     if (this.active) this.interrupt();
     this.active = { id, started: false, readback: true };
-    try { return await this.readbackOwned({ id, text, verify, check, expiresAt }); }
+    try { return await this.readbackOwned({ id, text, verify, check, expiresAt, release }); }
     finally { if (this.active?.id === id) this.active = null; }
   }
-  async readbackOwned({ id, text, verify, check, expiresAt }) {
+  async readbackOwned({ id, text, verify, check, expiresAt, release }) {
     const generation = this.generation, signal = this.controller.signal;
     const live = () => this.current(generation, signal, check) && this.active?.id === id;
     if (!this.count('tts')) return { state: 'failed', reason: 'voice_speech_limit' };
@@ -185,6 +185,11 @@ class Speaker {
     catch (error) { return live() ? { state: 'unverified', reason: error.code || 'voice_readback_unverified', kind: error.kind } : { state: 'interrupted' }; }
     if (!live()) return { state: 'interrupted' };
     if (normalizeReadback(transcript) !== normalizeReadback(text)) return { state: 'mismatch' };
+    // The question must still be exactly the one that was synthesized.
+    let current = false;
+    try { current = await release(); } catch { current = false; }
+    if (!live()) return { state: 'interrupted' };
+    if (!current) return { state: 'changed' };
     const durationMs = audio.length / BYTES_PER_SECOND * 1000;
     if (this.now() - t0 > this.limits.verifyMs || this.now() - t0 >= this.limits.heldMs
         || this.now() + durationMs + 1000 >= expiresAt) return { state: 'expired' };

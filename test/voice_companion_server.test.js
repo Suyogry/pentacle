@@ -485,6 +485,44 @@ test('a mismatched, interrupted or failed readback never arms the decision', asy
   assert.equal(output.error, 'voice_decision_not_armed');
 });
 
+test('a turn fenced only by a lapsed control lease fails with the repeat request when control returns', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ delay: 300, output: [fnCall()] }, { output: [message('ok')] });
+  await f.start(); const r = f.runtime();
+  f.say('Restart the staging worker.');
+  await until(() => api.responses.length === 1, 'reasoning started');
+  r.lastControl = Date.now() - 21000; // control lease lapses during reasoning
+  await until(() => f.service.jobs.size === 0, 'reasoning finished'); await sleep(1500); // sweeps while lapsed
+  assert.equal(f.messages.length, 0); assert.ok(!api.tts.some(text => /Please say it again/.test(text)));
+  r.lastControl = Date.now(); // control returns
+  await until(() => api.tts.some(text => /Please say it again/.test(text)), 'repeat request'); await f.idle();
+  await sleep(1200); await f.idle();
+  assert.equal(api.responses.length, 1, 'never reasoned again');
+  assert.equal(f.messages.length, 0, 'never dispatched');
+  // New speech is a new group, never joined to the fenced words.
+  api.script.push({ output: [message('Hello.')] });
+  f.say('Hello?');
+  await until(() => api.responses.length === 2, 'next turn'); await f.idle();
+  assert.equal(api.responses[1].input.at(-1).content[0].text, 'Hello?');
+});
+
+test('a question that changes during readback synthesis is never read aloud or armed', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q6')]);
+  api.ttsPlan.push({ chunks: 6, slow: 40 });
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q6' })] });
+  await f.start(); const r = f.runtime();
+  f.say('What decision do you need?');
+  await until(() => api.tts.length === 1, 'readback synthesis started');
+  // The producer edits the question while it is being synthesized.
+  f.questions([question('q6', { envelope: { title: 'Read query?', body: 'Allow this WRITE query once?', response_mode: 'free_text', options: [] } })]);
+  await until(() => f.store.list('update').some(u => u.state === 'readback_changed'), 'changed'); await f.idle();
+  assert.equal(r.decision.readback_finished, false);
+  assert.equal(r.decision.state, 'stale');
+  assert.equal(f.link().plays.filter(p => p.bytes === 6 * 4800).length, 0, 'the stale readback never reached the link');
+  assert.equal(api.stt.filter(s => s.marker >= 100).length, 1, 'verified, then withheld at release');
+});
+
 test('a readback owns output: a notice queued during synthesis plays only after it drains', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   f.questions([question('q3')]);

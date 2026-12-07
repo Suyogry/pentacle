@@ -30,6 +30,7 @@ class VoicePipeline {
     this.conversing = null;   // snapshot being reasoned over
     this.reasoning = null;    // AbortController for the in-flight Responses round
     this.reasoned = new WeakSet(); // snapshots already sent to reasoning once
+    this.fenced = null;       // snapshot whose reasoning ended only because the control lease lapsed
     this.lifetime = new AbortController();
     this.notices = [];
     this.timer = null; this.closed = false;
@@ -57,6 +58,8 @@ class VoicePipeline {
       this.reasoning?.abort();
       const d = this.r.decision;
       if (d?.state === 'presenting' && !d.readback_finished) d.readback_interrupted = true;
+      // A lease-fenced turn never joins new speech: its words are not reasoned again.
+      if (this.fenced) { this.fenced = null; this.turns.fail('voice_control_lease_lapsed'); }
       this.erase();
       const result = this.turns.onset(event.utterance_id);
       if (result.failed) { this.failed(result.reason); return; }
@@ -130,6 +133,15 @@ class VoicePipeline {
   tick() {
     if (this.closed) return;
     clearTimeout(this.timer);
+    if (this.fenced) {
+      // The turn's reasoning ended while the control lease was lapsed. When
+      // control returns it fails with the repeat request; it is never
+      // reasoned or dispatched again.
+      if (!this.live()) return;
+      this.fenced = null;
+      this.failed(this.turns.fail('voice_control_lease_lapsed')?.reason);
+      return;
+    }
     const snapshot = this.turns.commit();
     if (!snapshot) {
       if (this.turns.pending() && !this.turns.speaking) { this.timer = setTimeout(() => this.tick(), 60); this.timer.unref?.(); }
@@ -178,7 +190,13 @@ class VoicePipeline {
       if (this.reasoning === reasoning) this.reasoning = null;
     }
     if (result.kind === 'quota') this.companion.blockQuota('reasoning');
-    if (!this.quiet(snapshot)) return;
+    if (!this.quiet(snapshot)) {
+      // Fenced by the lease alone (no new speech, same session): hold for the
+      // repeat request instead of leaving the turn pending.
+      if (!this.closed && !this.r.closing && this.turns.epoch === snapshot.epoch && this.turns.generation === snapshot.generation
+          && !this.turns.speaking && this.turns.current(snapshot)) this.fenced = snapshot;
+      return;
+    }
     if (this.turns.current(snapshot)) this.turns.resolve(snapshot);
     if (!audible()) {
       // Stopped while reasoning: keep the text, speak nothing for this turn.
@@ -238,6 +256,7 @@ class VoicePipeline {
     const check = () => this.live() && this.r.decision === d && d.state === 'presenting' && !d.readback_interrupted
       && d.expires_at > this.now() && !this.turns.speaking;
     const result = await this.speaker.readback({ id: 'decision_' + d.decision_id, text: d.spoken_prompt, expiresAt: d.expires_at, check,
+      release: () => this.companion.questionCurrent(d),
       verify: (audio, { timeoutMs }) => {
         if (!this.count('stt')) throw new SpeechError('protocol', 'voice_session_stt_limit');
         // Isolated verification: no expected wording is supplied to STT, and
@@ -262,9 +281,11 @@ class VoicePipeline {
       this.speaker.interrupt();
       return this.readback(decisionId, false);
     }
+    if (result.state === 'changed') d.state = 'stale';
     if (result.state !== 'interrupted') {
       d.readback_interrupted = true;
-      this.companion.update(this.r, 'decision', 'The spoken question could not be verified. Please answer it on your phone.', 'readback_unverified');
+      this.companion.update(this.r, 'decision', 'The spoken question could not be verified. Please answer it on your phone.',
+        result.state === 'changed' ? 'readback_changed' : 'readback_unverified');
     } else if (this.r.quiet && this.r.decision === d && !d.readback_finished) {
       // Stopped by the operator before the question was fully read.
       d.readback_interrupted = true;

@@ -348,6 +348,15 @@ class VoiceCompanion {
     this.store.put('decision', decision.decision_id, r.record.owner, { ...decision, session_id: r.record.id });
     return { decision_id: decision.decision_id, state: 'reading_question_aloud', permission_granted: false };
   }
+  // Readback release: the question is still open and byte-for-byte the one
+  // presented. Any other answer, or none, withholds the readback.
+  async questionCurrent(d) {
+    let reply;
+    try { reply = await this.chat.sendCommand({ type: 'prompt.status', question_id: d.question_id }, 'prompt.status', { timeoutMs: 2000 }); }
+    catch { return false; }
+    const q = reply?.question;
+    return !!q && q.state === 'open' && digest(questionMaterial(q)) === d.digest;
+  }
   async answerDecision(r, turn, id) {
     const d = r.decision;
     if (!d || d.decision_id !== id || d.state !== 'presenting' || !d.readback_finished
