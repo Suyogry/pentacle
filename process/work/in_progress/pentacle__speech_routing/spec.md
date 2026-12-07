@@ -773,9 +773,18 @@ authority run in cloud and local-first modes (1ae3e286, worker 16/16,
 wave2a-worker.log); docs (c4d57972). Negative controls for each slice in
 wave2a-router-negative-controls.log and wave2a-readiness-negative-controls.log.
 
-Next action: independent implementation review of 5205764e..HEAD and the
-supported npm-test and web-gate on the reviewed candidate; then push. Not in
-2a: Realtime WebSocket (2b), emotion/Test voice/wording and the voice-down
-phrase (3), UI (4), live Mac/OpenAI/device runs and the STT accuracy run (5).
-External: OpenAI project access, the user's Mac service, Xcode/CarPlay
+Independent implementation review of 89a102c6: REJECT on B1 (a caller
+cancellation was recorded as a local transient failure and could open the
+shared circuit), with advisories A1-A6. B1 reproduced RED by a new router
+fixture, fixed in d7b66490 (Router.record ignores voice_speech_cancelled) with
+its negative control; A2 (stale at exactly 6s), A4 (verified only after a real
+request), A5 (reasoning host in the cloud check) and docs also fixed; A1
+documented as plan-accepted. Delta re-review of d7b66490: ACCEPT WITH
+ADVISORIES (A3 fixture breadth, A6 cosmetic; local.verified added to the plan's
+section 5). review-wave2a-impl.md and review-wave2a-impl-repro/.
+
+Next action: supported npm-test and web-gate on the final candidate, then push.
+Not in 2a: Realtime WebSocket (2b), emotion/Test voice/wording and the
+voice-down phrase (3), UI (4), live Mac/OpenAI/device runs and the STT accuracy
+run (5). External: OpenAI project access, the user's Mac service, Xcode/CarPlay
 entitlement and devices.

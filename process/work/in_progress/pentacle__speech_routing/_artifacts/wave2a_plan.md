@@ -262,7 +262,7 @@ attempt bound.
 
 ```
 { policy, route: "local" | "cloud" | "unavailable",
-  local: { state, model, revision, declared } | null,
+  local: { state, model, revision, declared, verified } | null,
   cloud: { state: "configured_unverified" | "verified" | "quota_blocked", model } | null,
   fallback: true | false }
 ```
