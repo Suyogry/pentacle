@@ -45,7 +45,7 @@ function originOf(base) {
   return { origin: 'https://' + host + port, host };
 }
 
-function checkProfile(raw, seen) {
+function checkProfile(raw, seen, openai) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('voice_speech_profile_invalid');
   const capability = raw.capability, route = raw.route;
   if (!['stt', 'tts'].includes(capability) || !['local', 'cloud'].includes(route)) fail('voice_speech_profile_invalid');
@@ -61,7 +61,7 @@ function checkProfile(raw, seen) {
   const literal = canonical(host);
   const dialect = raw.error_dialect ?? (route === 'local' ? 'contract' : null);
   if (route === 'local' ? dialect !== 'contract' : !['openai', 'generic'].includes(dialect)) fail('voice_speech_dialect_invalid');
-  if (origin === OPENAI_ORIGIN && dialect !== 'openai') fail('voice_speech_dialect_invalid');
+  if (origin === openai && dialect !== 'openai') fail('voice_speech_dialect_invalid');
   const profile = { id: raw.id, capability, route, protocol: 'openai-http', origin, host, base: origin + '/v1',
     model: raw.model, voice: capability === 'tts' ? raw.voice : null, dialect, credentialFile: raw.credential_file,
     enrolled: [], ca: null, expectedRevision: null, receiptFile: null };
@@ -93,7 +93,7 @@ function checkProfile(raw, seen) {
 // Credential identity: real path + (dev, ino) + content digest, each bound to
 // exactly one origin. The reasoning key (file or OPENAI_API_KEY) is bound to
 // the OpenAI origin.
-function bindCredentials(profiles, reasoning) {
+function bindCredentials(profiles, reasoning, openai) {
   const byOrigin = new Map(); // origin -> Set(identity strings)
   const owner = new Map();    // identity -> origin
   const bind = (identities, origin) => {
@@ -107,11 +107,11 @@ function bindCredentials(profiles, reasoning) {
   };
   if (reasoning.keyFile) {
     const f = readPrivate(reasoning.keyFile);
-    bind(['path:' + f.real, 'inode:' + f.dev + ':' + f.ino, 'content:' + digest(f.text)], OPENAI_ORIGIN);
-  } else if (reasoning.key) bind(['content:' + digest(reasoning.key)], OPENAI_ORIGIN);
+    bind(['path:' + f.real, 'inode:' + f.dev + ':' + f.ino, 'content:' + digest(f.text)], openai);
+  } else if (reasoning.key) bind(['content:' + digest(reasoning.key)], openai);
   for (const p of profiles) {
     if (p.credentialFile === 'env:OPENAI_API_KEY') {
-      if (p.origin !== OPENAI_ORIGIN || !reasoning.key) fail('voice_speech_credential_shared');
+      if (p.origin !== openai || !reasoning.key) fail('voice_speech_credential_shared');
       p.credentialIdentity = 'content:' + digest(reasoning.key);
       continue;
     }
@@ -120,10 +120,15 @@ function bindCredentials(profiles, reasoning) {
     bind(ids, p.origin);
     p.credentialIdentity = ids[2];
   }
-  return { owner, OPENAI_ORIGIN };
+  return { owner };
 }
 
-function loadProfiles(env, voice) {
+// `openaiOrigin` is a test seam reachable only through this module API (never
+// configuration or environment): the HTTPS loopback fixtures stand in for the
+// OpenAI origin with a named test host.
+function loadProfiles(env, voice, { openaiOrigin = OPENAI_ORIGIN } = {}) {
+  const openai = openaiOrigin;
+  const openaiHost = new URL(openai).hostname;
   const reasoning = { keyFile: voice.keyFile || null, key: voice.keyFile ? null : env.OPENAI_API_KEY || null };
   const file = env.PENTACLE_VOICE_SPEECH_PROFILES;
   let document;
@@ -132,13 +137,13 @@ function loadProfiles(env, voice) {
     const credential = reasoning.keyFile || (reasoning.key ? 'env:OPENAI_API_KEY' : null);
     const profiles = [];
     if (voice.cloudSttModel) profiles.push({ id: 'openai-stt', capability: 'stt', route: 'cloud', protocol: 'openai-http',
-      origin: OPENAI_ORIGIN, host: 'api.openai.com', base: OPENAI_ORIGIN + '/v1', model: voice.cloudSttModel, voice: null,
+      origin: openai, host: openaiHost, base: openai + '/v1', model: voice.cloudSttModel, voice: null,
       dialect: 'openai', credentialFile: credential, enrolled: [], ca: null });
     if (voice.cloudTtsModel && voice.cloudTtsVoice) profiles.push({ id: 'openai-tts', capability: 'tts', route: 'cloud',
-      protocol: 'openai-http', origin: OPENAI_ORIGIN, host: 'api.openai.com', base: OPENAI_ORIGIN + '/v1',
+      protocol: 'openai-http', origin: openai, host: openaiHost, base: openai + '/v1',
       model: voice.cloudTtsModel, voice: voice.cloudTtsVoice, dialect: 'openai', credentialFile: credential, enrolled: [], ca: null });
     for (const p of profiles) p.credentialIdentity = 'reasoning';
-    return { policy: { stt: 'cloud-only', tts: 'cloud-only' }, profiles, reasoning, source: 'environment' };
+    return { policy: { stt: 'cloud-only', tts: 'cloud-only' }, profiles, reasoning, openai, source: 'environment' };
   }
   if (env.PENTACLE_VOICE_CLOUD_STT_MODEL || env.PENTACLE_VOICE_CLOUD_TTS_MODEL || env.PENTACLE_VOICE_CLOUD_TTS_VOICE) {
     fail('voice_speech_profiles_conflict');
@@ -152,7 +157,7 @@ function loadProfiles(env, voice) {
       || !POLICIES.includes(policy.stt) || !POLICIES.includes(policy.tts)) fail('voice_speech_policy_invalid');
   if (!Array.isArray(document.profiles) || document.profiles.length > 4) fail('voice_speech_profiles_invalid');
   const seen = new Set();
-  const profiles = document.profiles.map(raw => checkProfile(raw, seen));
+  const profiles = document.profiles.map(raw => checkProfile(raw, seen, openai));
   for (const capability of ['stt', 'tts']) {
     const local = profiles.filter(p => p.capability === capability && p.route === 'local');
     const cloud = profiles.filter(p => p.capability === capability && p.route === 'cloud');
@@ -160,15 +165,15 @@ function loadProfiles(env, voice) {
     if (policy[capability] === 'cloud-only' && !cloud.length) fail('voice_speech_policy_invalid');
     if (policy[capability] !== 'cloud-only' && !local.length) fail('voice_speech_policy_invalid');
   }
-  bindCredentials(profiles, reasoning);
-  return { policy: { ...policy }, profiles, reasoning, source: 'file' };
+  bindCredentials(profiles, reasoning, openai);
+  return { policy: { ...policy }, profiles, reasoning, openai, source: 'file' };
 }
 
 // Reads a profile credential at use time and re-checks that its contents are
 // not a credential bound to another origin (rotation keeps its own binding).
 function credentialFor(profile, loaded) {
   if (profile.credentialIdentity === 'reasoning' || profile.credentialFile === 'env:OPENAI_API_KEY') {
-    if (profile.origin !== OPENAI_ORIGIN) fail('voice_speech_credential_shared');
+    if (profile.origin !== loaded.openai) fail('voice_speech_credential_shared');
     return loaded.reasoning.keyFile ? privateFile(fs.realpathSync(loaded.reasoning.keyFile)) : loaded.reasoning.key || fail('voice_api_key_required');
   }
   const f = readPrivate(profile.credentialFile);
@@ -178,11 +183,19 @@ function credentialFor(profile, loaded) {
   for (const other of loaded.profiles) {
     if (other.origin !== profile.origin && other.credentialIdentity === id) fail('voice_speech_credential_shared');
   }
-  if (profile.origin !== OPENAI_ORIGIN) {
+  if (profile.origin !== loaded.openai) {
     const reasoningValue = loaded.reasoning.keyFile ? readPrivate(loaded.reasoning.keyFile).text : loaded.reasoning.key;
     if (reasoningValue && digest(reasoningValue) === digest(value)) fail('voice_speech_credential_shared');
   }
   return value;
 }
 
-module.exports = { loadProfiles, credentialFor, readPrivate, OPENAI_ORIGIN };
+// The reasoning (Responses) endpoint as a transport profile on the OpenAI
+// origin, using the reasoning credential.
+function reasoningProfile(loaded) {
+  return { id: 'reasoning', capability: 'reasoning', route: 'cloud', origin: loaded.openai,
+    host: new URL(loaded.openai).hostname, base: loaded.openai + '/v1', dialect: 'openai',
+    credentialIdentity: 'reasoning', enrolled: [], ca: null };
+}
+
+module.exports = { loadProfiles, credentialFor, reasoningProfile, readPrivate, OPENAI_ORIGIN };

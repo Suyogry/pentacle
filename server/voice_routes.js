@@ -61,7 +61,7 @@ async function body(req) {
 
 function createVoiceRoutes({ auth, chat, env = process.env, service, config = readVoiceConfig(env) }) {
   if (config.enabled && !auth) throw new VoiceError('voice_authentication_required', 503);
-  const companion = config.enabled ? service || new VoiceCompanion({ config, chat }) : null;
+  const companion = config.enabled ? service || new VoiceCompanion({ config, chat, env }) : null;
   const controlInflight = new Map();
   const control = (owner, id, operation, request) => {
     if (!/^[0-9a-f-]{36}$/.test(request.request_id || '') || Object.keys(request).join() !== 'request_id') throw new VoiceError('voice_request_id_required');

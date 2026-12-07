@@ -4,6 +4,9 @@ const { VoiceError, providerKey } = require('./voice_config');
 const { VoiceStore } = require('./voice_store');
 const { MediaWorker } = require('./speech/media');
 const { OpenAISpeech, OpenAIResponses } = require('./speech/openai');
+const { Transport } = require('./speech/transport');
+const { loadProfiles } = require('./speech/profiles');
+const { SpeechError } = require('./speech/contract');
 const { VoicePipeline } = require('./voice_pipeline');
 
 const uuid = () => crypto.randomUUID();
@@ -15,13 +18,31 @@ const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id:
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
 const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 
+// Cloud-only speech over the configured cloud STT and TTS profiles. A missing
+// profile is reported by status; a call to it fails as a stable input error.
+function cloudSpeech(loaded, transport) {
+  const pick = capability => {
+    const profile = loaded.profiles.find(p => p.capability === capability && p.route === 'cloud');
+    return profile ? new OpenAISpeech({ profile, loaded, transport }) : null;
+  };
+  const stt = pick('stt'); const tts = pick('tts');
+  const missing = () => new SpeechError('input', 'voice_speech_profile_missing');
+  return {
+    transcribe: (audio, options) => stt ? stt.transcribe(audio, options) : Promise.reject(missing()),
+    synthesize: (text, options) => tts ? tts.synthesize(text, options) : (async function* () { throw missing(); })(),
+  };
+}
+
 class VoiceCompanion {
-  constructor({ config, chat, store, media, speech, responses, now = Date.now }) {
+  constructor({ config, chat, store, media, speech, responses, loaded, transport, env = process.env, now = Date.now }) {
     this.config = config; this.chat = chat; this.now = now;
     this.store = store || new VoiceStore(config.stateDir);
     this.media = media || new MediaWorker(config);
-    this.speech = speech || new OpenAISpeech(config);
-    this.responses = responses || new OpenAIResponses(config);
+    // Profiles are loaded once at host start; an invalid profile file fails closed here.
+    this.loaded = loaded || loadProfiles(env, config);
+    this.transport = transport || new Transport();
+    this.speech = speech || cloudSpeech(this.loaded, this.transport);
+    this.responses = responses || new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport });
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
     // Cloud capabilities blocked by terminal quota exhaustion. Cleared only by
     // a configuration change (host restart); never retried automatically.

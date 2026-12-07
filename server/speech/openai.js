@@ -1,12 +1,23 @@
 'use strict';
-// Cloud speech and conversation adapters for the pinned OpenAI API origin.
-// Each call is a single attempt: no SDK, HTTP or model retries, no redirects.
+// OpenAI-compatible HTTP adapters. A speech adapter serves exactly one
+// profile (cloud or local); the reasoning adapter uses the OpenAI origin.
+// Every request goes through the speech Transport (address policy, pinning,
+// no proxy, no redirects). Each call is a single attempt: no retries.
 const crypto = require('node:crypto');
-const { providerKey } = require('../voice_config');
+const { VoiceError } = require('../voice_config');
+const { Transport, encodeForm } = require('./transport');
+const { credentialFor, reasoningProfile } = require('./profiles');
 const { SpeechError, errorFrom, transportError, boundedBytes, PcmFramer, wav,
   MAX_STT_BYTES, MAX_TRANSCRIPT, BYTES_PER_SECOND, MAX_TTS_SECONDS } = require('./contract');
 
 const ORIGIN = 'https://api.openai.com';
+
+// The credential is read at use time. A missing or unreadable file is a
+// stable configuration code, never a raw filesystem error.
+function credential(profile, loaded) {
+  try { return credentialFor(profile, loaded); }
+  catch (error) { if (error instanceof VoiceError) throw error; throw new VoiceError('voice_api_key_unavailable', 503); }
+}
 
 // Aborts the attempt when the first byte or any later byte is late. Each
 // limit is independent of the caller's overall deadline signal.
@@ -25,30 +36,33 @@ function watchdog(signal, { firstByteMs, stallMs, totalMs }) {
 }
 
 class OpenAISpeech {
-  constructor(config, { fetchImpl = fetch, origin = ORIGIN } = {}) {
-    this.config = config; this.fetch = fetchImpl; this.origin = origin;
+  constructor({ profile, loaded, transport = new Transport() }) {
+    this.profile = profile; this.loaded = loaded; this.transport = transport;
   }
   headers(extra = {}) {
-    return { Authorization: 'Bearer ' + providerKey(this.config), ...extra };
+    return { Authorization: 'Bearer ' + credential(this.profile, this.loaded), ...extra };
   }
+  post(path, options) { return this.transport.request(this.profile, this.profile.base + path, { method: 'POST', ...options }); }
   // One completed utterance -> its complete final transcript. Valid empty text
   // is a distinct `empty` failure: it never falls back and never dispatches.
   async transcribe(audio, { signal, timeoutMs = 12000 } = {}) {
     if (!Buffer.isBuffer(audio) || !audio.length || audio.length % 2 || audio.length > MAX_STT_BYTES) {
       throw new SpeechError('input', 'voice_speech_input_invalid');
     }
+    if (this.profile.capability !== 'stt') throw new SpeechError('input', 'voice_speech_capability_invalid');
     const form = new FormData();
-    form.set('model', this.config.cloudSttModel);
+    form.set('model', this.profile.model);
     form.set('file', new Blob([wav(audio)], { type: 'audio/wav' }), 'utterance.wav');
     form.set('response_format', 'json');
     const guard = watchdog(signal, { firstByteMs: timeoutMs, stallMs: timeoutMs, totalMs: timeoutMs });
     try {
       let response;
       try {
-        response = await this.fetch(this.origin + '/v1/audio/transcriptions', { method: 'POST', body: form,
-          headers: this.headers(), redirect: 'error', signal: guard.signal });
+        const encoded = await encodeForm(form);
+        response = await this.post('/audio/transcriptions', { body: encoded.body,
+          headers: this.headers({ 'Content-Type': encoded.contentType }), signal: guard.signal });
       } catch (error) { throw transportError(error, signal); }
-      if (!response.ok) throw await errorFrom(response, 'openai');
+      if (!response.ok) throw await errorFrom(response, this.profile.dialect);
       let value;
       try { value = JSON.parse((await boundedBytes(response.body, 64 * 1024)).toString('utf8')); }
       catch (error) { throw error instanceof SpeechError ? error : guard.signal.aborted ? transportError(error, signal) : new SpeechError('protocol'); }
@@ -61,16 +75,17 @@ class OpenAISpeech {
   // is accepted as success; a reset, stall or odd trailing byte is a failure.
   async *synthesize(text, { signal, firstByteMs = 3000, stallMs = 2000, totalMs = 45000 } = {}) {
     if (typeof text !== 'string' || !text.trim() || text.length > 1600) throw new SpeechError('input', 'voice_speech_text_invalid');
+    if (this.profile.capability !== 'tts') throw new SpeechError('input', 'voice_speech_capability_invalid');
     const guard = watchdog(signal, { firstByteMs, stallMs, totalMs });
     const framer = new PcmFramer();
     try {
       let response;
       try {
-        response = await this.fetch(this.origin + '/v1/audio/speech', { method: 'POST', redirect: 'error', signal: guard.signal,
+        response = await this.post('/audio/speech', { signal: guard.signal,
           headers: this.headers({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ model: this.config.cloudTtsModel, voice: this.config.cloudTtsVoice, input: text, response_format: 'pcm' }) });
+          body: JSON.stringify({ model: this.profile.model, voice: this.profile.voice, input: text, response_format: 'pcm' }) });
       } catch (error) { throw transportError(error, signal); }
-      if (!response.ok) throw await errorFrom(response, 'openai');
+      if (!response.ok) throw await errorFrom(response, this.profile.dialect);
       if (!response.body) throw new SpeechError('protocol', 'voice_speech_audio_empty');
       const limit = BYTES_PER_SECOND * MAX_TTS_SECONDS;
       try {
@@ -107,23 +122,24 @@ async function* sse(body, maximum) {
 }
 
 class OpenAIResponses {
-  constructor(config, { fetchImpl = fetch, origin = ORIGIN } = {}) {
-    this.config = config; this.fetch = fetchImpl; this.origin = origin;
+  constructor(config, { loaded, transport = new Transport() }) {
+    this.config = config; this.loaded = loaded; this.transport = transport; this.profile = reasoningProfile(loaded);
   }
   // One bounded Responses round. Returns only a `response.completed` result;
   // failed, incomplete or truncated streams throw and can never dispatch.
   async create({ instructions, input, tools = [], signal, timeoutMs = 10000, maxOutputTokens = 512, owner = '' }) {
+    const key = credential(this.profile, this.loaded);
     const body = JSON.stringify({ model: this.config.reasoningModel, instructions, input, tools,
       tool_choice: tools.length ? 'auto' : 'none', parallel_tool_calls: false, store: false, stream: true,
       max_output_tokens: maxOutputTokens, include: ['reasoning.encrypted_content'],
       // Keyed so the provider cannot link it to a known owner identity.
-      safety_identifier: crypto.createHmac('sha256', providerKey(this.config)).update(String(owner)).digest('hex') });
+      safety_identifier: crypto.createHmac('sha256', key).update(String(owner)).digest('hex') });
     const guard = watchdog(signal, { firstByteMs: timeoutMs, stallMs: timeoutMs, totalMs: timeoutMs });
     try {
       let response;
       try {
-        response = await this.fetch(this.origin + '/v1/responses', { method: 'POST', redirect: 'error', signal: guard.signal,
-          headers: { Authorization: 'Bearer ' + providerKey(this.config), 'Content-Type': 'application/json' }, body });
+        response = await this.transport.request(this.profile, this.profile.base + '/responses', { method: 'POST', signal: guard.signal,
+          headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, body });
       } catch (error) { throw transportError(error, signal); }
       if (!response.ok) throw await errorFrom(response, 'openai');
       let id = null; let completed = null;

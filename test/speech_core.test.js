@@ -1,13 +1,13 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { classify, PcmFramer, SpeechError } = require('../server/speech/contract');
 const { OpenAISpeech, OpenAIResponses } = require('../server/speech/openai');
 const { TurnGroups } = require('../server/speech/turns');
+const { fakeCloud } = require('./support/fake_cloud');
 
 const KEY = 'sk-fixture-' + 'k'.repeat(40);
 function config(t) {
@@ -16,19 +16,13 @@ function config(t) {
   const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, KEY, { mode: 0o600 });
   return { keyFile, cloudSttModel: 'stt-fixture', cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture', reasoningModel: 'reason-fixture' };
 }
-// Real loopback HTTP server standing in for the cloud API.
-async function server(t, handler) {
-  const requests = [];
-  const s = http.createServer(async (req, res) => {
-    const chunks = []; for await (const c of req) chunks.push(c);
-    const request = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks) };
-    requests.push(request);
-    try { await handler(request, res); } catch { res.destroy(); }
-  });
-  await new Promise(r => s.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise(r => { s.closeAllConnections(); s.close(r); }));
-  return { origin: 'http://127.0.0.1:' + s.address().port, requests };
+// HTTPS loopback server standing in for the cloud API (see support/fake_cloud).
+const server = (t, handler, options) => fakeCloud(t, handler, options);
+function speechFor(c, api, capability) {
+  const loaded = api.profiles(c);
+  return new OpenAISpeech({ profile: loaded.profiles.find(p => p.capability === capability), loaded, transport: api.transport });
 }
+const responsesFor = (c, api) => new OpenAIResponses(c, { loaded: api.profiles(c), transport: api.transport });
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function collect(iterable) { const out = []; for await (const c of iterable) out.push(c); return Buffer.concat(out); }
@@ -73,7 +67,7 @@ test('cloud transcription sends one complete WAV utterance and maps empty, quota
   const c = config(t);
   let reply = res => json(res, 200, { text: 'Do not delete production.' });
   const api = await server(t, (req, res) => reply(res));
-  const stt = new OpenAISpeech(c, { origin: api.origin });
+  const stt = speechFor(c, api, 'stt');
   const audio = Buffer.alloc(4800, 1);
   assert.equal(await stt.transcribe(audio), 'Do not delete production.');
   const req = api.requests[0];
@@ -104,17 +98,20 @@ test('cloud transcription sends one complete WAV utterance and maps empty, quota
 
 test('redirects are terminal and the redirect target never receives the credential', async t => {
   const c = config(t);
-  const target = await server(t, (req, res) => json(res, 200, { text: 'leak' }));
+  const target = await server(t, (req, res) => json(res, 200, { text: 'leak' }), { name: 'redirect.test' });
   const api = await server(t, (req, res) => { res.writeHead(307, { Location: target.origin + '/v1/audio/transcriptions' }); res.end(); });
-  const stt = new OpenAISpeech(c, { origin: api.origin });
-  assert.equal((await failure(stt.transcribe(Buffer.alloc(480)))).kind, 'transport');
+  const stt = speechFor(c, api, 'stt');
+  // A redirect is a terminal protocol failure: never followed, never a fallback.
+  const error = await failure(stt.transcribe(Buffer.alloc(480)));
+  assert.equal(error.kind, 'protocol'); assert.equal(error.code, 'voice_speech_redirect_refused'); assert.equal(error.fallback, false);
+  assert.equal(api.requests.length, 1);
   assert.equal(target.requests.length, 0);
 });
 
 test('a stalled transcription is a bounded transport failure', async t => {
   const c = config(t);
   const api = await server(t, async (req, res) => { await sleep(400); json(res, 200, { text: 'late' }); });
-  const stt = new OpenAISpeech(c, { origin: api.origin });
+  const stt = speechFor(c, api, 'stt');
   const started = Date.now();
   const error = await failure(stt.transcribe(Buffer.alloc(480), { timeoutMs: 80 }));
   assert.equal(error.kind, 'transport'); assert.ok(Date.now() - started < 350);
@@ -137,7 +134,7 @@ test('streamed synthesis reassembles odd chunks and fails on stall, reset or odd
     }
     res.end(mode === 'odd' ? Buffer.from([1]) : undefined);
   });
-  const tts = new OpenAISpeech(c, { origin: api.origin });
+  const tts = speechFor(c, api, 'tts');
   assert.deepEqual(await collect(tts.synthesize('The build finished.')), pcm);
   const sent = JSON.parse(api.requests[0].body);
   assert.deepEqual(sent, { model: 'tts-fixture', voice: 'voice-fixture', input: 'The build finished.', response_format: 'pcm' });
@@ -165,7 +162,7 @@ test('a Responses round returns only a completed stream, never a failed or trunc
     const done = event({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output } });
     res.write(done.slice(0, 17)); await sleep(2); res.end(done.slice(17));
   });
-  const responses = new OpenAIResponses(c, { origin: api.origin });
+  const responses = responsesFor(c, api);
   const result = await responses.create({ instructions: 'x', input: [{ role: 'user', content: 'hi' }], tools: [] });
   assert.deepEqual(result, { id: 'resp_1', output });
   const body = JSON.parse(api.requests[0].body);
@@ -184,7 +181,7 @@ test('a stalled or aborted Responses stream fails promptly; the safety identifie
     res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"r"}}\n\n');
     await sleep(5000); res.end();
   });
-  const responses = new OpenAIResponses(c, { origin: api.origin });
+  const responses = responsesFor(c, api);
   let started = Date.now();
   const stalled = await failure(responses.create({ instructions: 'x', input: [], timeoutMs: 150 }));
   assert.equal(stalled.kind, 'transport'); assert.ok(Date.now() - started < 1500, 'bounded by the round deadline');

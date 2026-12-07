@@ -721,8 +721,19 @@ credential fixtures and negative controls; supported npm-test and web-gate pass
 on a5974748. Branch pushed to origin (Suyogry/pentacle) feat/voice-companion at
 a5974748; no PR, merge or deployment.
 
-Next action: switch OpenAISpeech/OpenAIResponses to the transport and migrate
-the Wave 1 fixtures to HTTPS (no assertion weakened), then readiness/circuits,
-router, simulator and contract script per the packet's sections 3-7. External:
-OpenAI project access, the user's Mac service, Xcode/CarPlay entitlement and
-devices.
+Second 2a slice: OpenAISpeech is per profile and OpenAIResponses uses a
+reasoning profile; both send only through the Transport with credentials read
+by credentialFor. The companion loads profiles from the routes' env and builds a
+cloud-only speech facade (replaced by the router). Wave 1 fixtures now run over
+an HTTPS loopback named example.test (test/support/fake_cloud.js) through the
+production construction path. One assertion changed class: a redirect is now
+`protocol`/voice_speech_redirect_refused (terminal, no fallback) per packet
+section 2, previously `transport`; the no-follow assertion is kept and a
+single-request assertion added. Negative control: without testCloudAddresses
+30 network tests fail, 17 non-network pass. New fixture: no environment
+variable or profile key reaches the test seams. Focused voice suites 84/84.
+
+Next action: readiness/circuits (packet section 3), router with
+Speaker.refence (4), status (5), simulator and contract script (6), fixtures
+and negative controls (7). External: OpenAI project access, the user's Mac
+service, Xcode/CarPlay entitlement and devices.

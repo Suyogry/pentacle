@@ -219,3 +219,28 @@ test('without a profiles file, Wave 1 cloud variables define OpenAI profiles on 
   assert.deepEqual(loaded.profiles.map(p => [p.id, p.origin, p.dialect]), [['openai-stt', 'https://api.openai.com', 'openai'], ['openai-tts', 'https://api.openai.com', 'openai']]);
   assert.equal(credentialFor(loaded.profiles[0], loaded), 'sk-x');
 });
+
+test('no configuration file or environment variable can reach the test seams', t => {
+  const { Transport: T, defaultResolver } = require('../server/speech/transport');
+  const { OPENAI_ORIGIN } = require('../server/speech/profiles');
+  const hostile = { PENTACLE_VOICE_OPENAI_ORIGIN: 'https://evil.test', OPENAI_BASE_URL: 'https://evil.test/v1',
+    PENTACLE_VOICE_TEST_CLOUD_ADDRESSES: '127.0.0.1', NODE_EXTRA_CA_CERTS: '/nonexistent', PENTACLE_VOICE_SPEECH_CA: 'x' };
+  const saved = { ...process.env }; Object.assign(process.env, hostile);
+  t.after(() => { for (const k of Object.keys(hostile)) { if (k in saved) process.env[k] = saved[k]; else delete process.env[k]; } });
+  const transport = new T();
+  assert.equal(transport.resolver, defaultResolver); assert.equal(transport.ca, null); assert.equal(transport.extra, null);
+  const d = privateDir(t); const key = d.write('k', 'sk-x');
+  const wave1 = loadProfiles({ ...process.env, PENTACLE_VOICE_SPEECH_PROFILES: '' }, { keyFile: key, cloudSttModel: 's' });
+  assert.equal(wave1.openai, OPENAI_ORIGIN); assert.equal(wave1.profiles[0].origin, OPENAI_ORIGIN);
+  const s = setup(t, () => {}, hostile);
+  assert.equal(loadProfiles(s.env, s.voice).openai, OPENAI_ORIGIN);
+  for (const key of ['test_cloud_addresses', 'resolver', 'openai_origin', 'ca']) {
+    assert.equal(code(() => loadProfiles(setup(t, doc => { doc[key] = ['127.0.0.1']; }).env, s.voice)), 'voice_speech_profiles_invalid', key);
+    assert.equal(code(() => loadProfiles(setup(t, doc => { doc.profiles[1][key] = ['127.0.0.1']; }).env, s.voice)), 'voice_speech_profile_unknown_key', key);
+  }
+  // The speech network path reads no environment at all.
+  for (const file of ['transport.js', 'profiles.js', 'openai.js']) {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'speech', file), 'utf8');
+    assert.doesNotMatch(source, /process\.env/, file);
+  }
+});

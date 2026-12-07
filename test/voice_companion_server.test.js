@@ -14,7 +14,7 @@ const { VoiceStore } = require('../server/voice_store');
 const { createVoiceRoutes } = require('../server/voice_routes');
 const { createAuth } = require('../server');
 const { readVoiceConfig } = require('../server/voice_config');
-const { OpenAISpeech, OpenAIResponses } = require('../server/speech/openai');
+const { fakeCloud } = require('./support/fake_cloud');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(predicate, message = 'condition', ms = 4000) {
@@ -31,10 +31,9 @@ const message = text => ({ type: 'message', role: 'assistant', content: [{ type:
 // so verification STT can recognize exactly what was synthesized.
 async function fakeOpenAI(t) {
   const api = { phrases: [null], stt: [], tts: [], responses: [], script: [], sttPlan: {}, ttsPlan: [], verify: null, ttsAborted: 0 };
-  const server = http.createServer(async (req, res) => {
-    const chunks = []; for await (const c of req) chunks.push(c);
-    const body = Buffer.concat(chunks);
-    try {
+  const cloud = await fakeCloud(t, async (request, res) => {
+    const req = request; const body = request.body;
+    {
       if (req.url === '/v1/audio/transcriptions') {
         const riff = body.indexOf('RIFF'); const marker = body[riff + 44];
         api.stt.push({ marker, bytes: body.readUInt32LE(riff + 40) });
@@ -68,11 +67,9 @@ async function fakeOpenAI(t) {
         res.end(sse([{ type: 'response.created', response: { id } },
           { type: 'response.completed', response: { id, status: 'completed', output: step.output } }]));
       } else { res.writeHead(404); res.end(); }
-    } catch { res.destroy(); }
+    }
   });
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
-  api.origin = 'http://127.0.0.1:' + server.address().port;
+  Object.assign(api, { origin: cloud.origin, transport: cloud.transport, profiles: cloud.profiles });
   return api;
 }
 
@@ -127,7 +124,7 @@ function fixture(t, { chat: chatOverrides = {}, api } = {}) {
   const media = fakeMedia();
   const store = new VoiceStore(directory);
   const service = new VoiceCompanion({ config, chat, store, media,
-    speech: new OpenAISpeech(config, { origin: api.origin }), responses: new OpenAIResponses(config, { origin: api.origin }) });
+    loaded: api.profiles(config), transport: api.transport });
   t.after(async () => { await service.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   const f = { service, config, store, chat, messages, commands, media, api,
     questions: value => { questions = value; },
