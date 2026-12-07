@@ -178,6 +178,28 @@ reasoning variables and key stay as they are.
   (`[voice] disabled: <reason>`) and voice requests from a signed-in user
   return it with status 503.
 
+**Realtime WebSocket profiles.** Any profile may set `"protocol":
+"openai-realtime-ws"` instead of `"openai-http"`, with the same keys and the
+same `base_url` (`https://<host>[:port]/v1`). Pentacle then opens one secure
+WebSocket per request at `wss://<host>[:port]/v1/realtime` (`?model=<model>`
+for speech output, `?intent=transcription` for recognition) under the same
+address, certificate, credential, no-proxy and no-redirect rules. The socket is
+used only as a speech endpoint: no tools, no provider turn detection, one text
+item and one response per output socket, one committed utterance per
+recognition socket. Readiness checks stay on HTTP, and the ready record must
+list `openai-realtime-ws` in `protocols`.
+
+- Speech output plays as it arrives only from a local service whose ready
+  record declares `verbatim_tts: true` and whose receipt records that the
+  contract suite checked it. From any other service (including OpenAI's
+  Realtime API), audio is held until the spoken transcript equals the text,
+  and nothing is played if it differs.
+- A function call, text output, a message over 256 KiB, more than 64 unknown
+  events (or 64 KiB of them), or a mismatched transcript fails the request
+  and is never retried elsewhere.
+- Stop, new speech and End send `response.cancel` and close the socket
+  within 2 seconds.
+
 **Qualifying the service.** A local profile is used only with a valid
 qualification receipt for exactly that origin, address set, model and revision.
 Run the client contract suite against your service:
@@ -188,14 +210,17 @@ node scripts/speech_contract_check.js --profiles "$PENTACLE_VOICE_SPEECH_PROFILE
 ```
 
 It prints the requests it will make, sends six bounded requests (health, auth,
-one real transcription or synthesis, errors and browser-Origin refusal) to that
+one real transcription or synthesis, errors and browser-Origin refusal; a
+Realtime TTS profile adds a cancel check) to that
 profile only, never contacts a cloud profile, and writes the receipt (`0600`)
 only if every check passes. A TTS profile is then usable. A local STT profile
 additionally needs a recorded accuracy result (`accuracy` in the receipt: at
 least 40 utterances, 20 critical cases, no false dispatch, intent rate at least
 0.95 and not below cloud). The contract suite writes `accuracy: null`, so local
 STT stays unused until that accuracy run is recorded. Restart the web host after
-writing a receipt. A revision change needs a new receipt.
+writing a receipt. A revision change needs a new receipt, and so does a
+protocol change: a receipt qualifies only the protocol it was checked with
+(receipts without a `protocol` field are for `openai-http`).
 
 **Routing.** The web host checks `GET /health/ready/<stt|tts>` every 5 seconds
 (1 second deadline, no inference). Local is used only while its last check is
