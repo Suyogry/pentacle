@@ -6,7 +6,7 @@ const { MediaWorker } = require('./speech/media');
 const { OpenAIResponses } = require('./speech/openai');
 const { Router } = require('./speech/router');
 const { Transport } = require('./speech/transport');
-const { loadProfiles } = require('./speech/profiles');
+const { loadProfiles, reasoningProfile } = require('./speech/profiles');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
 
@@ -37,7 +37,8 @@ class VoiceCompanion {
     }
     this.speech = speech || new Router({ loaded: this.loaded, transport: this.transport, health: this.health, now });
     this.responses = responses || new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport });
-    this.cloudCheck = new CloudCheck({ profiles: this.loaded.profiles, transport: this.transport });
+    // The reasoning host is checked with the speech cloud hosts.
+    this.cloudCheck = new CloudCheck({ profiles: [...this.loaded.profiles, reasoningProfile(this.loaded)], transport: this.transport });
     this.cloudCheck.start();
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
     // Reasoning blocked by terminal quota exhaustion until host restart. Speech
@@ -85,7 +86,7 @@ class VoiceCompanion {
     const summary = capability => {
       const v = speech[capability]; const side = v?.route === 'local' ? v.local : v?.cloud;
       // Cloud is configured but unverified until a user-initiated request succeeds.
-      return { route: v?.route || 'cloud', model: side?.model ?? null, verified: v?.route === 'cloud' ? v.cloud.state === 'verified' : v?.route === 'local' };
+      return { route: v?.route || 'cloud', model: side?.model ?? null, verified: v?.route === 'cloud' ? v.cloud.state === 'verified' : v?.route === 'local' && v.local.verified === true };
     };
     const tts = this.loaded.profiles.find(p => p.capability === 'tts' && p.route === (speech.tts?.route === 'local' ? 'local' : 'cloud'));
     return { protocol: 1, enabled: true, ready: !reason, reason, ...backend, quota_blocked: quota.sort(),

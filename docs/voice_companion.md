@@ -196,7 +196,8 @@ writing a receipt. A revision change needs a new receipt.
 
 **Routing.** The web host checks `GET /health/ready/<stt|tts>` every 5 seconds
 (1 second deadline, no inference). Local is used only while its last check is
-good and recent. Two failed local requests within 30 seconds pause local use for
+good and recent. Two failed local requests within 30 seconds (a Stop, new speech or End is not
+a failure) pause local use for
 15 seconds, then three good checks at least 5 seconds apart restore it; an
 authentication or quota error needs the same three good checks. Readiness is
 shared by all sessions on the host.
@@ -206,7 +207,8 @@ shared by all sessions on the host.
   not started with less than 1.5 s left. Local is never re-adopted mid-turn.
 - Speech: the route is chosen per reply. If local fails before any audio, that
   sentence is synthesized on cloud; if it fails mid-sentence, the queued audio
-  is cleared and the sentence restarts once on cloud. The rest of that reply
+  (up to 2 seconds, which may include the end of the previous sentence) is
+  cleared and the sentence restarts once on cloud. The rest of that reply
   stays on cloud. Stop, new speech and End still interrupt immediately.
 - Fallback happens only for busy, unavailable, connection or authentication
   failures. A policy refusal, quota, invalid input, malformed response or empty

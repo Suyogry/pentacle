@@ -150,7 +150,7 @@ class Health {
   }
   state() {
     if (this.unqualified) return 'unqualified';
-    if (this.base === 'ready' && (this.lastGood === null || this.now() - this.lastGood > STALE_MS)) return 'stale';
+    if (this.base === 'ready' && (this.lastGood === null || this.now() - this.lastGood >= STALE_MS)) return 'stale';
     return this.base;
   }
   ready() { return this.state() === 'ready'; }

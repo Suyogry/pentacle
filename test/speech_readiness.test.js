@@ -124,8 +124,8 @@ test('state table: first good probe, staleness, not_ready and transient probes',
   const c = clocked(t, profile(t));
   assert.equal(c.h.state(), 'stale', 'no good probe yet');
   c.probe(c.good); assert.equal(c.h.state(), 'ready');
-  c.advance(6000); assert.equal(c.h.state(), 'ready', 'exactly interval plus deadline');
-  c.advance(1); assert.equal(c.h.state(), 'stale', 'no good probe within 6s');
+  c.advance(5999); assert.equal(c.h.state(), 'ready');
+  c.advance(1); assert.equal(c.h.state(), 'stale', 'stale at exactly 6s (interval plus deadline)');
   c.probe(c.good); assert.equal(c.h.state(), 'ready', 'stale + good');
   c.probe({ outcome: 'not_ready', reason: 'model_loading' }); assert.equal(c.h.state(), 'not_ready');
   c.probe(c.good); assert.equal(c.h.state(), 'ready', 'not_ready + good');

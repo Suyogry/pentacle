@@ -776,11 +776,11 @@ test('status reports every capability route, local readiness and cloud state wit
   const status = f.service.status();
   assert.equal(status.ready, true);
   assert.deepEqual(status.speech.stt, { policy: 'local-first', route: 'local',
-    local: { state: 'ready', model: 'local-stt', revision: 'rev-1', declared: {} },
+    local: { state: 'ready', model: 'local-stt', revision: 'rev-1', declared: {}, verified: false },
     cloud: { state: 'configured_unverified', model: 'stt-fixture' }, fallback: true });
   assert.deepEqual(status.speech.tts, { policy: 'cloud-only', route: 'cloud', local: null,
     cloud: { state: 'configured_unverified', model: 'tts-fixture' }, fallback: false });
-  assert.deepEqual(status.listening, { route: 'local', model: 'local-stt', verified: true });
+  assert.deepEqual(status.listening, { route: 'local', model: 'local-stt', verified: false }, 'verified only after a real request');
   assert.equal(status.speaking.route, 'cloud'); assert.equal(status.speaking.voice, 'voice-fixture');
   const text = JSON.stringify(status);
   for (const secret of [mac.tokens.stt, mac.tokens.tts, '127.0.0.1', mac.origin, 'receipt', f.config.keyFile]) assert.ok(!text.includes(secret), secret);

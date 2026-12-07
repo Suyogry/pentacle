@@ -50,6 +50,8 @@ class Router {
   // A local request outcome feeds the shared readiness state; a cloud quota
   // failure blocks that cloud profile until restart.
   record(profile, error) {
+    // A caller cancellation (Stop, barge-in, End) says nothing about the provider.
+    if (error?.code === 'voice_speech_cancelled') return;
     if (!error) this.verified.add(profile.id);
     if (profile.route === 'local') this.health.get(profile.id)?.request(requestClass(error));
     else if (error?.kind === 'quota') this.blocked.add(profile.id);
@@ -138,7 +140,7 @@ class Router {
     const r = this.routes[capability];
     const route = this.localUsable(capability) ? 'local' : this.cloudUsable(capability) ? 'cloud' : 'unavailable';
     return { policy: r.policy, route,
-      local: r.local ? this.health.get(r.local.id)?.view() || null : null,
+      local: r.local ? { ...(this.health.get(r.local.id)?.view() || {}), verified: this.verified.has(r.local.id) } : null,
       cloud: r.cloud ? { state: this.blocked.has(r.cloud.id) ? 'quota_blocked' : this.verified.has(r.cloud.id) ? 'verified'
         : 'configured_unverified', model: r.cloud.model } : null,
       fallback: r.policy === 'local-first' && !!r.cloud };

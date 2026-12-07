@@ -278,3 +278,26 @@ test('a partial-playback failure restarts the sentence under a new generation an
   assert.equal((await pending).state, 'interrupted');
   assert.ok(link2.plays.every(p => p.generation <= 1));
 });
+
+test('a caller cancellation (Stop, barge-in, End) is never counted as a local failure', async t => {
+  // STT: two caller aborts during local recognition leave local ready.
+  const r = await rig(t);
+  r.sim.fault.stt = { kind: 'first_byte', delayMs: 1000 };
+  for (let i = 0; i < 2; i++) {
+    const controller = new AbortController(); setTimeout(() => controller.abort(), 50);
+    assert.equal((await failure(r.router.transcribe(AUDIO, { group: {}, signal: controller.signal }))).code, 'voice_speech_cancelled');
+  }
+  assert.equal(r.health.get('mac-stt').state(), 'ready');
+  assert.equal(r.remote('stt').length, 0, 'a cancelled request never falls back');
+  // TTS: two interrupts during local synthesis leave local ready.
+  const speaker = new Speaker({ tts: r.router, link: null, notify: () => {} });
+  const link = fakeLink(speaker); speaker.link = link;
+  r.sim.fault.tts = { kind: 'first_byte', delayMs: 1000 };
+  for (let i = 0; i < 2; i++) {
+    const pending = speaker.reply({ id: 'cancel-' + i, text: 'Hello there.' });
+    await sleep(50); speaker.interrupt();
+    assert.equal((await pending).state, 'interrupted');
+  }
+  assert.equal(r.health.get('mac-tts').state(), 'ready');
+  assert.equal(r.remote('tts').length, 0);
+});
