@@ -15,6 +15,7 @@ const { createVoiceRoutes } = require('../server/voice_routes');
 const { createAuth } = require('../server');
 const { readVoiceConfig } = require('../server/voice_config');
 const { fakeCloud } = require('./support/fake_cloud');
+const { speechSimulator } = require('./support/speech_simulator');
 const { Transport } = require('../server/speech/transport');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -31,7 +32,7 @@ const message = text => ({ type: 'message', role: 'assistant', content: [{ type:
 // index byte; generated speech is filled with 100 + its TTS request index,
 // so verification STT can recognize exactly what was synthesized.
 async function fakeOpenAI(t) {
-  const api = { phrases: [null], stt: [], tts: [], responses: [], script: [], sttPlan: {}, ttsPlan: [], verify: null, ttsAborted: 0 };
+  const api = { phrases: [null], stt: [], tts: [], localStt: [], localTts: [], responses: [], script: [], sttPlan: {}, ttsPlan: [], verify: null, ttsAborted: 0 };
   const cloud = await fakeCloud(t, async (request, res) => {
     const req = request; const body = request.body;
     {
@@ -103,7 +104,19 @@ function fakeMedia() {
   return media;
 }
 
-function fixture(t, { chat: chatOverrides = {}, api } = {}) {
+// The simulated Mac speech service sharing the fake API's phrase and speech
+// registries, so either route can recognize what the other synthesized.
+async function localMac(t, api) {
+  return speechSimulator(t, {
+    transcript: pcm => {
+      const marker = pcm[0]; api.localStt.push({ marker, bytes: pcm.length });
+      return marker >= 100 ? (api.verify ? api.verify(api.tts[marker - 100]) : api.tts[marker - 100]) : api.phrases[marker];
+    },
+    speech: input => { const index = api.tts.length; api.tts.push(input); api.localTts.push(input); return Buffer.alloc(9600, 100 + index); },
+  });
+}
+
+function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' } } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'));
   const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, 'sk-fixture-' + 'k'.repeat(40), { mode: 0o600 });
   const config = { enabled: true, origin: 'http://127.0.0.1:7795', authority: '127.0.0.1:7795',
@@ -124,14 +137,30 @@ function fixture(t, { chat: chatOverrides = {}, api } = {}) {
     }, ...chatOverrides };
   const media = fakeMedia();
   const store = new VoiceStore(directory);
-  const service = new VoiceCompanion({ config, chat, store, media,
-    loaded: api.profiles(config), transport: api.transport });
+  let loaded = api.profiles(config);
+  if (local) {
+    // Local profiles as the loader would produce them, each with a valid
+    // qualification receipt for exactly this service.
+    const profiles = ['stt', 'tts'].filter(c => policy[c] !== 'cloud-only').map(capability => {
+      const receiptFile = path.join(directory, capability + '.receipt.json');
+      const profile = local.profile(capability, { receiptFile });
+      fs.writeFileSync(receiptFile, JSON.stringify({ receipt: 'pentacle-speech-qualification/1', capability, model: profile.model,
+        revision: profile.expectedRevision, origin: profile.origin, enrolled_addresses: profile.enrolled, contract_suite: 'pass',
+        created_at: '2026-12-06T10:00:00Z', accuracy: capability === 'stt' ? { set_version: 'fixture-1', utterances: 40,
+          critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null }), { mode: 0o600 });
+      return profile;
+    });
+    loaded = { ...loaded, source: 'file', policy, profiles: [...profiles, ...loaded.profiles] };
+  }
+  const service = new VoiceCompanion({ config, chat, store, media, loaded, transport: api.transport });
   t.after(async () => { await service.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   // Sessions start only after the cloud host check passes (packet section 1).
   const cloudChecked = service.cloudCheck.settled;
   const f = { service, config, store, chat, messages, commands, media, api, cloudChecked,
     questions: value => { questions = value; },
-    start: async (owner = 'owner', extra = {}) => { await cloudChecked;
+    // Local profiles become ready from the companion's own probe loop.
+    localReady: () => until(() => [...service.health.values()].every(h => h.ready()), 'local speech ready'),
+    start: async (owner = 'owner', extra = {}) => { await cloudChecked; if (local) await f.localReady();
       return service.create(owner, { request_id: crypto.randomUUID(), sdp: 'v=0\r\noffer', ...extra }); },
     link: () => media.links.at(-1),
     runtime: () => [...service.live.values()].at(-1),
@@ -681,4 +710,69 @@ test('HTTP authentication, pinned Host/Origin and body limits refuse before medi
     'content-type': 'application/json' }, body: JSON.stringify(end) })).status, 200);
   assert.equal(f.link().closedCount, 1);
   assert.equal(api.responses.length + api.stt.length + api.tts.length, 0, 'no paid provider call without speech');
+});
+
+// ---- Wave 2a: local-first through the simulated Mac service -----------------
+test('the Wave 1 authority chain in local-first mode: local STT and TTS, one controller effect, cloud speech untouched', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api); const f = fixture(t, { api, local: mac });
+  const call = fnCall('pentacle_request');
+  api.script.push({ output: [call] }, { output: [message('Sent.')] });
+  await f.start();
+  f.say('Investigate the build, but do not modify production.');
+  await until(() => f.messages.length === 1, 'dispatch');
+  await until(() => api.localTts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].text, /Investigate the build, but do not modify production\./);
+  assert.equal(api.localStt.length, 1, 'recognized locally'); assert.equal(api.stt.length, 0, 'no cloud transcription');
+  assert.deepEqual(api.localTts, api.tts, 'every spoken line synthesized locally');
+  assert.equal(JSON.parse(api.responses[1].input.find(i => i.type === 'function_call_output').output).state, 'submitting');
+  assert.equal(f.store.list('request')[0].state, 'accepted');
+  assert.ok(mac.requests.every(r => r.host === mac.host), 'exact Host on every local request');
+  assert.ok(mac.requests.some(r => r.path === '/health/ready/stt') && mac.requests.some(r => r.path === '/health/ready/tts'));
+});
+
+test('status reports every capability route, local readiness and cloud state without secrets or addresses', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api);
+  const f = fixture(t, { api, local: mac, policy: { stt: 'local-first', tts: 'cloud-only' } });
+  await f.cloudChecked; await f.localReady();
+  const status = f.service.status();
+  assert.equal(status.ready, true);
+  assert.deepEqual(status.speech.stt, { policy: 'local-first', route: 'local',
+    local: { state: 'ready', model: 'local-stt', revision: 'rev-1', declared: {} },
+    cloud: { state: 'configured_unverified', model: 'stt-fixture' }, fallback: true });
+  assert.deepEqual(status.speech.tts, { policy: 'cloud-only', route: 'cloud', local: null,
+    cloud: { state: 'configured_unverified', model: 'tts-fixture' }, fallback: false });
+  assert.deepEqual(status.listening, { route: 'local', model: 'local-stt', verified: true });
+  assert.equal(status.speaking.route, 'cloud'); assert.equal(status.speaking.voice, 'voice-fixture');
+  const text = JSON.stringify(status);
+  for (const secret of [mac.tokens.stt, mac.tokens.tts, '127.0.0.1', mac.origin, 'receipt', f.config.keyFile]) assert.ok(!text.includes(secret), secret);
+});
+
+test('a local readback auth failure is regenerated once on cloud, verified and armed', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api); const f = fixture(t, { api, local: mac });
+  f.questions([question('q9')]);
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q9' })] });
+  await f.start(); const r = f.runtime();
+  mac.fault.tts = { kind: 'status', status: 401, code: 'authentication_error' };
+  f.say('What decision do you need?');
+  await until(() => r.decision?.readback_finished === true, 'armed'); await f.idle();
+  const prompt = r.decision.spoken_prompt;
+  assert.deepEqual(api.localTts, [], 'the local attempt failed before synthesizing');
+  assert.deepEqual(api.tts, [prompt], 'one regeneration, on cloud');
+  assert.equal(f.service.health.get('mac-tts').state(), 'setup_needed');
+  assert.equal(api.localStt.filter(s => s.marker >= 100).length, 1, 'verification stays an isolated local STT request');
+});
+
+test('the Mac going to sleep mid-session falls back to cloud and the turn completes once', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api); const f = fixture(t, { api, local: mac });
+  api.script.push({ output: [message('First.')] }, { output: [fnCall()] }, { output: [message('ok')] });
+  await f.start();
+  f.say('Hello there.');
+  await until(() => api.localTts.includes('First.'), 'local reply'); await f.idle();
+  await mac.sleep();
+  f.say('Send the summary to the team.');
+  await until(() => f.messages.length === 1, 'dispatch'); await f.idle();
+  assert.equal(api.stt.length, 1, 'the second utterance was recognized on cloud');
+  assert.match(f.messages[0].text, /Send the summary to the team\./);
+  assert.ok(api.tts.length > api.localTts.length, 'later speech on cloud');
 });
