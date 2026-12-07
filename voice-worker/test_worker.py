@@ -188,6 +188,31 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SpeechFailure):
             call.message({"type": "speak", "call_id": identity, "text": "legacy"})
 
+    async def test_finished_segments_do_not_exhaust_a_long_conversation(self):
+        # Regression: one generation lasts a whole Stop-free conversation, so
+        # finished segments must stop counting against the live segment limit.
+        identity = await self.reserve()
+        call = self.service.calls[identity]
+        finished = []
+        ids = []
+        for _ in range(70):
+            segment = str(uuid.uuid4())
+            ids.append(segment)
+            call.message({"type": "play", "call_id": identity, "segment_id": segment, "generation": 0,
+                          "audio": base64.b64encode(LOUD[:960]).decode(), "final": True})
+            while call.track.queue:
+                await call.track.recv()
+            while not call.outgoing.empty():
+                event = call.outgoing.get_nowait()
+                if event["type"] == "playback_finished":
+                    finished.append(event["segment_id"])
+        self.assertFalse(call.closed)
+        self.assertEqual(finished, ids)
+        self.assertEqual(call.segments, {})
+        with self.assertRaises(SpeechFailure):  # a finished id is never reopened
+            call.message({"type": "play", "call_id": identity, "segment_id": ids[-1], "generation": 0,
+                          "audio": base64.b64encode(LOUD[:960]).decode(), "final": True})
+
     async def connected(self, mic):
         identity = await self.reserve()
         ws = await self.http.ws_connect(self.base + f"/v1/calls/{identity}/control", heartbeat=1)

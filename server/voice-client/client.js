@@ -21,6 +21,7 @@
     voice_origin_refused: 'Open Voice using the server’s configured address. Its private origin and Host must match.',
     session_limit: 'Another voice session is active. End it before starting a new one.',
     provider_unavailable: 'The speech provider is unavailable. Check the project’s model access, credits, and connection.',
+    voice_cloud_quota_exhausted: 'The cloud speech quota is exhausted. Add credits or change the voice configuration, then restart the home server.',
     voice_media_unavailable: 'The voice media service is not running. Start Pentacle’s media worker on the home server.',
     voice_media_token_required: 'Configure the same private media-worker credential on Pentacle’s server and its media worker.',
     voice_reasoning_model_required: 'Choose the conversation model in the home server’s private voice configuration.',

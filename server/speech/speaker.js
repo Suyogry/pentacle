@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const { SpeechError, BYTES_PER_SECOND, MAX_TTS_SECONDS } = require('./contract');
 
 const LIMITS = { segments: 8, segmentChars: 400, totalChars: 1600, ttsAttempts: 16, replyMs: 60000,
-  firstByteMs: 3000, stallMs: 2000, attemptMs: 45000, verifyMs: 10000, heldMs: 12000 };
+  firstByteMs: 3000, stallMs: 2000, attemptMs: 45000, verifyMs: 10000, heldMs: 12000, drainSlackMs: 5000 };
 const FRAME = 960;
 
 const normalizeReadback = text => text.normalize('NFC').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
@@ -50,7 +50,8 @@ class Speaker {
     for (const [, waiter] of this.waiting) waiter.resolve(null);
     this.waiting.clear();
     const wasActive = !!this.active; this.active = null;
-    if (!this.link.closed()) this.link.clear(this.generation);
+    // A failed clear means the link is lost; its own lost() path ends the call.
+    try { if (!this.link.closed()) this.link.clear(this.generation); } catch { /* link lost */ }
     if (wasActive) this.notify('output_audio_buffer.cleared', {});
     return this.generation;
   }
@@ -65,6 +66,13 @@ class Speaker {
   }
   drained(segmentId, generation) {
     return new Promise(resolve => this.waiting.set(segmentId, { resolve, generation }));
+  }
+  // A worker that never reports playback_finished must not hold output
+  // forever: allow the queued audio's duration plus slack, then fail.
+  async finished(promise, audioBytes) {
+    let timer;
+    const limit = new Promise(resolve => { timer = setTimeout(() => resolve('timeout'), audioBytes / BYTES_PER_SECOND * 1000 + this.limits.drainSlackMs); timer.unref?.(); });
+    try { return await Promise.race([promise, limit]); } finally { clearTimeout(timer); }
   }
   current(generation, signal, guard) { return generation === this.generation && !signal.aborted && guard(); }
   // Streams one segment. Returns the number of PCM bytes sent; throws a
@@ -87,6 +95,8 @@ class Speaker {
   async reply({ id, text, guard = () => true }) {
     const parts = segments(text, this.limits);
     if (!parts.length) return { state: 'played' };
+    // A readback owns output exclusively from synthesis start to drain.
+    if (this.active?.readback) return { state: 'interrupted' };
     const generation = this.generation, signal = this.controller.signal;
     this.active = { id, started: false };
     const budget = { until: this.now() + this.limits.replyMs, audio: 0, attempts: 0 };
@@ -100,7 +110,8 @@ class Speaker {
         const sent = await this.stream(part, segmentId, generation, signal, guard, budget);
         if (sent === null) return { state: 'interrupted' };
       }
-      const finished = await last;
+      const finished = await this.finished(last, budget.audio);
+      if (finished === 'timeout') throw new SpeechError('transport', 'voice_playback_timeout');
       if (!finished || !this.current(generation, signal, guard)) return { state: 'interrupted' };
       this.active = null;
       this.notify('output_audio_buffer.stopped', { response_id: id });
@@ -118,8 +129,16 @@ class Speaker {
   // the dedicated drained event with every frame transmitted.
   // `check()` re-validates question/lease/epoch after every await.
   async readback({ id, text, verify, check, expiresAt }) {
+    // Exclusive output: fence anything already playing, then hold the output
+    // slot through synthesis and verification so no other reply can start.
+    if (this.active) this.interrupt();
+    this.active = { id, started: false, readback: true };
+    try { return await this.readbackOwned({ id, text, verify, check, expiresAt }); }
+    finally { if (this.active?.id === id) this.active = null; }
+  }
+  async readbackOwned({ id, text, verify, check, expiresAt }) {
     const generation = this.generation, signal = this.controller.signal;
-    const live = () => this.current(generation, signal, check);
+    const live = () => this.current(generation, signal, check) && this.active?.id === id;
     if (!this.count('tts')) return { state: 'failed', reason: 'voice_speech_limit' };
     const chunks = []; let bytes = 0;
     try {
@@ -145,16 +164,13 @@ class Speaker {
         || this.now() + durationMs + 1000 >= expiresAt) return { state: 'expired' };
     // Release accepted: from here the held TTL no longer governs playback.
     const segmentId = crypto.randomUUID();
-    this.active = { id, started: false };
     const drained = this.drained(segmentId, generation);
-    try {
-      if (!(await this.link.play(segmentId, generation, audio, true, live))) return { state: 'interrupted' };
-      const finished = await drained;
-      if (!finished || !live() || finished.frames !== Math.ceil(audio.length / FRAME)) return { state: 'interrupted' };
-      this.active = null;
-      this.notify('output_audio_buffer.stopped', { response_id: id });
-      return { state: 'drained', transcript, generation };
-    } finally { if (this.active?.id === id) this.active = null; }
+    if (!(await this.link.play(segmentId, generation, audio, true, live))) return { state: 'interrupted' };
+    const finished = await this.finished(drained, audio.length);
+    if (!finished || finished === 'timeout' || !live() || finished.frames !== Math.ceil(audio.length / FRAME)) return { state: 'interrupted' };
+    this.active = null;
+    this.notify('output_audio_buffer.stopped', { response_id: id });
+    return { state: 'drained', transcript, generation };
   }
 }
 

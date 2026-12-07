@@ -149,15 +149,22 @@ receipt never authorizes resubmission. `accepted`, `acknowledged`,
 `reply_received` and `outcome_reported` remain different states.
 
 **Mute** stops microphone transmission. **Stop speaking** fences all queued and
-in-flight speech and keeps accepted work running; queued notices stay quiet until
-your next turn. Speaking over a reply (barge-in) does the same. **End
-conversation** releases the voice session and microphone and invalidates any
-recognition still in progress. Task cancellation is an explicit request to the
+in-flight speech, including a reply that is still being prepared, and keeps
+accepted work running; that reply stays available as text and queued notices stay
+quiet until your next turn. Speaking over a reply (barge-in) also cancels its
+synthesis and any reasoning still running for the replaced turn. **End
+conversation** releases the voice session and microphone, aborts paid requests
+still in flight and invalidates any recognition still in progress. Task cancellation is an explicit request to the
 persistent assistant and needs its real outcome.
 
 If speech synthesis fails, that reply stops and the page shows "Speech
 unavailable; read the reply"; the text, receipts and accepted work are kept.
-Nothing is retried automatically at cost. Delivery to the media worker is not
+Nothing is retried automatically at cost. If the cloud account reports exhausted
+quota, Voice stops making paid transcription and reasoning requests (or speech
+requests, for a speech quota), says so once, and status reports
+`voice_cloud_quota_exhausted` until the configuration changes and the home server
+restarts. A spoken question plays alone: other notices wait until it has been read
+in full. Delivery to the media worker is not
 proof that a person heard a result.
 
 ## Spoken decisions

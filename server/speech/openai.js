@@ -116,7 +116,8 @@ class OpenAIResponses {
     const body = JSON.stringify({ model: this.config.reasoningModel, instructions, input, tools,
       tool_choice: tools.length ? 'auto' : 'none', parallel_tool_calls: false, store: false, stream: true,
       max_output_tokens: maxOutputTokens, include: ['reasoning.encrypted_content'],
-      safety_identifier: crypto.createHash('sha256').update(String(owner)).digest('hex') });
+      // Keyed so the provider cannot link it to a known owner identity.
+      safety_identifier: crypto.createHmac('sha256', providerKey(this.config)).update(String(owner)).digest('hex') });
     const guard = watchdog(signal, { firstByteMs: timeoutMs, stallMs: timeoutMs, totalMs: timeoutMs });
     try {
       let response;

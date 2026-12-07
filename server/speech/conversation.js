@@ -56,7 +56,18 @@ function parseArguments(call) {
 // Runs the rounds for one snapshot. `guard()` must be true after every await;
 // `runTool(name, args, call)` executes an allowlisted tool and returns its
 // result DATA. Returns { state, text?, effect?, rounds, presented? }.
-async function converse({ responses, snapshot, context = '', guard, runTool, owner, now = Date.now, limits = {}, count = () => true }) {
+// Bounded tool output. Truncation is explicit and stays valid JSON, so the
+// model knows part of the result (for example question scope) is missing.
+const TOOL_OUTPUT_CHARS = 14000;
+function toolOutput(output) {
+  const full = JSON.stringify(output);
+  if (full.length <= TOOL_OUTPUT_CHARS) return full;
+  return JSON.stringify({ truncated: true, total_chars: full.length,
+    note: 'Result exceeds the voice limit. Do not infer missing items; direct the operator to the phone for the full result.',
+    partial: full.slice(0, TOOL_OUTPUT_CHARS - 400) });
+}
+
+async function converse({ responses, snapshot, context = '', guard, runTool, owner, now = Date.now, limits = {}, count = () => true, signal }) {
   const l = { ...LIMITS, ...limits };
   const started = now();
   const input = [{ role: 'user', content: [{ type: 'input_text', text: snapshot.text }] }];
@@ -74,7 +85,7 @@ async function converse({ responses, snapshot, context = '', guard, runTool, own
     rounds++;
     let result;
     try {
-      result = await responses.create({ instructions, input, tools: TOOLS, owner,
+      result = await responses.create({ instructions, input, tools: TOOLS, owner, signal,
         timeoutMs: Math.min(l.roundMs, remaining), maxOutputTokens: l.outputTokens });
     } catch (error) {
       return { state: 'failed', reason: error instanceof SpeechError ? error.code : 'voice_reasoning_failed', kind: error.kind, rounds, effect };
@@ -104,7 +115,7 @@ async function converse({ responses, snapshot, context = '', guard, runTool, own
         if (call.name === 'pentacle_end_conversation') return { state: 'ended', rounds, effect };
       }
       // The ORIGINAL call_id binds the result to its call.
-      input.push({ type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(output).slice(0, 14000) });
+      input.push({ type: 'function_call_output', call_id: call.call_id, output: toolOutput(output) });
     }
     // After an admitted effect the group is resolved; later rounds only need
     // the turn to remain quiet (no new speech), which guard() checks.

@@ -23,6 +23,9 @@ class VoiceCompanion {
     this.speech = speech || new OpenAISpeech(config);
     this.responses = responses || new OpenAIResponses(config);
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
+    // Cloud capabilities blocked by terminal quota exhaustion. Cleared only by
+    // a configuration change (host restart); never retried automatically.
+    this.quota = new Set();
     this.reconciling = new Map();
     this.timer = setInterval(() => this.sweep(), 1000); this.timer.unref?.();
   }
@@ -36,6 +39,8 @@ class VoiceCompanion {
     const assistant = snapshot.sessions?.find(s => s.stream_id === this.config.assistant && s.session_kind === 'assistant_composite');
     return { backend_connected, assistant_available: backend_connected && !!assistant && assistant.status !== 'closed' };
   }
+  quotaBlocked(capability) { return this.quota.has(capability); }
+  blockQuota(capability) { this.quota.add(capability); }
   status() {
     let reason = this.closed ? 'voice_host_stopped' : null;
     try { providerKey(this.config); } catch (e) { reason ||= e.code || 'voice_api_key_unavailable'; }
@@ -46,7 +51,8 @@ class VoiceCompanion {
     reason ||= !backend.backend_connected ? 'voice_backend_disconnected' : !backend.assistant_available ? 'voice_assistant_unavailable' : null;
     const media = this.media.readiness();
     if (!media.ready) reason ||= media.reason || 'voice_media_unavailable';
-    return { protocol: 1, enabled: true, ready: !reason, reason, ...backend,
+    if (this.quota.size) reason ||= 'voice_cloud_quota_exhausted';
+    return { protocol: 1, enabled: true, ready: !reason, reason, ...backend, quota_blocked: [...this.quota].sort(),
       provider: 'openai', reasoning_model: this.config.reasoningModel,
       // Cloud is configured but unverified until a user-initiated request succeeds.
       listening: { route: 'cloud', model: this.config.cloudSttModel, verified: false },

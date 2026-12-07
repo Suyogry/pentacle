@@ -30,7 +30,7 @@ const message = text => ({ type: 'message', role: 'assistant', content: [{ type:
 // index byte; generated speech is filled with 100 + its TTS request index,
 // so verification STT can recognize exactly what was synthesized.
 async function fakeOpenAI(t) {
-  const api = { phrases: [null], stt: [], tts: [], responses: [], script: [], sttPlan: {}, ttsPlan: [], verify: null };
+  const api = { phrases: [null], stt: [], tts: [], responses: [], script: [], sttPlan: {}, ttsPlan: [], verify: null, ttsAborted: 0 };
   const server = http.createServer(async (req, res) => {
     const chunks = []; for await (const c of req) chunks.push(c);
     const body = Buffer.concat(chunks);
@@ -51,7 +51,7 @@ async function fakeOpenAI(t) {
         res.writeHead(200, { 'content-type': 'audio/pcm' });
         for (let i = 0; i < (plan.chunks || 2); i++) {
           if (plan.slow) await sleep(plan.slow);
-          if (res.destroyed) return;
+          if (res.destroyed) { api.ttsAborted++; return; }
           res.write(Buffer.alloc(4800, 100 + index));
         }
         res.end();
@@ -323,6 +323,34 @@ test('new speech barges in on a reply and its stream is aborted', async t => {
   await until(() => api.tts.includes('Sure.'), 'second reply'); await f.idle();
   assert.ok(f.link().events.some(e => e.type === 'output_audio_buffer.cleared'));
   assert.ok(f.link().plays.filter(p => p.generation === 0).length < 30);
+  assert.equal(api.ttsAborted, 1, 'the old synthesis HTTP stream was aborted');
+});
+
+test('Stop Speaking during reasoning fences that reply; the turn is kept as text only', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ delay: 300, output: [message('Here is the long answer you asked for.')] });
+  const s = await f.start();
+  f.say('Explain the release process.');
+  await until(() => api.responses.length === 1, 'reasoning started');
+  f.service.stopSpeaking(s.session_id, 'owner');
+  await until(() => f.store.list('dialogue').some(row => row.text === 'Here is the long answer you asked for.'), 'reply recorded');
+  await sleep(100); await f.idle();
+  assert.deepEqual(api.tts, [], 'nothing is synthesized after Stop');
+  assert.equal(f.link().plays.length, 0);
+  assert.ok(!f.link().events.some(e => e.type === 'response.created'), 'no response is stamped with the post-Stop epoch');
+});
+
+test('End aborts an in-flight Responses round instead of waiting for it', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ delay: 1500, output: [message('late')] });
+  const s = await f.start();
+  f.say('Tell me something.');
+  await until(() => api.responses.length === 1, 'reasoning started');
+  const started = Date.now();
+  await f.service.closeSession(s.session_id, 'owner');
+  await f.idle();
+  assert.ok(Date.now() - started < 500, 'owned paid work is released at End');
+  assert.deepEqual(api.tts, []);
 });
 
 test('TTS failure stops the reply with a speech-unavailable notice; canonical text survives', async t => {
@@ -349,6 +377,18 @@ test('round limit and provider failure are truthful and never repeat a task', as
   await until(() => api.tts.filter(text => /could not finish that reply/.test(text)).length === 2, 'quota line'); await f.idle();
   assert.equal(api.responses.length, 7, 'no automatic paid retry');
   assert.equal(f.messages.length, 0);
+  // Quota is terminal for the profile: later turns make no paid STT or
+  // reasoning request, say so once, and status stops reporting ready.
+  const stt = api.stt.length;
+  f.say('Are you there?');
+  await until(() => api.tts.some(text => /quota is exhausted/.test(text)), 'quota notice'); await f.idle();
+  f.say('Hello?'); await sleep(200); await f.idle();
+  assert.equal(api.stt.length, stt, 'no new paid transcription');
+  assert.equal(api.responses.length, 7, 'no new paid reasoning');
+  assert.equal(api.tts.filter(text => /quota is exhausted/.test(text)).length, 1, 'said once');
+  const status = f.service.status();
+  assert.equal(status.ready, false); assert.equal(status.reason, 'voice_cloud_quota_exhausted');
+  assert.deepEqual(status.quota_blocked, ['reasoning']);
 });
 
 function question(id, extra = {}) {
@@ -399,6 +439,42 @@ test('a mismatched, interrupted or failed readback never arms the decision', asy
   assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
   const output = JSON.parse(api.responses[3].input.find(i => i.type === 'function_call_output').output);
   assert.equal(output.error, 'voice_decision_not_armed');
+});
+
+test('a readback owns output: a notice queued during synthesis plays only after it drains', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q3')]);
+  api.ttsPlan.push({ chunks: 10, slow: 30 });
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q3' })] });
+  await f.start(); const r = f.runtime();
+  f.say('What decision do you need?');
+  await until(() => api.tts.length === 1, 'readback synthesis started');
+  f.service.queueNotice(r, 'The unrelated job finished.');
+  await until(() => r.decision?.readback_finished === true, 'armed');
+  await until(() => api.tts.length === 2, 'notice after drain'); await f.idle();
+  const plays = f.link().plays;
+  const readback = plays.findIndex(p => p.bytes === 10 * 4800);
+  assert.equal(readback, 0, 'the readback is released before any other output');
+  assert.equal(api.tts.length, 2, 'the notice was not synthesized during the readback');
+  assert.ok(plays.slice(1).every(p => p.segmentId !== plays[0].segmentId));
+});
+
+test('a failed readback synthesis regenerates once for transient failures and never arms', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q4')]);
+  api.ttsPlan.push({ status: 503 }, { status: 503 });
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q4' })] });
+  await f.start(); const r = f.runtime();
+  f.say('Any decisions?');
+  await until(() => f.store.list('update').some(u => u.state === 'readback_unverified'), 'unverified'); await f.idle();
+  assert.equal(api.tts.length, 2, 'exactly one whole-readback regeneration');
+  assert.equal(r.decision.readback_finished, false);
+  api.ttsPlan.push({ status: 401 });
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q4' })] });
+  f.say('Read it again.');
+  await until(() => f.store.list('update').filter(u => u.state === 'readback_unverified').length === 2, 'auth failure'); await f.idle();
+  assert.equal(api.tts.length, 3, 'an auth failure is not regenerated against the same provider');
+  assert.equal(r.decision.readback_finished, false);
 });
 
 test('changed question content or a vague answer cannot authorize a presented decision', async t => {

@@ -6,6 +6,7 @@ locally and plays PCM supplied by the Node host. It runs no speech model.
 import asyncio
 import base64
 import binascii
+from collections import deque
 from fractions import Fraction
 import hmac
 import ipaddress
@@ -73,6 +74,8 @@ class PlaybackTrack(AudioStreamTrack):
             if segment["generation"] != self.call.generation:
                 continue
             if chunk is None:
+                # A finished segment no longer counts against the live limit.
+                self.call.finished(segment["segment_id"])
                 self.call.emit("playback_finished", segment_id=segment["segment_id"],
                                generation=segment["generation"], frames=segment["frames"])
                 continue
@@ -114,10 +117,15 @@ class Call:
         self.closed = False
         self.generation = 0
         self.segments = {}
+        self.retired = deque(maxlen=256)  # recently finished segment ids; never reused
         self.track = PlaybackTrack(self)
         vad = vad_factory()
         self.endpoint = Endpointer(lambda frame: vad.is_speech(frame, VAD_RATE), self.endpoint_event)
         self.spawn(self.expire_setup())
+
+    def finished(self, segment_id):
+        if self.segments.pop(segment_id, None) is not None:
+            self.retired.append(segment_id)
 
     def spawn(self, operation):
         task = asyncio.create_task(operation)
@@ -276,6 +284,8 @@ class Call:
         if len(audio) % 2 or len(audio) > MAX_PLAY_CHUNK:
             raise SpeechFailure("speech_audio_invalid")
         segment = self.segments.get(value["segment_id"])
+        if segment is None and value["segment_id"] in self.retired:
+            raise SpeechFailure("speech_segment_closed")
         if segment is None:
             if len(self.segments) >= 64:
                 raise SpeechFailure("speech_segment_limit")

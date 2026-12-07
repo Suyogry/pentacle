@@ -177,6 +177,26 @@ test('a Responses round returns only a completed stream, never a failed or trunc
   }
 });
 
+test('a stalled or aborted Responses stream fails promptly; the safety identifier is keyed', async t => {
+  const c = config(t);
+  const api = await server(t, async (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"r"}}\n\n');
+    await sleep(5000); res.end();
+  });
+  const responses = new OpenAIResponses(c, { origin: api.origin });
+  let started = Date.now();
+  const stalled = await failure(responses.create({ instructions: 'x', input: [], timeoutMs: 150 }));
+  assert.equal(stalled.kind, 'transport'); assert.ok(Date.now() - started < 1500, 'bounded by the round deadline');
+  const controller = new AbortController(); started = Date.now();
+  setTimeout(() => controller.abort(), 50);
+  await failure(responses.create({ instructions: 'x', input: [], timeoutMs: 5000, signal: controller.signal }));
+  assert.ok(Date.now() - started < 1500, 'End or new speech aborts the paid request');
+  const id = JSON.parse(api.requests[0].body).safety_identifier;
+  const crypto = require('node:crypto');
+  assert.notEqual(id, crypto.createHash('sha256').update('').digest('hex'), 'not an unsalted hash of the owner');
+});
+
 function groups(start = 0) {
   let now = start;
   return { turns: new TurnGroups({ now: () => now }), advance: ms => { now += ms; } };

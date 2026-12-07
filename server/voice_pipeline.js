@@ -12,6 +12,10 @@ const { MAX_STT_BYTES, SpeechError } = require('./speech/contract');
 
 const SESSION_LIMITS = { stt: 120, tts: 120, responses: 120, groups: 120 };
 const REPEAT = 'I could not reliably hear that. Please say it again. No task was submitted.';
+const QUOTA = 'Cloud speech quota is exhausted. Please continue on your phone or laptop.';
+// A quota block on listening or reasoning leaves the session unable to
+// answer, so it stops every paid STT and Responses request; TTS is blocked
+// only by its own quota.
 
 class VoicePipeline {
   constructor({ runtime, companion, link, speech, responses, now = Date.now, limits = {} }) {
@@ -24,11 +28,16 @@ class VoicePipeline {
       notify: (type, fields) => this.client({ type, ...fields }) });
     this.audio = new Map();   // utterance_id -> Buffer[] (memory only)
     this.conversing = null;   // snapshot being reasoned over
+    this.reasoning = null;    // AbortController for the in-flight Responses round
+    this.reasoned = new WeakSet(); // snapshots already sent to reasoning once
     this.lifetime = new AbortController();
     this.notices = [];
     this.timer = null; this.closed = false;
   }
   count(kind) {
+    // A quota-blocked cloud profile makes no new paid request.
+    if (['stt', 'responses'].includes(kind) && (this.companion.quotaBlocked('stt') || this.companion.quotaBlocked('reasoning'))) return false;
+    if (kind === 'tts' && this.companion.quotaBlocked('tts')) return false;
     if (this.counts[kind] >= this.limits[kind]) return false;
     this.counts[kind]++; return true;
   }
@@ -43,6 +52,8 @@ class VoicePipeline {
     if (event.type === 'speech_started') {
       // Barge-in: new speech fences every older reply, readback and stream.
       if (this.speaker.speaking() || this.conversing) this.speaker.interrupt();
+      // New speech supersedes the snapshot: stop paying for its reasoning.
+      this.reasoning?.abort();
       const d = this.r.decision;
       if (d?.state === 'presenting' && !d.readback_finished) d.readback_interrupted = true;
       this.erase();
@@ -73,11 +84,15 @@ class VoicePipeline {
   // ---- recognition -----------------------------------------------------
   async transcribe(utteranceId, attempt) {
     const audio = Buffer.concat(this.audio.get(utteranceId) || []);
-    if (!this.count('stt')) { this.failed(this.turns.fail('voice_session_stt_limit')?.reason); return; }
+    if (!this.count('stt')) {
+      this.failed(this.turns.fail(this.companion.quota.size ? 'voice_cloud_quota_exhausted' : 'voice_session_stt_limit')?.reason);
+      return;
+    }
     let text;
     try { text = await this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs: 12000 }); }
     catch (error) {
       if (this.closed) return;
+      if (error.kind === 'quota') this.companion.blockQuota('stt');
       const failure = this.turns.fail(error.code || 'voice_stt_failed', utteranceId, attempt);
       if (failure) this.failed(failure.reason);
       return;
@@ -93,6 +108,15 @@ class VoicePipeline {
   failed(reason) {
     if (!reason || this.closed) return;
     this.erase();
+    if (reason === 'voice_cloud_quota_exhausted' || this.companion.quota.size) {
+      // Asking to repeat would only make another paid attempt. Say it once.
+      if (!this.quotaSaid) {
+        this.quotaSaid = true;
+        this.companion.update(this.r, 'conversation', QUOTA, 'voice_cloud_quota_exhausted');
+        this.say(QUOTA);
+      }
+      return;
+    }
     this.companion.update(this.r, 'conversation', REPEAT, 'clarification');
     this.say(REPEAT);
   }
@@ -108,6 +132,10 @@ class VoicePipeline {
       return;
     }
     if (this.conversing === snapshot) return;
+    // Never automatically re-run paid reasoning for the same committed turn
+    // (for example after the control lease lapsed and recovered).
+    if (this.reasoned.has(snapshot)) return;
+    this.reasoned.add(snapshot);
     if (!this.count('groups')) { this.failed(this.turns.fail('voice_session_turn_limit')?.reason); return; }
     this.r.quiet = false;
     this.conversing = snapshot;
@@ -130,15 +158,36 @@ class VoicePipeline {
   }
   async reason(snapshot) {
     const turn = this.turn(snapshot);
+    // Stop Speaking fences speech for this turn: bind it to the playback epoch
+    // in force when reasoning started. The task itself is not cancelled.
+    const epoch = this.r.playbackEpoch;
+    const audible = () => this.quiet(snapshot) && !this.r.quiet && this.r.playbackEpoch === epoch;
+    const reasoning = this.reasoning = new AbortController();
     let result;
     try {
       result = await converse({ responses: this.responses, snapshot, owner: this.r.record.owner, now: this.now,
         context: this.companion.history(this.r), guard: () => this.quiet(snapshot),
         runTool: (name, args, call) => this.companion.voiceTool(this.r, turn, name, args, call),
-        count: kind => this.count(kind) });
-    } finally { if (this.conversing === snapshot) this.conversing = null; }
+        count: kind => this.count(kind), signal: AbortSignal.any([this.lifetime.signal, reasoning.signal]) });
+    } finally {
+      if (this.conversing === snapshot) this.conversing = null;
+      if (this.reasoning === reasoning) this.reasoning = null;
+    }
+    if (result.kind === 'quota') this.companion.blockQuota('reasoning');
     if (!this.quiet(snapshot)) return;
     if (this.turns.current(snapshot)) this.turns.resolve(snapshot);
+    if (!audible()) {
+      // Stopped while reasoning: keep the text, speak nothing for this turn.
+      if (result.state === 'reply' && !result.effect && result.text) {
+        const id = 'reply_' + crypto.randomUUID();
+        this.companion.recordReply(this.r, id, result.text);
+        this.client({ type: 'response.output_text.done', response_id: id, item_id: id, text: result.text });
+      } else if (result.state === 'presented' && this.r.decision?.decision_id === result.decision.decision_id) {
+        this.r.decision.readback_interrupted = true;
+        this.companion.update(this.r, 'decision', 'Speech was stopped before the question was read. Please answer it on your phone.', 'readback_stopped');
+      }
+      return;
+    }
     if (result.state === 'reply') {
       // After an admitted effect, the receipt notice is server-rendered from
       // actual receipt state; the model's completion text is not spoken.
@@ -146,7 +195,7 @@ class VoicePipeline {
       const id = 'reply_' + crypto.randomUUID();
       this.companion.recordReply(this.r, id, result.text);
       this.client({ type: 'response.output_text.done', response_id: id, item_id: id, text: result.text });
-      await this.speak(id, result.text, () => this.quiet(snapshot));
+      await this.speak(id, result.text, audible);
     } else if (result.state === 'presented') {
       await this.readback(result.decision.decision_id);
     } else if (result.state === 'limit' || result.state === 'failed') {
@@ -159,6 +208,7 @@ class VoicePipeline {
   async speak(id, text, guard = () => this.live()) {
     this.client({ type: 'response.created', response: { id, metadata: { voice_turn: id, voice_playback_epoch: String(this.r.playbackEpoch) } } });
     const result = await this.speaker.reply({ id, text, guard });
+    if (result.kind === 'quota') this.companion.blockQuota('tts');
     if (result.state === 'failed') this.companion.update(this.r, 'speech', 'Speech unavailable; read the reply.', 'speech_unavailable');
     this.flush();
     return result;
@@ -191,6 +241,7 @@ class VoicePipeline {
         // the generated waveform never enters the operator-input path.
         return this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs });
       } });
+    if (result.kind === 'quota') this.companion.blockQuota('tts');
     if (result.state === 'drained' && check()) {
       // Only a successful drained event arms the decision. Answer epoch must
       // be strictly later than this armed epoch.
@@ -200,7 +251,8 @@ class VoicePipeline {
     }
     // One whole-readback regeneration after an eligible provider/transport
     // failure only; never after interruption, mismatch or expiry.
-    if (regenerate && ['failed', 'unverified'].includes(result.state) && new SpeechError(result.kind || 'protocol').fallback && check()) {
+    // Auth and quota failures would fail again on the same provider.
+    if (regenerate && ['failed', 'unverified'].includes(result.state) && ['busy', 'unavailable', 'transport'].includes(result.kind) && check()) {
       this.speaker.interrupt();
       return this.readback(decisionId, false);
     }
