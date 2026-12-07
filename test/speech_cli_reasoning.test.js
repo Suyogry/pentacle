@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { CliReasoning, cliTrusted, cliIdentity, CODEX_DISABLE } = require('../server/speech/cli_reasoning');
+const { CliReasoning, cliTrusted, cliIdentity, privateGroup, CODEX_DISABLE } = require('../server/speech/cli_reasoning');
 const { INSTRUCTIONS, converse } = require('../server/speech/conversation');
 const { fakeCli, claude, codex, STRUCT } = require('./support/fake_cli');
 
@@ -207,4 +207,29 @@ test('CLI trust: ownership and permissions, identity hash and package version', 
   fs.chmodSync(bin, 0o755); fs.chmodSync(path.join(pkg, 'bin'), 0o777); assert.equal(cliTrusted(link), null, 'world-writable parent refused');
   fs.chmodSync(path.join(pkg, 'bin'), 0o755); fs.chmodSync(bin, 0o644); assert.equal(cliTrusted(link), null, 'not executable');
   assert.equal(cliTrusted(path.join(dir, 'missing')), null);
+});
+
+test('CLI trust: group write is allowed only for the user\'s own private group', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-upg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const uid = process.getuid(), gid = process.getgid();
+  const files = (groupLine, extraUsers = []) => {
+    fs.writeFileSync(path.join(dir, 'passwd'), ['me:x:' + uid + ':' + gid + ':::', ...extraUsers].join('\n') + '\n');
+    fs.writeFileSync(path.join(dir, 'group'), groupLine + '\n');
+    return { groupFile: path.join(dir, 'group'), passwdFile: path.join(dir, 'passwd') };
+  };
+  assert.equal(privateGroup(gid, files('me:x:' + gid + ':')), true, 'no members');
+  assert.equal(privateGroup(gid, files('me:x:' + gid + ':me')), true, 'only the user');
+  assert.equal(privateGroup(gid, files('me:x:' + gid + ':me,other')), false, 'another member');
+  assert.equal(privateGroup(gid, files('me:x:' + gid + ':', ['other:x:' + (uid + 1) + ':' + gid + ':::'])), false, 'another primary user');
+  assert.equal(privateGroup(gid + 1, files('me:x:' + (gid + 1) + ':')), false, 'not the user\'s primary group');
+  assert.equal(privateGroup(gid, { groupFile: path.join(dir, 'missing'), passwdFile: path.join(dir, 'passwd') }), false, 'unreadable is no');
+  // A group-writable directory in the path: accepted only with a private group.
+  const bin = path.join(dir, 'tree', 'bin'); fs.mkdirSync(bin, { recursive: true });
+  fs.chmodSync(dir, 0o700); fs.chmodSync(path.join(dir, 'tree'), 0o775); fs.chmodSync(bin, 0o755);
+  const cli = path.join(bin, 'cli'); fs.writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 });
+  assert.equal(cliTrusted(cli, files('me:x:' + gid + ':')).real, fs.realpathSync(cli));
+  assert.equal(cliTrusted(cli, files('me:x:' + gid + ':me,other')), null, 'shared group refused');
+  fs.chmodSync(path.join(dir, 'tree'), 0o777);
+  assert.equal(cliTrusted(cli, files('me:x:' + gid + ':')), null, 'world-writable always refused');
 });

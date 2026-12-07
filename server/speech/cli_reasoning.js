@@ -284,20 +284,43 @@ class CliReasoning {
 }
 
 // ---- CLI identity and trust (packet section 1) ---------------------------
+// A "user private group" (the common umask 002 setup): the host user's own
+// primary group, with no listed members other than that user and no other
+// account using it as a primary group. Group write on such a group grants
+// nobody else anything. Read from /etc/group and /etc/passwd; anything
+// unreadable or unusual (for example directory-service accounts) is "no".
+function privateGroup(gid, { groupFile = '/etc/group', passwdFile = '/etc/passwd' } = {}) {
+  if (!process.getgid || gid !== process.getgid()) return false;
+  try {
+    const uid = process.getuid();
+    const users = fs.readFileSync(passwdFile, 'utf8').split('\n').filter(Boolean).map(l => l.split(':'));
+    const me = users.find(u => Number(u[2]) === uid);
+    if (!me || users.some(u => Number(u[3]) === gid && Number(u[2]) !== uid)) return false;
+    const groups = fs.readFileSync(groupFile, 'utf8').split('\n').filter(Boolean).map(l => l.split(':'));
+    const group = groups.filter(g => Number(g[2]) === gid);
+    if (group.length !== 1) return false;
+    return (group[0][3] || '').split(',').filter(Boolean).every(name => name === me[0]);
+  } catch { return false; }
+}
+
 // Synchronous and cheap: no CLI invocation.
-function cliTrusted(file) {
+function cliTrusted(file, options = {}) {
   let real;
   try { real = fs.realpathSync(file); } catch { return null; }
   const uid = process.getuid ? process.getuid() : null;
   const ok = stat => uid === null || stat.uid === uid || stat.uid === 0;
+  // World-writable is always refused; group-writable only for the user's own
+  // private group (and only on entries the user owns).
+  const writable = stat => (stat.mode & 0o002) !== 0
+    || ((stat.mode & 0o020) !== 0 && !(stat.uid === uid && privateGroup(stat.gid, options)));
   try {
     const stat = fs.statSync(real);
-    if (!stat.isFile() || !ok(stat) || (stat.mode & 0o022)) return null;
+    if (!stat.isFile() || !ok(stat) || writable(stat)) return null;
     fs.accessSync(real, fs.constants.X_OK);
     for (let dir = path.dirname(real); ; dir = path.dirname(dir)) {
       const d = fs.statSync(dir);
       // Sticky world-writable roots such as /tmp are refused too.
-      if (!ok(d) || (d.mode & 0o022)) return null;
+      if (!ok(d) || writable(d)) return null;
       if (dir === path.dirname(dir)) break;
     }
     return { real, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
@@ -321,5 +344,5 @@ function cliIdentity(file) {
 }
 const IDENTITY_FILE = 'reasoning-cli.json';
 
-module.exports = { CliReasoning, cliTrusted, cliIdentity, IDENTITY_FILE, schema, prompt, args, childEnv, toOutput,
+module.exports = { CliReasoning, cliTrusted, cliIdentity, privateGroup, IDENTITY_FILE, schema, prompt, args, childEnv, toOutput,
   CODEX_DISABLE, STDOUT_LIMIT, STDERR_LIMIT, TEXT_LIMIT, QUOTA_HOLD_MS };
