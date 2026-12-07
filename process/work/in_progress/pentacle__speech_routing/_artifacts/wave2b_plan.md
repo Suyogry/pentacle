@@ -194,7 +194,7 @@ New suites `test/speech_realtime.test.js` and router/companion fixtures:
     media worker complete one turn over WebRTC with both routes local over
     Realtime; one local STT, at least one local TTS, zero cloud speech.
 Negative controls: each new guard is removed in turn and its fixture must fail
-(recorded in `wave2b-negative-controls.log`). Gates: supported npm-test and
+(recorded in the private evidence bundle, `wave2b-negative-controls.log`). Gates: supported npm-test and
 web-gate on the final candidate; independent implementation review before push.
 
 ## 7. Out of scope

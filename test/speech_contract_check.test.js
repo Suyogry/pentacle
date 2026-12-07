@@ -106,7 +106,7 @@ test('Realtime profiles: the conformant simulator passes; each Realtime fault fa
       ['wsFault', { kind: 'redirect' }]],
     tts: [['health', { kind: 'http_only' }], ['wsFault', { kind: 'paraphrase' }], ['wsFault', { kind: 'function_call' }],
       ['wsFault', { kind: 'text_output' }], ['wsFault', { kind: 'oversize' }], ['wsFault', { kind: 'ignore_cancel' }],
-      ['wsFault', { kind: 'origin_accepted' }], ['wsFault', { kind: 'no_transcript' }]],
+      ['wsFault', { kind: 'origin_accepted' }], ['wsFault', { kind: 'no_transcript' }], ['wsFault', { kind: 'burst' }]],
   };
   for (const [capability, list] of Object.entries(faults)) {
     for (const [where, fault] of list) {

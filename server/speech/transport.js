@@ -134,6 +134,8 @@ Transport.prototype.socket = async function socket(profile, url, { headers = {},
   }
   if (signal?.aborted) throw signal.reason || new Error('aborted');
   const pinned = await this.addresses(profile, target.hostname);
+  // A cancel during the lookup: nothing (no credential) is sent.
+  if (signal?.aborted) throw signal.reason || new Error('aborted');
   const ca = profile.ca || this.ca || undefined;
   const WebSocket = require('ws');
   const { errorFrom } = require('./contract');
@@ -162,8 +164,9 @@ Transport.prototype.socket = async function socket(profile, url, { headers = {},
       errorFrom({ status: response.statusCode, body: response }, profile.dialect)
         .then(error => finish(error), () => finish(new SpeechError('protocol')));
     });
-    ws.once('open', () => finish(null, ws));
-    ws.once('error', error => finish(error));
+    const onError = error => finish(error);
+    ws.once('open', () => { ws.off('error', onError); ws.removeAllListeners('unexpected-response'); finish(null, ws); });
+    ws.once('error', onError);
   });
 };
 

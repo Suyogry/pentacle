@@ -342,3 +342,20 @@ test('a receipt qualifies only its own protocol; a Realtime ready record must de
   r.sim.health.tts = { kind: 'http_only' };
   assert.equal((await probe()).outcome, 'setup');
 });
+
+test('a cancel during host resolution sends nothing and leaves no socket open', async t => {
+  for (const capability of ['tts', 'stt']) {
+    const cloud = await fakeCloud(t, (req, res) => { res.writeHead(404); res.end(); });
+    const sim = await speechSimulator(t);
+    const slow = new Transport({ ca: cloud.transport.ca, resolver: async () => { await sleep(150); return ['127.0.0.1']; } });
+    const profile = sim.profile(capability, { protocol: 'openai-realtime-ws' });
+    const adapter = new RealtimeSpeech({ profile, loaded: { profiles: [profile], reasoning: { keyFile: null, key: null }, openai: 'https://api.openai.com' }, transport: slow });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('stop')), 30);
+    const error = capability === 'tts' ? (await drain(adapter.synthesize(TEXT, { signal: controller.signal }))).error
+      : await failure(adapter.transcribe(AUDIO, { signal: controller.signal }));
+    assert.equal(error.code, 'voice_speech_cancelled', capability);
+    await sleep(400);
+    assert.equal(sim.requests.filter(q => q.method === 'UPGRADE').length, 0, capability + ': no upgrade, no credential');
+  }
+});

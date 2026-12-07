@@ -783,8 +783,26 @@ documented as plan-accepted. Delta re-review of d7b66490: ACCEPT WITH
 ADVISORIES (A3 fixture breadth, A6 cosmetic; local.verified added to the plan's
 section 5). review-wave2a-impl.md and review-wave2a-impl-repro/.
 
-Next action: supported npm-test and web-gate on the final candidate, then push.
-Not in 2a: Realtime WebSocket (2b), emotion/Test voice/wording and the
+Wave 2a pushed at ff7f0a21. Startup fix 877f485f: a voice configuration error
+disables voice with its reason instead of stopping the web host (RED fixture
+first). 877f485f was deployed to the user's home server at the user's request
+(preimage, rollback and readbacks in the private evidence bundle; no OpenAI key
+yet, local STT unqualified).
+
+Wave 2b: execution packet _artifacts/wave2b_plan.md, independent review REJECT
+(B1-B3) then ACCEPT WITH ADVISORIES on revision 2. Implementation: Transport
+socket, server/speech/realtime.js, protocol-bound receipts, Realtime readiness
+declaration, router adapter by protocol, contract-check Realtime checks,
+simulator Realtime endpoint, companion and real-worker local-ws runs; 15 guard
+mutations caught (one equivalent). Independent implementation review REJECT:
+B1 (cancel during host lookup still sent the credential and left a socket
+open), B2 (the cancel check could not pass against a sentence-at-a-time
+engine); both reproduced RED from the reviewer's scripts, fixed with
+regression fixtures and negative controls, and the contract check passed 7/7
+(TTS) and 6/6 (STT) over Realtime against the user's real service.
+
+Next action: delta implementation review, gates on the final candidate, push.
+Not in 2a/2b: Realtime WebSocket (2b), emotion/Test voice/wording and the
 voice-down phrase (3), UI (4), live Mac/OpenAI/device runs and the STT accuracy
 run (5). External: OpenAI project access, the user's Mac service, Xcode/CarPlay
 entitlement and devices.

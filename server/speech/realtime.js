@@ -7,6 +7,7 @@ const { Transport } = require('./transport');
 const { credentialFor } = require('./profiles');
 const { SpeechError, transportError, MAX_STT_BYTES, MAX_TRANSCRIPT, BYTES_PER_SECOND, MAX_TTS_SECONDS } = require('./contract');
 const { watchdog } = require('./openai');
+const { normalizeReadback: normalize } = require('./speaker');
 
 const MAX_MESSAGE = 256 * 1024;
 const MAX_UNKNOWN_EVENTS = 64;
@@ -30,7 +31,6 @@ const STT_EVENTS = new Set(['session.created', 'session.updated', 'input_audio_b
   'rate_limits.updated', 'error']);
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
-const normalize = text => String(text).normalize('NFC').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
 
 // Error codes carried by `error` events, failed responses and failed
 // transcriptions, with the precedence of contract.js `classify`: refusal,
@@ -47,7 +47,6 @@ function eventError(code) {
   }
   return new SpeechError('protocol', 'voice_speech_event_error');
 }
-const failedError = eventError;
 
 // Held (not yet playable) Realtime audio across every attempt on this host
 // counts toward the spec's 16MiB raw-audio buffer limit.
@@ -111,9 +110,14 @@ class RealtimeSpeech {
     const base = 'wss://' + this.profile.origin.slice('https://'.length) + '/v1/realtime';
     return capability === 'stt' ? base + '?intent=transcription' : base + '?model=' + encodeURIComponent(this.profile.model);
   }
-  async open(capability, signal, handshakeMs) {
+  // Opens the attempt's socket, or rejects when `aborted` wins. A socket that
+  // still opens after losing that race is terminated at once.
+  async open(capability, signal, handshakeMs, aborted) {
     const headers = { Authorization: 'Bearer ' + credential(this.profile, this.loaded) };
-    return this.transport.socket(this.profile, this.url(capability), { headers, signal, maxPayload: MAX_MESSAGE, handshakeMs });
+    const opening = this.transport.socket(this.profile, this.url(capability), { headers, signal, maxPayload: MAX_MESSAGE, handshakeMs });
+    let lost = false;
+    opening.then(ws => { if (lost) { ws.on('error', () => {}); ws.terminate(); } }, () => {});
+    try { return await Promise.race([opening, aborted]); } catch (error) { lost = true; throw error; }
   }
   // Ends the socket: optional response.cancel, close, terminate after 2s.
   // Listeners are removed first so later events are discarded with it.
@@ -137,14 +141,14 @@ class RealtimeSpeech {
     }
     if (this.profile.capability !== 'stt') throw new SpeechError('input', 'voice_speech_capability_invalid');
     const guard = watchdog(signal, { firstByteMs: timeoutMs, stallMs: timeoutMs, totalMs: timeoutMs });
-    let ws = null, events = null, done = false;
+    let ws = null, events = null;
     const aborted = new Promise((_, reject) => {
       const stop = () => reject(guard.signal.reason || new Error('aborted'));
       if (guard.signal.aborted) stop(); else guard.signal.addEventListener('abort', stop, { once: true });
     });
     aborted.catch(() => {});
     try {
-      ws = await Promise.race([this.open('stt', guard.signal, timeoutMs), aborted]);
+      ws = await this.open('stt', guard.signal, timeoutMs, aborted);
       events = new Events(ws, STT_EVENTS, 'stt');
       const next = () => Promise.race([events.next(), aborted]);
       RealtimeSpeech.send(ws, { type: 'session.update', session: { type: 'transcription', audio: { input: { format: PCM,
@@ -168,13 +172,12 @@ class RealtimeSpeech {
         }
         if (event.type === 'conversation.item.input_audio_transcription.failed') {
           if (!item || event.item_id !== item) throw new SpeechError('protocol', 'voice_speech_item_invalid');
-          throw failedError(event.error?.code);
+          throw eventError(event.error?.code);
         }
         if (event.type !== 'conversation.item.input_audio_transcription.completed') continue; // deltas and bookkeeping
         if (!item || event.item_id !== item) throw new SpeechError('protocol', 'voice_speech_item_invalid');
         const text = event.transcript;
         if (typeof text !== 'string' || text.length > MAX_TRANSCRIPT) throw new SpeechError('protocol');
-        done = true;
         if (!text.trim()) throw new SpeechError('empty', 'voice_speech_empty_transcript');
         return text;
       }
@@ -182,7 +185,7 @@ class RealtimeSpeech {
       throw transportError(error, signal);
     } finally {
       RealtimeSpeech.finish(ws, events, false);
-      void done; guard.done();
+      guard.done();
     }
   }
 
@@ -199,11 +202,11 @@ class RealtimeSpeech {
       if (guard.signal.aborted) stop(); else guard.signal.addEventListener('abort', stop, { once: true });
     });
     aborted.catch(() => {});
-    const held = []; let bytes = 0; let yielded = false; let reserved = 0;
+    const held = []; let bytes = 0; let reserved = 0;
     const limit = BYTES_PER_SECOND * MAX_TTS_SECONDS;
     try {
       try {
-        ws = await Promise.race([this.open('tts', guard.signal, firstByteMs), aborted]);
+        ws = await this.open('tts', guard.signal, firstByteMs, aborted);
         events = new Events(ws, TTS_EVENTS, 'tts');
         RealtimeSpeech.send(ws, { type: 'session.update', session: { type: 'realtime', output_modalities: ['audio'],
           instructions: READ_ALOUD, tools: [], tool_choice: 'none', audio: { output: { voice: this.profile.voice, format: PCM } } } });
@@ -243,7 +246,7 @@ class RealtimeSpeech {
           if (bytes > limit) throw new SpeechError('protocol', 'voice_speech_audio_limit');
           guard.progress();
           if (!pcm.length) continue;
-          if (progressive) { yielded = true; yield pcm; } else {
+          if (progressive) yield pcm; else {
             if (HELD.bytes + pcm.length > HELD.limit) throw new SpeechError('protocol', 'voice_speech_buffer_limit');
             HELD.bytes += pcm.length; reserved += pcm.length; held.push(pcm);
           }
@@ -263,7 +266,7 @@ class RealtimeSpeech {
           if (event.response?.id !== undefined && event.response.id !== response) throw new SpeechError('protocol');
           active = false;
           const status = event.response?.status;
-          if (status === 'failed') throw failedError(event.response?.status_details?.error?.code);
+          if (status === 'failed') throw eventError(event.response?.status_details?.error?.code);
           if (status !== 'completed') throw new SpeechError('transport', 'voice_speech_interrupted');
           if (!audioDone || !bytes) throw new SpeechError('protocol', 'voice_speech_audio_empty');
           const said = transcript ?? (deltas || null);
@@ -276,8 +279,7 @@ class RealtimeSpeech {
       }
       RealtimeSpeech.finish(ws, events, false); ws = null;
       // The held budget is released in `finally`, after the last chunk.
-      if (!progressive) for (const pcm of held) { yielded = true; yield pcm; }
-      void yielded;
+      if (!progressive) for (const pcm of held) yield pcm;
     } finally {
       HELD.bytes -= reserved;
       RealtimeSpeech.finish(ws, events, active);

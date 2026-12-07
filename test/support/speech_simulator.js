@@ -22,7 +22,8 @@
 // capability in sim.wsFault: upgrade_status (status, code), redirect,
 // oversize, flood (count, size), function_call, text_output, paraphrase,
 // wrong_item, error_event (code), done_status (status, code), close_mid,
-// stall (delayMs), late_after_cancel, ignore_cancel, no_transcript. Health
+// stall (delayMs), late_after_cancel, ignore_cancel, burst (whole response
+// without pauses, so it completes before a cancel arrives), no_transcript. Health
 // fault http_only drops the Realtime protocol declaration. sim.verbatim (default
 // true) sets the TTS `verbatim_tts` declaration; sim.ws records sockets.
 const https = require('node:https');
@@ -113,7 +114,7 @@ async function speechSimulator(t, { name = 'mac.test', seed = 7, tokens = { stt:
       entry.sent.push(type); ws.send(JSON.stringify(e)); };
     ws.on('close', () => { entry.closed = true; });
     emit('session.created', { session: { type: capability === 'tts' ? 'realtime' : 'transcription' } });
-    let item = null; let buffer = []; let committed = null; let responseId = null;
+    let item = null; let buffer = []; let committed = null; let responseId = null; let finished = false;
     ws.on('message', async (data, binary) => {
       let event; try { event = JSON.parse(data.toString()); } catch { return emit('error', { error: { code: 'invalid_json' } }); }
       entry.events.push(event);
@@ -155,8 +156,11 @@ async function speechSimulator(t, { name = 'mac.test', seed = 7, tokens = { stt:
         return;
       }
       if (event.type === 'response.cancel') {
+        // As the Mac service: no active response (none yet, or already done) is an error.
+        if (!responseId || finished) return refuseEvent('response_cancel_not_active');
         cancelled = true; sim.cancels = (sim.cancels || 0) + 1;
         if (fault.kind === 'ignore_cancel') return;
+        finished = true;
         emit('response.done', { response: { id: responseId, status: 'cancelled' } });
         if (fault.kind === 'late_after_cancel') for (let i = 0; i < 5; i++) emit('response.output_audio.delta', { response_id: responseId, delta: Buffer.alloc(100).toString('base64') });
         return;
@@ -183,7 +187,7 @@ async function speechSimulator(t, { name = 'mac.test', seed = 7, tokens = { stt:
         emit('response.output_audio.delta', { ...ids, delta: audio.subarray(at, at + 2400).toString('base64') });
         if (fault.kind === 'close_mid' && at >= 2400) return ws.terminate();
         if (fault.kind === 'stall' && at === 0) await sleep(fault.delayMs);
-        await sleep(1);
+        if (fault.kind !== 'burst') await sleep(1);
       }
       if (cancelled) return;
       emit('response.output_audio.done', ids);
@@ -196,6 +200,7 @@ async function speechSimulator(t, { name = 'mac.test', seed = 7, tokens = { stt:
       emit('response.output_item.done', { response_id: responseId, output_index: 0, item: { id: ids.item_id, type: 'message' } });
       if (fault.kind === 'done_status') return emit('response.done', { response: { id: responseId, status: fault.status,
         status_details: { error: { code: fault.code } } } });
+      finished = true;
       emit('response.done', { response: { id: responseId, status: 'completed' } });
     });
   };

@@ -29,6 +29,10 @@ const { STT, TTS } = require('../server/speech/router');
 const BAD_TOKEN = 'pentacle-contract-check-invalid-credential';
 const FOREIGN_ORIGIN = 'https://contract-check.invalid';
 const SAMPLE_TEXT = 'This is the Pentacle speech contract check.';
+// Several sentences, so a sentence-at-a-time engine is still generating when
+// the cancel arrives (a one-sentence reply can finish before it).
+const CANCEL_TEXT = 'This is the Pentacle cancel check. It has several sentences. Each one takes the engine a moment to '
+  + 'generate. The service should stop when asked. It must not keep speaking after a cancel. This is the last sentence.';
 const REQUEST_MS = 5000;
 
 // One second of a quiet 440 Hz tone, PCM16 mono 24 kHz.
@@ -74,22 +78,29 @@ function realtimePlan(profile) {
   return steps;
 }
 
-// A raw socket for the negative checks; `events()` reads JSON events until
-// `stop(event)` is true or the deadline passes.
+// A raw socket for the negative checks. One persistent listener collects
+// every event (none can be lost between waits); `until(stop, ms)` resolves
+// with the first collected event matching `stop`, or null on timeout/close.
 async function rawSocket(transport, profile, headers) {
   const capability = profile.capability;
   const url = 'wss://' + profile.origin.slice('https://'.length) + '/v1/realtime'
     + (capability === 'stt' ? '?intent=transcription' : '?model=' + encodeURIComponent(profile.model));
-  return transport.socket(profile, url, { headers, handshakeMs: REQUEST_MS, maxPayload: 256 * 1024 });
-}
-function until(ws, stop, ms = REQUEST_MS) {
-  return new Promise(resolve => {
-    const done = value => { clearTimeout(timer); ws.off('message', onMessage); ws.off('close', onClose); resolve(value); };
-    const onMessage = data => { let e; try { e = JSON.parse(data.toString()); } catch { return; } if (stop(e)) done(e); };
-    const onClose = () => done(null);
-    const timer = setTimeout(() => done(null), ms);
-    ws.on('message', onMessage); ws.on('close', onClose);
-  });
+  const ws = await transport.socket(profile, url, { headers, handshakeMs: REQUEST_MS, maxPayload: 256 * 1024 });
+  const seen = []; let closed = false; let wake = null;
+  ws.on('message', data => { let e; try { e = JSON.parse(data.toString()); } catch { return; } if (seen.length < 4096) seen.push(e); wake?.(); });
+  ws.on('close', () => { closed = true; wake?.(); });
+  ws.on('error', () => {});
+  let read = 0;
+  ws.until = async (stop, ms = REQUEST_MS) => {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      while (read < seen.length) { const e = seen[read++]; if (stop(e)) return e; }
+      const left = deadline - Date.now();
+      if (closed || left <= 0) return null;
+      await new Promise(resolve => { const timer = setTimeout(resolve, left); wake = () => { clearTimeout(timer); wake = null; resolve(); }; });
+    }
+  };
+  return ws;
 }
 
 async function realtimeCheck(id, { profile, loaded, transport }) {
@@ -123,18 +134,19 @@ async function realtimeCheck(id, { profile, loaded, transport }) {
         format: { type: 'audio/pcm', rate: 24000 }, transcription: { model: 'pentacle-contract-check-unknown-model' }, turn_detection: null } } } });
       else send({ type: 'session.update', session: { type: 'realtime', tools: [], tool_choice: 'none',
         audio: { output: { voice: 'pentacle-contract-check-unknown-voice', format: { type: 'audio/pcm', rate: 24000 } } } } });
-      const event = await until(ws, e => e.type === 'error' || e.type === 'session.updated');
+      const event = await ws.until(e => e.type === 'error' || e.type === 'session.updated');
       return event?.type === 'error' ? null : 'the invalid session was ' + (event ? 'accepted' : 'not answered');
     }
     if (id === 'cancel') {
       send({ type: 'session.update', session: { type: 'realtime', tools: [], tool_choice: 'none',
         audio: { output: { voice: profile.voice, format: { type: 'audio/pcm', rate: 24000 } } } } });
-      send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: SAMPLE_TEXT }] } });
+      send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: CANCEL_TEXT }] } });
       send({ type: 'response.create' });
-      const first = await until(ws, e => e.type === 'response.output_audio.delta' || e.type === 'response.done' || e.type === 'error');
+      const first = await ws.until(e => e.type === 'response.output_audio.delta' || e.type === 'response.done' || e.type === 'error');
       if (first?.type !== 'response.output_audio.delta') return 'no audio before cancel';
       send({ type: 'response.cancel' });
-      const done = await until(ws, e => e.type === 'response.done', 2000);
+      const done = await ws.until(e => e.type === 'response.done' || (e.type === 'error' && e.error?.code === 'response_cancel_not_active'), 2000);
+      if (done?.type === 'error' || done?.response?.status === 'completed') return 'the response completed before the cancel arrived; cancellation was not observed';
       return done?.response?.status === 'cancelled' ? null : 'no cancelled response.done within 2 s';
     }
     throw new Error('unknown check ' + id);
