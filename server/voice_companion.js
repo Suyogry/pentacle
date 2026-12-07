@@ -3,10 +3,10 @@ const crypto = require('node:crypto');
 const { VoiceError, providerKey } = require('./voice_config');
 const { VoiceStore } = require('./voice_store');
 const { MediaWorker } = require('./speech/media');
-const { OpenAISpeech, OpenAIResponses } = require('./speech/openai');
+const { OpenAIResponses } = require('./speech/openai');
+const { Router } = require('./speech/router');
 const { Transport } = require('./speech/transport');
 const { loadProfiles } = require('./speech/profiles');
-const { SpeechError } = require('./speech/contract');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
 
@@ -19,21 +19,6 @@ const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id:
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
 const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 
-// Cloud-only speech over the configured cloud STT and TTS profiles. A missing
-// profile is reported by status; a call to it fails as a stable input error.
-function cloudSpeech(loaded, transport) {
-  const pick = capability => {
-    const profile = loaded.profiles.find(p => p.capability === capability && p.route === 'cloud');
-    return profile ? new OpenAISpeech({ profile, loaded, transport }) : null;
-  };
-  const stt = pick('stt'); const tts = pick('tts');
-  const missing = () => new SpeechError('input', 'voice_speech_profile_missing');
-  return {
-    transcribe: (audio, options) => stt ? stt.transcribe(audio, options) : Promise.reject(missing()),
-    synthesize: (text, options) => tts ? tts.synthesize(text, options) : (async function* () { throw missing(); })(),
-  };
-}
-
 class VoiceCompanion {
   constructor({ config, chat, store, media, speech, responses, loaded, transport, env = process.env, now = Date.now }) {
     this.config = config; this.chat = chat; this.now = now;
@@ -42,8 +27,6 @@ class VoiceCompanion {
     // Profiles are loaded once at host start; an invalid profile file fails closed here.
     this.loaded = loaded || loadProfiles(env, config);
     this.transport = transport || new Transport();
-    this.speech = speech || cloudSpeech(this.loaded, this.transport);
-    this.responses = responses || new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport });
     // Local readiness is shared by every session of this host. Cloud hosts
     // must resolve to permitted addresses before any session can start.
     this.health = new Map(); this.probers = [];
@@ -52,11 +35,13 @@ class VoiceCompanion {
       const prober = new Prober({ health, loaded: this.loaded, transport: this.transport });
       this.probers.push(prober); prober.start();
     }
+    this.speech = speech || new Router({ loaded: this.loaded, transport: this.transport, health: this.health, now });
+    this.responses = responses || new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport });
     this.cloudCheck = new CloudCheck({ profiles: this.loaded.profiles, transport: this.transport });
     this.cloudCheck.start();
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
-    // Cloud capabilities blocked by terminal quota exhaustion. Cleared only by
-    // a configuration change (host restart); never retried automatically.
+    // Reasoning blocked by terminal quota exhaustion until host restart. Speech
+    // quota is per profile in the router; a healthy local route keeps working.
     this.quota = new Set();
     this.reconciling = new Map();
     this.timer = setInterval(() => this.sweep(), 1000); this.timer.unref?.();
@@ -71,26 +56,43 @@ class VoiceCompanion {
     const assistant = snapshot.sessions?.find(s => s.stream_id === this.config.assistant && s.session_kind === 'assistant_composite');
     return { backend_connected, assistant_available: backend_connected && !!assistant && assistant.status !== 'closed' };
   }
-  quotaBlocked(capability) { return this.quota.has(capability); }
-  blockQuota(capability) { this.quota.add(capability); }
+  quotaBlocked(capability) {
+    return capability === 'reasoning' ? this.quota.has('reasoning') : !!this.speech.quotaBlocked?.(capability);
+  }
+  blockQuota(capability) { if (capability === 'reasoning') this.quota.add('reasoning'); }
   status() {
     let reason = this.closed ? 'voice_host_stopped' : null;
     try { providerKey(this.config); } catch (e) { reason ||= e.code || 'voice_api_key_unavailable'; }
     if (!this.config.reasoningModel) reason ||= 'voice_reasoning_model_required';
-    if (!this.config.cloudSttModel) reason ||= 'voice_cloud_stt_model_required';
-    if (!this.config.cloudTtsModel || !this.config.cloudTtsVoice) reason ||= 'voice_cloud_tts_required';
+    if (this.loaded.source === 'environment') {
+      if (!this.config.cloudSttModel) reason ||= 'voice_cloud_stt_model_required';
+      if (!this.config.cloudTtsModel || !this.config.cloudTtsVoice) reason ||= 'voice_cloud_tts_required';
+    }
     const backend = this.backendStatus();
     reason ||= !backend.backend_connected ? 'voice_backend_disconnected' : !backend.assistant_available ? 'voice_assistant_unavailable' : null;
     const media = this.media.readiness();
     if (!media.ready) reason ||= media.reason || 'voice_media_unavailable';
     reason ||= this.cloudCheck.reason;
-    if (this.quota.size) reason ||= 'voice_cloud_quota_exhausted';
-    return { protocol: 1, enabled: true, ready: !reason, reason, ...backend, quota_blocked: [...this.quota].sort(),
-      provider: 'openai', reasoning_model: this.config.reasoningModel,
+    const quota = ['reasoning', 'stt', 'tts'].filter(c => this.quotaBlocked(c));
+    if (quota.length) reason ||= 'voice_cloud_quota_exhausted';
+    // Per capability: policy, current route, local readiness and cloud state.
+    // No credentials, addresses or receipt contents.
+    const speech = {};
+    for (const capability of ['stt', 'tts']) {
+      speech[capability] = this.speech.view?.(capability) || null;
+      if (speech[capability]?.route === 'unavailable') reason ||= 'voice_speech_' + capability + '_unavailable';
+    }
+    const summary = capability => {
+      const v = speech[capability]; const side = v?.route === 'local' ? v.local : v?.cloud;
       // Cloud is configured but unverified until a user-initiated request succeeds.
-      listening: { route: 'cloud', model: this.config.cloudSttModel, verified: false },
-      speaking: { route: 'cloud', model: this.config.cloudTtsModel, voice: this.config.cloudTtsVoice, verified: false, ai_generated: true },
-      media: { ready: media.ready } };
+      return { route: v?.route || 'cloud', model: side?.model ?? null, verified: v?.route === 'cloud' ? v.cloud.state === 'verified' : v?.route === 'local' };
+    };
+    const tts = this.loaded.profiles.find(p => p.capability === 'tts' && p.route === (speech.tts?.route === 'local' ? 'local' : 'cloud'));
+    return { protocol: 1, enabled: true, ready: !reason, reason, ...backend, quota_blocked: quota.sort(),
+      provider: 'openai', reasoning_model: this.config.reasoningModel,
+      listening: summary('stt'),
+      speaking: { ...summary('tts'), voice: tts?.voice ?? null, ai_generated: true },
+      speech, media: { ready: media.ready } };
   }
   saveSession(runtime, patch = {}) {
     runtime.record = this.store.put('session', runtime.record.id, runtime.record.owner, { ...runtime.record, ...patch });

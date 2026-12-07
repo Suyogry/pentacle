@@ -55,6 +55,17 @@ class Speaker {
     if (wasActive) this.notify('output_audio_buffer.cleared', {});
     return this.generation;
   }
+  // Reply-internal re-fence after a partial local failure: advances the
+  // generation and clears queued audio, but keeps the reply's ownership,
+  // budget and controller. Stop, barge-in and End still win via interrupt().
+  refence(id) {
+    if (!this.active || this.active.id !== id) return null;
+    this.generation++;
+    for (const [, waiter] of this.waiting) waiter.resolve(null);
+    this.waiting.clear();
+    try { if (!this.link.closed()) this.link.clear(this.generation); } catch { /* link lost */ }
+    return this.generation;
+  }
   speaking() { return !!this.active; }
   onMedia(event) {
     if (event.type === 'playback_started' && event.generation === this.generation && this.active && !this.active.started) {
@@ -77,11 +88,12 @@ class Speaker {
   current(generation, signal, guard) { return generation === this.generation && !signal.aborted && guard(); }
   // Streams one segment. Returns the number of PCM bytes sent; throws a
   // SpeechError on synthesis failure. Never retries the same provider.
-  async stream(text, segmentId, generation, signal, guard, budget) {
+  async stream(text, segmentId, generation, signal, guard, budget, reply) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, budget.until - this.now()))]);
     let bytes = 0;
-    for await (const pcm of this.tts.synthesize(text, { signal: deadline, firstByteMs: this.limits.firstByteMs,
-      stallMs: this.limits.stallMs, totalMs: this.limits.attemptMs })) {
+    for await (const pcm of this.tts.synthesize(text, { reply, signal: deadline, firstByteMs: this.limits.firstByteMs,
+      stallMs: this.limits.stallMs, totalMs: this.limits.attemptMs,
+      attempt: () => ++budget.attempts <= this.limits.ttsAttempts })) {
       budget.audio += pcm.length;
       if (budget.audio > BYTES_PER_SECOND * MAX_TTS_SECONDS) throw new SpeechError('protocol', 'voice_speech_audio_limit');
       if (!(await this.link.play(segmentId, generation, pcm, false, () => this.current(generation, signal, guard)))) return null;
@@ -97,7 +109,7 @@ class Speaker {
     if (!parts.length) return { state: 'played' };
     // A readback owns output exclusively from synthesis start to drain.
     if (this.active?.readback) return { state: 'interrupted' };
-    const generation = this.generation, signal = this.controller.signal;
+    let generation = this.generation; const signal = this.controller.signal;
     this.active = { id, started: false };
     const budget = { until: this.now() + this.limits.replyMs, audio: 0, attempts: 0 };
     let last = null;
@@ -105,9 +117,20 @@ class Speaker {
       for (const part of parts) {
         if (!this.current(generation, signal, guard)) return { state: 'interrupted' };
         if (++budget.attempts > this.limits.ttsAttempts || !this.count('tts')) throw new SpeechError('protocol', 'voice_speech_limit');
-        const segmentId = crypto.randomUUID();
+        let segmentId = crypto.randomUUID();
         last = this.drained(segmentId, generation);
-        const sent = await this.stream(part, segmentId, generation, signal, guard, budget);
+        let sent;
+        try { sent = await this.stream(part, segmentId, generation, signal, guard, budget, id); }
+        catch (error) {
+          // Partial local audio then failure: re-fence once and restart this
+          // sentence (routed to cloud). Completed sentences are not replayed.
+          if (!error.partial || !this.current(generation, signal, guard) || ++budget.attempts > this.limits.ttsAttempts) throw error;
+          generation = this.refence(id);
+          if (generation === null) return { state: 'interrupted' };
+          segmentId = crypto.randomUUID();
+          last = this.drained(segmentId, generation);
+          sent = await this.stream(part, segmentId, generation, signal, guard, budget, id);
+        }
         if (sent === null) return { state: 'interrupted' };
       }
       const finished = await this.finished(last, budget.audio);
@@ -122,6 +145,7 @@ class Speaker {
       return { state: 'failed', reason: error.code || 'voice_speech_failed', kind: error.kind };
     } finally {
       if (this.active?.id === id) this.active = null;
+      this.tts.release?.(id);
     }
   }
   // Whole-prompt readback: synthesize completely (T0 = valid EOF), verify with
@@ -143,8 +167,10 @@ class Speaker {
     const chunks = []; let bytes = 0;
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.limits.replyMs)]);
-      for await (const pcm of this.tts.synthesize(text, { signal: deadline, firstByteMs: this.limits.firstByteMs,
-        stallMs: this.limits.stallMs, totalMs: this.limits.attemptMs })) {
+      // One whole segment; a local failure is handled by the caller's single
+      // regeneration (routed to cloud), not by an in-call fallback.
+      for await (const pcm of this.tts.synthesize(text, { reply: id, fallback: false, signal: deadline,
+        firstByteMs: this.limits.firstByteMs, stallMs: this.limits.stallMs, totalMs: this.limits.attemptMs })) {
         bytes += pcm.length;
         if (bytes > BYTES_PER_SECOND * MAX_TTS_SECONDS) throw new SpeechError('protocol', 'voice_speech_audio_limit');
         chunks.push(pcm);

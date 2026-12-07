@@ -85,15 +85,16 @@ class VoicePipeline {
   // ---- recognition -----------------------------------------------------
   async transcribe(utteranceId, attempt) {
     const audio = Buffer.concat(this.audio.get(utteranceId) || []);
+    const group = this.turns.group || {};
     if (!this.count('stt')) {
       this.failed(this.turns.fail(this.listeningBlocked() ? 'voice_cloud_quota_exhausted' : 'voice_session_stt_limit')?.reason);
       return;
     }
     let text;
-    try { text = await this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs: 12000 }); }
+    // The router snapshots the group's route at its first transcription.
+    try { text = await this.speech.transcribe(audio, { group, signal: this.lifetime.signal }); }
     catch (error) {
       if (this.closed) return;
-      if (error.kind === 'quota') this.companion.blockQuota('stt');
       const failure = this.turns.fail(error.code || 'voice_stt_failed', utteranceId, attempt);
       if (failure) this.failed(failure.reason);
       return;
@@ -211,7 +212,6 @@ class VoicePipeline {
   async speak(id, text, guard = () => this.live()) {
     this.client({ type: 'response.created', response: { id, metadata: { voice_turn: id, voice_playback_epoch: String(this.r.playbackEpoch) } } });
     const result = await this.speaker.reply({ id, text, guard });
-    if (result.kind === 'quota') this.companion.blockQuota('tts');
     if (result.state === 'failed') this.companion.update(this.r, 'speech', 'Speech unavailable; read the reply.', 'speech_unavailable');
     this.flush();
     return result;
@@ -242,10 +242,9 @@ class VoicePipeline {
         if (!this.count('stt')) throw new SpeechError('protocol', 'voice_session_stt_limit');
         // Isolated verification: no expected wording is supplied to STT, and
         // the generated waveform never enters the operator-input path.
-        return this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs });
+        // Both attempts (local, then cloud) fit the single verification budget.
+        return this.speech.transcribe(audio, { group: {}, signal: this.lifetime.signal, budgetMs: timeoutMs });
       } });
-    // Verification is a transcription request: its quota blocks listening.
-    if (result.kind === 'quota') this.companion.blockQuota(result.state === 'unverified' ? 'stt' : 'tts');
     if (result.state === 'drained' && check()) {
       // Only a successful drained event arms the decision. Answer epoch must
       // be strictly later than this armed epoch.
@@ -255,8 +254,11 @@ class VoicePipeline {
     }
     // One whole-readback regeneration after an eligible provider/transport
     // failure only; never after interruption, mismatch or expiry.
-    // Auth and quota failures would fail again on the same provider.
-    if (regenerate && ['failed', 'unverified'].includes(result.state) && ['busy', 'unavailable', 'transport'].includes(result.kind) && check()) {
+    // Auth and quota failures would fail again on the same provider; a local
+    // auth failure that moved the readback to cloud is regenerated there.
+    const eligible = ['busy', 'unavailable', 'transport'].includes(result.kind)
+      || (result.kind === 'auth' && this.speech.moved?.('decision_' + d.decision_id));
+    if (regenerate && ['failed', 'unverified'].includes(result.state) && eligible && check()) {
       this.speaker.interrupt();
       return this.readback(decisionId, false);
     }

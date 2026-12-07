@@ -745,7 +745,24 @@ until it passes; probers stop on close. Tests: test/speech_readiness.test.js
 (wave2a-readiness-negative-controls.log); server fixture now waits for the
 cloud check and asserts the pending state first. Focused voice suites 94/94.
 
-Next action: router with Speaker.refence and request outcomes feeding Health
-(packet section 4), status fields (5), simulator and contract script (6),
-fixtures and negative controls (7). External: OpenAI project access, the
-user's Mac service, Xcode/CarPlay entitlement and devices.
+Supported gates on 5b8527b3 (second slice): gate_env npm-test pass and
+web-gate pass (gate-npm-2a2/gate-web-2a2).
+
+Fourth 2a slice: server/speech/router.js (group snapshot, local 3s / cloud 12s
+within min(15s, budget), 1.5s floor, fallback only on fallback-eligible classes,
+per-reply TTS route with readiness re-check, in-call pre-audio fallback bounded
+by the reply's attempt budget, `partial` failures for Speaker.refence, per-
+profile cloud quota, local outcomes feeding Health) and Speaker.refence. The
+pipeline passes group/reply identities and the 10s verification budget; speech
+quota is per profile in the router (reasoning quota stays in the companion);
+status adds per-capability `speech` views. test/support/speech_simulator.js is
+the HTTPS Mac-contract simulator with switchable faults and sleep/wake.
+test/speech_router.test.js 10/10 (fixtures 1-4, 7, 8 at router level); seven
+mutation negative controls each caught (wave2a-router-negative-controls.log).
+
+Next action: companion-level fixtures (status fields, Wave 1 authority chain in
+local-first through the simulator, readback regeneration routed to cloud),
+contract-check script and its acceptance (section 6), tracked items
+(question digest at release, lease-fenced turn), then implementation review
+and gates. External: OpenAI project access, the user's Mac service,
+Xcode/CarPlay entitlement and devices.

@@ -9,7 +9,7 @@ const { createTestTls } = require('./test_tls');
 const { Transport } = require('../../server/speech/transport');
 const { loadProfiles } = require('../../server/speech/profiles');
 
-const NAMES = ['example.test', 'redirect.test'];
+const NAMES = ['example.test', 'redirect.test', 'mac.test'];
 let shared = null; let users = 0;
 
 // One test CA per test file; released when the last user's test ends.
@@ -41,4 +41,4 @@ async function fakeCloud(t, handler, { name = 'example.test' } = {}) {
     profiles: config => loadProfiles({}, config, { openaiOrigin: origin }) };
 }
 
-module.exports = { fakeCloud };
+module.exports = { fakeCloud, tlsFor, NAMES };
