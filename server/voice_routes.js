@@ -59,9 +59,19 @@ async function body(req) {
   finally { clearTimeout(timeout); }
 }
 
-function createVoiceRoutes({ auth, chat, env = process.env, service, config = readVoiceConfig(env) }) {
-  if (config.enabled && !auth) throw new VoiceError('voice_authentication_required', 503);
-  const companion = config.enabled ? service || new VoiceCompanion({ config, chat, env }) : null;
+// Runs during web host startup. An invalid voice configuration disables voice
+// with its stable reason (shown to authenticated users and logged once); it
+// never stops the host or its other features.
+function createVoiceRoutes({ auth, chat, env = process.env, service, config, log = line => console.warn(line) }) {
+  let companion = null; let setupError = null;
+  try {
+    config = config || readVoiceConfig(env);
+    if (config.enabled && !auth) throw new VoiceError('voice_authentication_required', 503);
+    companion = config.enabled ? service || new VoiceCompanion({ config, chat, env }) : null;
+  } catch (error) {
+    setupError = error instanceof VoiceError ? error.code : 'voice_startup_failed';
+    log('[voice] disabled: ' + setupError);
+  }
   const controlInflight = new Map();
   const control = (owner, id, operation, request) => {
     if (!/^[0-9a-f-]{36}$/.test(request.request_id || '') || Object.keys(request).join() !== 'request_id') throw new VoiceError('voice_request_id_required');
@@ -78,7 +88,7 @@ function createVoiceRoutes({ auth, chat, env = process.env, service, config = re
     controlInflight.set(key, task); return task;
   };
   return {
-    companion,
+    companion, setupError,
     onDaemonFrame: frame => {
       if (!companion || companion.closed) return;
       try { companion.onDaemonFrame(frame); }
@@ -90,7 +100,12 @@ function createVoiceRoutes({ auth, chat, env = process.env, service, config = re
     },
     close: () => companion?.close(),
     async handle(req, res) {
-      if (!companion) { json(res, 404, { error: 'voice_disabled' }); return; }
+      if (!companion) {
+        let authed = false;
+        try { authed = !!setupError && !!auth && auth.isAuthed(req); } catch { authed = false; }
+        if (authed) json(res, 503, { error: setupError }); else json(res, 404, { error: 'voice_disabled' });
+        return;
+      }
       try {
         const owner = authorize(req, auth, config);
         const pathname = req.url;

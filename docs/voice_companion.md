@@ -173,7 +173,10 @@ reasoning variables and key stay as they are.
 - `ca_file` (optional) trusts a private CA for that profile only.
 - Requests never follow redirects and never use a system proxy.
 - Unknown keys or any invalid value stop voice from starting with a
-  `voice_speech_*` reason.
+  `voice_speech_*` reason. Any voice configuration error turns only voice
+  off: the rest of the web host keeps running, the reason is logged once
+  (`[voice] disabled: <reason>`) and voice requests from a signed-in user
+  return it with status 503.
 
 **Qualifying the service.** A local profile is used only with a valid
 qualification receipt for exactly that origin, address set, model and revision.
