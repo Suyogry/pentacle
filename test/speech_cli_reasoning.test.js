@@ -16,6 +16,7 @@ const config = (provider, cli, extra = {}) => ({ reasoningProvider: provider, re
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const until = async (check, ms = 4000) => { const end = Date.now() + ms; while (!check()) { if (Date.now() > end) return false; await new Promise(r => setTimeout(r, 20)); } return true; };
 const failure = async promise => { try { await promise; } catch (error) { return error; } assert.fail('expected a failure'); };
+const TRUST = { stopAt: fs.realpathSync(os.tmpdir()) };
 const SECRET_ENV = { PENTACLE_VOICE_OPENAI_KEY_FILE: '/x', OPENAI_API_KEY: 'sk-secret', ANTHROPIC_API_KEY: 'a-secret', PENTACLE_TOKEN: 't' };
 
 for (const provider of ['claude', 'codex']) {
@@ -196,17 +197,14 @@ test('CLI trust: ownership and permissions, identity hash and package version', 
   fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ version: '9.9.9' }));
   const bin = path.join(pkg, 'bin', 'cli'); fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
   const link = path.join(dir, 'link'); fs.symlinkSync(bin, link);
-  const trusted = cliTrusted(link);
-  // The scratch area may itself sit under a group-writable directory on some
-  // hosts; then refusal is the correct answer and the rest is skipped.
-  if (!trusted) { t.diagnostic('temp parent is group/world-writable here'); return; }
+  const trusted = cliTrusted(link, TRUST);
   assert.equal(trusted.real, fs.realpathSync(bin));
-  const id = cliIdentity(link);
+  const id = cliIdentity(link, TRUST);
   assert.equal(id.package_version, '9.9.9'); assert.match(id.sha256, /^[0-9a-f]{64}$/);
-  fs.chmodSync(bin, 0o775); assert.equal(cliTrusted(link), null, 'group-writable binary refused');
-  fs.chmodSync(bin, 0o755); fs.chmodSync(path.join(pkg, 'bin'), 0o777); assert.equal(cliTrusted(link), null, 'world-writable parent refused');
-  fs.chmodSync(path.join(pkg, 'bin'), 0o755); fs.chmodSync(bin, 0o644); assert.equal(cliTrusted(link), null, 'not executable');
-  assert.equal(cliTrusted(path.join(dir, 'missing')), null);
+  fs.chmodSync(bin, 0o775); assert.equal(cliTrusted(link, TRUST), null, 'group-writable binary refused');
+  fs.chmodSync(bin, 0o755); fs.chmodSync(path.join(pkg, 'bin'), 0o777); assert.equal(cliTrusted(link, TRUST), null, 'world-writable parent refused');
+  fs.chmodSync(path.join(pkg, 'bin'), 0o755); fs.chmodSync(bin, 0o644); assert.equal(cliTrusted(link, TRUST), null, 'not executable');
+  assert.equal(cliTrusted(path.join(dir, 'missing'), TRUST), null);
 });
 
 test('CLI trust: group write is allowed only for the user\'s own private group', t => {
@@ -228,8 +226,10 @@ test('CLI trust: group write is allowed only for the user\'s own private group',
   const bin = path.join(dir, 'tree', 'bin'); fs.mkdirSync(bin, { recursive: true });
   fs.chmodSync(dir, 0o700); fs.chmodSync(path.join(dir, 'tree'), 0o775); fs.chmodSync(bin, 0o755);
   const cli = path.join(bin, 'cli'); fs.writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 });
-  assert.equal(cliTrusted(cli, files('me:x:' + gid + ':')).real, fs.realpathSync(cli));
-  assert.equal(cliTrusted(cli, files('me:x:' + gid + ':me,other')), null, 'shared group refused');
+  // Directories may inherit the temp root's group; the rule is about the user's own group.
+  for (const p of [path.join(dir, 'tree'), bin, cli]) fs.chownSync(p, uid, gid);
+  assert.equal(cliTrusted(cli, Object.assign({}, TRUST, files('me:x:' + gid + ':'))).real, fs.realpathSync(cli));
+  assert.equal(cliTrusted(cli, Object.assign({}, TRUST, files('me:x:' + gid + ':me,other'))), null, 'shared group refused');
   fs.chmodSync(path.join(dir, 'tree'), 0o777);
-  assert.equal(cliTrusted(cli, files('me:x:' + gid + ':')), null, 'world-writable always refused');
+  assert.equal(cliTrusted(cli, Object.assign({}, TRUST, files('me:x:' + gid + ':'))), null, 'world-writable always refused');
 });

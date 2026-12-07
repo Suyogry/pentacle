@@ -303,7 +303,9 @@ function privateGroup(gid, { groupFile = '/etc/group', passwdFile = '/etc/passwd
   } catch { return false; }
 }
 
-// Synchronous and cheap: no CLI invocation.
+// Synchronous and cheap: no CLI invocation. `options.stopAt` is a test seam
+// reachable only through this module API (never configuration): the parent
+// walk stops below that directory, so fixtures in a shared temp root work.
 function cliTrusted(file, options = {}) {
   let real;
   try { real = fs.realpathSync(file); } catch { return null; }
@@ -317,7 +319,7 @@ function cliTrusted(file, options = {}) {
     const stat = fs.statSync(real);
     if (!stat.isFile() || !ok(stat) || writable(stat)) return null;
     fs.accessSync(real, fs.constants.X_OK);
-    for (let dir = path.dirname(real); ; dir = path.dirname(dir)) {
+    for (let dir = path.dirname(real); dir !== options.stopAt; dir = path.dirname(dir)) {
       const d = fs.statSync(dir);
       // Sticky world-writable roots such as /tmp are refused too.
       if (!ok(d) || writable(d)) return null;
@@ -328,10 +330,13 @@ function cliTrusted(file, options = {}) {
 }
 
 // Full identity (hashes the binary): at host start and in the live check.
-function cliIdentity(file) {
-  const trusted = cliTrusted(file);
+function cliIdentity(file, options = {}) {
+  const trusted = cliTrusted(file, options);
   if (!trusted) return null;
-  const sha256 = crypto.createHash('sha256').update(fs.readFileSync(trusted.real)).digest('hex');
+  const hash = crypto.createHash('sha256'), chunk = Buffer.alloc(1024 * 1024), fd = fs.openSync(trusted.real, 'r');
+  try { let n; while ((n = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) hash.update(chunk.subarray(0, n)); }
+  finally { fs.closeSync(fd); }
+  const sha256 = hash.digest('hex');
   let packageFile = null, version = null;
   for (let dir = path.dirname(trusted.real); dir !== path.dirname(dir); dir = path.dirname(dir)) {
     const candidate = path.join(dir, 'package.json');

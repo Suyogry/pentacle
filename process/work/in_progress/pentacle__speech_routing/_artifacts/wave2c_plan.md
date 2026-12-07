@@ -473,6 +473,30 @@ file hash and package version; `items_digest` canonical form defined.
 Plan review: ACCEPT WITH ADVISORIES on revision 4 (review-wave2c-plan.md);
 F1-F3 applied, and the Codex list corrected from the live run.
 
+Implementation deltas (implementation review of 9497001e..40a452aa, REJECT on
+B1 then repaired):
+- Section 1, CLI trust: group write is accepted only on entries the host user
+  owns whose group is the user's private group (the user's primary group, no
+  other listed members, no other account with it as primary group, read from
+  /etc/passwd and /etc/group; NSS and gshadow memberships are not consulted).
+  World write is always refused. Found by the live check on a umask 002 host.
+  The binary is hashed in 1 MiB chunks.
+- Section 2, Codex list: `code_mode_host` and `include_apply_patch_tool` are
+  not used (each produces an `error` item on codex-cli 0.172.0). File writes
+  are blocked by the read-only sandbox, which emits no item event for a
+  refused write. A top-level Codex `error` event (for example a reconnect
+  notice) fails the round; watch for it in smoke runs.
+- Section 4, receipt: the accuracy block is written into the profile's
+  receipt in place (the prior bytes kept as `<receipt>.contract`), not to a
+  copy. Before any scoring the receipt must be this profile's passing STT
+  contract receipt (model, revision, origin, addresses, protocol) with
+  `accuracy: null`. One run at a time (exclusive lock beside the log). At the
+  end check only an identity mismatch voids the attempt; an unreachable or
+  not-ready service is a harness interruption resumed with `--resume`. The
+  contract check refuses to overwrite a receipt that carries accuracy.
+- Under `local-first` local STT cannot currently qualify: no tool records a
+  cloud baseline (needs the OpenAI phase).
+
 ## 10. Out of scope
 
 OpenAI models (later, unchanged code path), Wave 3 wording rules (the CLI

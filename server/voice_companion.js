@@ -23,7 +23,7 @@ const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id:
 const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 
 class VoiceCompanion {
-  constructor({ config, chat, store, media, speech, responses, loaded, transport, env = process.env, now = Date.now }) {
+  constructor({ config, chat, store, media, speech, responses, loaded, transport, env = process.env, now = Date.now, cliTrust = {} }) {
     this.config = config; this.chat = chat; this.now = now;
     this.store = store || new VoiceStore(config.stateDir);
     this.media = media || new MediaWorker(config);
@@ -48,9 +48,9 @@ class VoiceCompanion {
     // live check wrote after a passing canary run.
     this.cliStart = null; this.cliReason = null;
     if (cli) {
-      this.cliStart = cliTrusted(config.reasoningCli);
+      this.cliTrust = cliTrust; this.cliStart = cliTrusted(config.reasoningCli, cliTrust);
       let identity = null, record = null;
-      try { identity = this.cliStart && cliIdentity(config.reasoningCli); } catch { identity = null; }
+      try { identity = this.cliStart && cliIdentity(config.reasoningCli, cliTrust); } catch { identity = null; }
       try { record = JSON.parse(fs.readFileSync(path.join(config.stateDir, IDENTITY_FILE), 'utf8')); } catch { record = null; }
       this.cliReason = !identity ? 'voice_reasoning_cli_unavailable'
         : !record || record.provider !== config.reasoningProvider || record.realpath !== identity.realpath
@@ -94,7 +94,7 @@ class VoiceCompanion {
   cliStatus() {
     if (!this.cli) return null;
     if (this.cliReason) return this.cliReason;
-    const now = cliTrusted(this.config.reasoningCli);
+    const now = cliTrusted(this.config.reasoningCli, this.cliTrust);
     if (!now) return 'voice_reasoning_cli_unavailable';
     const s = this.cliStart;
     return now.real !== s.real || now.ino !== s.ino || now.size !== s.size || now.mtimeMs !== s.mtimeMs ? 'voice_reasoning_cli_changed' : null;

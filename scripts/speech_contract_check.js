@@ -290,6 +290,13 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   try { result = await runContractCheck({ loaded, profileId: options.profile }); }
   catch (error) { console.error(error.code || error.message); return 2; }
   if (!result.pass) { console.log('Contract check failed; no receipt written.'); return 1; }
+  // An accuracy result is bound to attempt 1 and cannot be re-earned: never
+  // overwrite a receipt that carries one.
+  try {
+    if (JSON.parse(fs.readFileSync(receiptOut, 'utf8')).accuracy != null) {
+      console.error('The existing receipt carries an accuracy result; write the new receipt to another path.'); return 2;
+    }
+  } catch { /* absent or unreadable: nothing to keep */ }
   writeReceipt(receiptOut, result.receipt);
   console.log('Contract check passed; receipt written to ' + receiptOut + ' (accuracy: null).');
   return 0;

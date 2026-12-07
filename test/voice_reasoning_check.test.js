@@ -17,7 +17,7 @@ function setup(t, sequence) {
   const env = { PATH: process.env.PATH, HOME: home, PENTACLE_VOICE_ENABLED: '1', PENTACLE_VOICE_ORIGIN: 'http://127.0.0.1:7795',
     PENTACLE_VOICE_ASSISTANT_STREAM: 'a:assistant', PENTACLE_VOICE_STATE_DIR: state, PENTACLE_VOICE_REASONING_PROVIDER: 'claude',
     PENTACLE_VOICE_REASONING_CLI: cli.path, PENTACLE_VOICE_REASONING_MODEL: 'haiku' };
-  return { home, state, cli, env, run: () => check({ env, home, log: () => {} }) };
+  return { home, state, cli, env, run: () => check({ env, home, log: () => {}, trust: { stopAt: fs.realpathSync(os.tmpdir()) } }) };
 }
 const VERSION = { events: [{ v: '2.1.337 (fake)' }] };
 const good = [VERSION, { events: claude.ok(STRUCT()) }, { events: claude.ok(STRUCT({ action: 'tool', tool: 'pentacle_status' })) },

@@ -19,6 +19,24 @@ const INTENTS = new Set(['reply', 'none', 'pentacle_request', 'pentacle_follow_u
   'pentacle_present_decision', 'pentacle_answer_decision', 'pentacle_end_conversation']);
 const HARNESS_KINDS = new Set(['transport', 'unavailable', 'busy', 'auth', 'quota']);
 const MAX_RESUMES = 3;
+// Health outcomes that mean the service is not the qualified model/revision.
+const IDENTITY = new Set(['voice_speech_health_mismatch', 'voice_speech_health_identity']);
+const healthOf = value => value === true ? { outcome: 'good' } : value && typeof value === 'object' ? value : { outcome: 'transient' };
+const sameSet = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && [...a].sort().join() === [...b].sort().join();
+
+// The profile's receipt must be its own passing STT contract receipt with no
+// accuracy yet: checked before anything is scored.
+function contractReceipt(profile) {
+  let r;
+  try { r = JSON.parse(fs.readFileSync(profile.receiptFile, 'utf8')); } catch { refuse('the profile has no readable qualification receipt; run the contract check first'); }
+  if (!r || r.receipt !== 'pentacle-speech-qualification/1' || r.capability !== 'stt' || r.contract_suite !== 'pass'
+      || r.model !== profile.model || r.revision !== profile.expectedRevision || r.origin !== profile.origin
+      || !sameSet(r.enrolled_addresses, profile.enrolled) || (r.protocol ?? 'openai-http') !== profile.protocol) {
+    refuse('the receipt is not a passing STT contract receipt for this profile (model, revision, origin, addresses, protocol); run the contract check again');
+  }
+  if (r.accuracy !== null) refuse('the receipt already carries an accuracy result');
+  return r;
+}
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 const refuse = message => { throw Object.assign(new Error(message), { refused: true }); };
 
@@ -103,7 +121,16 @@ async function decide(reasoning, text) {
   }
 }
 
-async function runAccuracy({ set, recordings, profile, stt, reasoning, reasoningInfo, health, resume = false, log = console.log }) {
+async function runAccuracy(options) {
+  // One run at a time per receipt: an exclusive lock beside the log.
+  const lock = path.join(path.dirname(options.profile.receiptFile), 'accuracy-attempts.lock');
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); } catch { refuse('another accuracy run holds ' + lock + ' (remove it only if no run is active)'); }
+  try { return await scoreRun(options); } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
+}
+
+async function scoreRun({ set, recordings, profile, stt, reasoning, reasoningInfo, health, resume = false, log = console.log }) {
+  contractReceipt(profile);
   const logFile = path.join(path.dirname(profile.receiptFile), 'accuracy-attempts.jsonl');
   const attempts = new AttemptLog(logFile);
   const key = sha(JSON.stringify([set.set_version, set.items_digest, profile.model, profile.expectedRevision]));
@@ -123,7 +150,11 @@ async function runAccuracy({ set, recordings, profile, stt, reasoning, reasoning
   if (!open && resume) refuse('no open attempt to resume');
   if (open && open.recordings_digest !== recordings.digest) refuse('the recordings changed during an open attempt');
 
-  if (!(await health())) refuse('the STT service is not ready at the expected revision; nothing was scored');
+  const before = healthOf(await health());
+  if (before.outcome !== 'good') {
+    refuse(IDENTITY.has(before.reason) ? 'the STT service is not the qualified model/revision; nothing was scored'
+      : 'the STT service is not ready (' + (before.reason || before.outcome) + '); nothing was scored');
+  }
 
   let attempt = open;
   if (!attempt) {
@@ -171,9 +202,15 @@ async function runAccuracy({ set, recordings, profile, stt, reasoning, reasoning
     log((line.intent_ok && line.critical_ok !== false && !line.false_dispatch ? 'ok   ' : 'MISS ') + item.id + ' -> ' + outcome);
   }
 
-  if (!(await health())) {
-    attempts.append({ type: 'sealed', attempt_id: attempt.attempt_id, outcome: 'voided', reason: 'revision changed during the run' });
-    refuse('the STT revision changed during the run; attempt ' + attempt.attempt + ' voided');
+  // End check: only a real identity change voids the attempt; an unreachable
+  // or busy service is a harness interruption (resume repeats just this check).
+  const after = healthOf(await health());
+  if (after.outcome !== 'good') {
+    if (IDENTITY.has(after.reason)) {
+      attempts.append({ type: 'sealed', attempt_id: attempt.attempt_id, outcome: 'voided', reason: after.reason });
+      refuse('the STT model/revision changed during the run; attempt ' + attempt.attempt + ' voided');
+    }
+    return interrupted(attempts, attempt, resumes, 'end-check', 'health ' + (after.reason || after.outcome), log);
   }
   const items = attempts.lines.filter(l => l.type === 'item' && l.attempt_id === attempt.attempt_id);
   const byId = new Map(set.items.map(i => [i.id, i]));
@@ -241,7 +278,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   const { Transport } = require('../server/speech/transport');
   const { OpenAISpeech } = require('../server/speech/openai');
   const { RealtimeSpeech } = require('../server/speech/realtime');
-  const { classifyResponse } = require('../server/speech/readiness');
+  const { classifyResponse, classifyError } = require('../server/speech/readiness');
   const { credentialFor } = require('../server/speech/profiles');
   const { CliReasoning } = require('../server/speech/cli_reasoning');
   try {
@@ -258,8 +295,8 @@ async function main(argv = process.argv.slice(2), env = process.env) {
       try {
         const response = await transport.request(profile, profile.origin + '/health/ready/stt',
           { method: 'GET', headers: { Authorization: 'Bearer ' + credentialFor(profile, loaded) } });
-        return (await classifyResponse(response, profile)).outcome === 'good';
-      } catch { return false; }
+        return await classifyResponse(response, profile);
+      } catch (error) { return classifyError(error); }
     };
     const cliVersion = require('node:child_process').spawnSync(config.reasoningCli, ['--version'], { encoding: 'utf8', timeout: 30000,
       env: { HOME: env.HOME, PATH: env.PATH, DISABLE_AUTOUPDATER: '1' } }).stdout.trim().split('\n')[0];
@@ -277,4 +314,4 @@ async function main(argv = process.argv.slice(2), env = process.env) {
 }
 
 if (require.main === module) main().then(code => { process.exitCode = code; });
-module.exports = { runAccuracy, readSet, readWav, readRecordings, AttemptLog, MAX_RESUMES };
+module.exports = { runAccuracy, readSet, readWav, readRecordings, AttemptLog, contractReceipt, MAX_RESUMES };

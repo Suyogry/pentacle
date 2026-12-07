@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { criticalPreserved, normalise, wer } = require('../server/speech/accuracy');
 const { runAccuracy, readSet, readWav, readRecordings, MAX_RESUMES } = require('../scripts/speech_accuracy_run');
+const MISMATCH = { outcome: 'setup', reason: 'voice_speech_health_mismatch' };
 const { encodeWav, createRecorder, prepareOut } = require('../scripts/speech_accuracy_record');
 const { qualified } = require('../server/speech/readiness');
 
@@ -188,9 +189,9 @@ test('scorer: recordings changed mid-attempt, revision change, label edits and p
   const flaky = async pcm => { const item = r.set.items.find(i => r.recordings.pcm.get(i.id).equals(pcm)); if (item.id === 'r05') throw harness('x'); return item.prompt; };
   await r.run({ stt: flaky });
   await assert.rejects(r.run({ resume: true, recordings: { ...r.recordings, digest: 'other' } }), /recordings changed/);
-  // Revision changes during the run: voided, and the next attempt is number 2.
+  // The model/revision changes during the run: voided, and the next attempt is number 2.
   let checks = 0;
-  await assert.rejects(r.run({ resume: true, health: async () => ++checks < 2 }), /voided/);
+  await assert.rejects(r.run({ resume: true, health: async () => ++checks < 2 ? true : MISMATCH }), /voided/);
   assert.equal(r.lines().find(l => l.type === 'sealed').outcome, 'voided');
   await r.run().catch(() => {});
   assert.equal(r.lines().filter(l => l.type === 'started').at(-1).attempt, 2);
@@ -209,4 +210,43 @@ test('scorer: a failing label pre-check opens no attempt', async t => {
   await assert.rejects(r.run(), /pre-check failed/);
   assert.deepEqual(r.lines().map(l => l.type), ['precheck']);
   assert.equal(r.calls.stt, 0, 'no audio scored');
+});
+
+test('scorer: an unreachable service at the end check interrupts (resumable), it never voids a good attempt', async t => {
+  let end = { outcome: 'transient' }, calls = 0;
+  const r = rig(t);
+  const health = async () => (++calls === 1 ? true : end);
+  const first = await r.run({ health });
+  assert.equal(first.state, 'interrupted', 'Mac asleep at the end: harness, not product');
+  assert.equal(r.lines().filter(l => l.type === 'sealed').length, 0);
+  end = true; calls = 0;
+  const resumed = await r.run({ resume: true, health });
+  assert.equal(resumed.state, 'passed'); assert.equal(resumed.attempt, 1);
+  assert.equal(r.lines().filter(l => l.type === 'item').length, 46, 'no item rescored');
+  // A not-ready start refuses without opening anything.
+  const n = rig(t);
+  await assert.rejects(n.run({ health: async () => ({ outcome: 'not_ready', reason: 'model_loading' }) }), /not ready \(model_loading\)/);
+  await assert.rejects(n.run({ health: async () => MISMATCH }), /not the qualified model/);
+  assert.equal(n.lines().length, 0);
+});
+
+test('scorer: the receipt must be this profile\'s passing STT contract receipt before anything is scored', async t => {
+  for (const change of [{ revision: 'stale-rev' }, { model: 'other' }, { origin: 'https://other.test' }, { enrolled_addresses: ['10.0.0.1'] },
+    { protocol: 'openai-realtime-ws' }, { contract_suite: 'fail' }, { capability: 'tts' }, { accuracy: { attempt: 1 } }]) {
+    const r = rig(t);
+    fs.writeFileSync(r.profile.receiptFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(r.profile.receiptFile, 'utf8')), ...change }), { mode: 0o600 });
+    await assert.rejects(r.run(), /contract receipt|already carries/, JSON.stringify(change));
+    assert.equal(r.calls.reasoning.length + r.calls.stt, 0, 'nothing scored');
+    assert.equal(r.lines().length, 0);
+  }
+});
+
+test('scorer: a second concurrent run is refused by the lock, which is released afterwards', async t => {
+  const r = rig(t);
+  const lock = path.join(r.dir, 'accuracy-attempts.lock');
+  fs.writeFileSync(lock, '', { mode: 0o600 });
+  await assert.rejects(r.run(), /another accuracy run/);
+  fs.rmSync(lock);
+  assert.equal((await r.run()).state, 'passed');
+  assert.equal(fs.existsSync(lock), false);
 });

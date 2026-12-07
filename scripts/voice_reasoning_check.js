@@ -61,11 +61,11 @@ function findMarker(dirs, marker, since, budget = 256 * 1024 * 1024) {
   return hits;
 }
 
-async function check({ env = process.env, log = console.log, home = os.homedir() } = {}) {
+async function check({ env = process.env, log = console.log, home = os.homedir(), trust = {} } = {}) {
   const config = readVoiceConfig(env);
   if (!config.enabled || !['claude', 'codex'].includes(config.reasoningProvider)) throw new Error('voice is not configured for a CLI provider');
   if (!config.reasoningModel) throw new Error('PENTACLE_VOICE_REASONING_MODEL is required');
-  const identity = cliIdentity(config.reasoningCli);
+  const identity = cliIdentity(config.reasoningCli, trust);
   if (!identity) throw new Error('the CLI is missing, not executable, or not safely owned');
   const provider = config.reasoningProvider;
   const childEnv = { HOME: home, PATH: env.PATH || '/usr/bin:/bin', DISABLE_AUTOUPDATER: '1' };

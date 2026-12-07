@@ -298,7 +298,10 @@ scoring, and **only the first attempt** for a set and STT model revision can
 qualify: if it fails, local STT stays unused until the model revision changes
 or a new set with new sentences is recorded. If the Mac sleeps, the
 connection drops or the CLI is busy, the run stops without counting those
-items; continue the same attempt with `--resume` (up to 3 times).
+items; continue the same attempt with `--resume` (up to 3 times). Only one run
+may be active at a time. The contract check refuses to overwrite a receipt that
+already carries an accuracy result. Under `stt: local-first` local STT cannot
+qualify yet, because no tool records the cloud baseline.
 
 **Routing.** The web host checks `GET /health/ready/<stt|tts>` every 5 seconds
 (1 second deadline, no inference). Local is used only while its last check is

@@ -19,6 +19,8 @@ const { speechSimulator } = require('./support/speech_simulator');
 const { Transport } = require('../server/speech/transport');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Fake CLIs live in a shared temp root whose parents the test does not own.
+const CLI_TRUST = { stopAt: fs.realpathSync(os.tmpdir()) };
 async function until(predicate, message = 'condition', ms = 4000) {
   const stop = Date.now() + ms;
   while (!predicate()) { if (Date.now() > stop) assert.fail('timed out waiting for ' + message); await sleep(5); }
@@ -130,7 +132,7 @@ function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { st
     fs.rmSync(keyFile);
     if (reasoning.verified !== false) {
       const { cliIdentity, IDENTITY_FILE } = require('../server/speech/cli_reasoning');
-      fs.writeFileSync(path.join(directory, IDENTITY_FILE), JSON.stringify({ provider: reasoning.provider, ...cliIdentity(reasoning.cli) }), { mode: 0o600 });
+      fs.writeFileSync(path.join(directory, IDENTITY_FILE), JSON.stringify({ provider: reasoning.provider, ...cliIdentity(reasoning.cli, CLI_TRUST) }), { mode: 0o600 });
     }
   }
   const messages = [], commands = [];
@@ -165,7 +167,7 @@ function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { st
     });
     loaded = { ...loaded, source: 'file', policy, profiles: [...profiles, ...loaded.profiles] };
   }
-  const service = new VoiceCompanion({ config, chat, store, media, loaded, transport: api.transport });
+  const service = new VoiceCompanion({ config, chat, store, media, loaded, transport: api.transport, cliTrust: CLI_TRUST });
   t.after(async () => { await service.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   // Sessions start only after the cloud host check passes (packet section 1).
   const cloudChecked = service.cloudCheck.settled;
@@ -938,7 +940,7 @@ test('Mac-only: CLI identity — unverified until the check, changed after an up
   const other = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'codex', cli: codexCli.path } });
   fs.writeFileSync(path.join(other.config.stateDir, 'reasoning-cli.json'), JSON.stringify({ provider: 'claude', realpath: 'x', sha256: 'y' }));
   assert.equal(new VoiceCompanion({ config: other.config, chat: other.chat, store: new VoiceStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'))),
-    media: other.media, loaded: other.service.loaded, transport: api.transport }).cliReason, 'voice_reasoning_cli_unverified');
+    media: other.media, loaded: other.service.loaded, transport: api.transport, cliTrust: CLI_TRUST }).cliReason, 'voice_reasoning_cli_unverified');
 });
 
 test('Mac-only: the OpenAI key stays required when a speech profile uses it, and OpenAI instructions are unchanged', async t => {

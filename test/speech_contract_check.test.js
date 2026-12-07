@@ -149,6 +149,12 @@ test('the CLI uses only the production loader and transport and writes a private
   assert.equal(fs.statSync(receipt).mode & 0o777, 0o600);
   const written = JSON.parse(fs.readFileSync(receipt, 'utf8'));
   assert.equal(written.contract_suite, 'pass'); assert.equal(written.accuracy, null); assert.equal(written.revision, 'rev-1');
+  // A receipt carrying an accuracy result (attempt 1 only) is never overwritten.
+  const qualifiedBytes = JSON.stringify({ ...written, accuracy: { attempt: 1, intent_rate: 1 } });
+  fs.writeFileSync(receipt, qualifiedBytes, { mode: 0o600 });
+  const kept = await cli(['--profiles', profiles, '--profile', 'mac-stt', '--receipt-out', receipt], env);
+  assert.equal(kept.code, 2); assert.match(kept.stderr, /carries an accuracy result/);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), qualifiedBytes, 'accuracy preserved');
   // A failing service writes no receipt.
   sim.health.tts = { kind: 'revision' };
   const failed = await cli(['--profiles', profiles, '--profile', 'mac-tts', '--receipt-out', path.join(dir, 'tts.receipt.json')], env);
