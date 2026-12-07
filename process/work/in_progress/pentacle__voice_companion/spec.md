@@ -5,7 +5,7 @@ type: spec
 status: in_progress
 canonical: false
 created_at: '2026-12-01'
-updated_at: '2026-12-03'
+updated_at: '2026-12-06'
 source_path: work/in_progress/pentacle__voice_companion/spec.md
 machine: local
 owner: maintainer
@@ -139,16 +139,14 @@ also passed. Mobile full suite retained its one inherited Ruby2.6 fixture failur
 reproduced on pristine upstream; native Xcode/device proof remains unavailable.
 No parent push, merge or runtime activation is claimed.
 
-The user selected VibeVoice-Realtime-0.5B local synthesis with optional1.5B and
-portable machine configuration. The reviewed next wave is tracked in
-spec_pentacle__vibevoice_speech: default-off home media worker, Node primary
-Realtime WebSocket in text mode, local speech and independently verified question
-readbacks, without changing command authority. New candidate gates/review remain
-required. Actual short synthetic MPS inference succeeded; it is not live speech
-or CarPlay qualification. Original acceptance remains active.
+The VibeVoice wave (spec_pentacle__vibevoice_speech) is deprecated after the
+user chose local-first STT/TTS on a user-owned Mac service with cloud fallback.
+Successor: spec_pentacle__speech_routing, which separates media, speech and
+reasoning; its Wave 0/1 cloud reference chain is implemented in source on
+feat/voice-companion (rollback b138e12b) and awaits candidate gates and review.
+Original acceptance remains active.
 
 Live API credentials/access, full Xcode/CarPlay SDK, entitlement/signing/device,
 locked-phone route/interruption and noisy-car accuracy/latency remain outstanding.
-Quail was researched but is not installed or enabled. Current next action: finish
-local synthesis candidate validation and source review, then source publication
-with exact readbacks. Raw/private receipts remain outside the public checkout.
+Quail was researched but is not installed or enabled. Current next action: follow the
+speech_routing checkpoint. Raw/private receipts remain outside the public checkout.

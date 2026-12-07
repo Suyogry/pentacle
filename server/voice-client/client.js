@@ -21,8 +21,11 @@
     voice_origin_refused: 'Open Voice using the server’s configured address. Its private origin and Host must match.',
     session_limit: 'Another voice session is active. End it before starting a new one.',
     provider_unavailable: 'The speech provider is unavailable. Check the project’s model access, credits, and connection.',
-    voice_speech_unavailable: 'Local speech is not ready. Start the configured speech worker and check its model readiness.',
-    voice_speech_token_required: 'Configure the same private speech-worker credential on Pentacle’s server and its local speech worker.',
+    voice_media_unavailable: 'The voice media service is not running. Start Pentacle’s media worker on the home server.',
+    voice_media_token_required: 'Configure the same private media-worker credential on Pentacle’s server and its media worker.',
+    voice_reasoning_model_required: 'Choose the conversation model in the home server’s private voice configuration.',
+    voice_cloud_stt_model_required: 'Choose the speech-to-text model in the home server’s private voice configuration.',
+    voice_cloud_tts_required: 'Choose the text-to-speech model and voice in the home server’s private voice configuration.',
     unsupported: 'This browser cannot use live voice. Open this page in an updated browser over HTTPS or localhost.',
     microphone_denied: 'Microphone access was denied. Allow it in your browser’s site settings, then select Start conversation.',
     microphone_missing: 'No microphone is available. Connect one, then select Start conversation.',
@@ -112,7 +115,8 @@
         ready = value.protocol === 1 && value.enabled === true && value.ready === true;
         reason = ready ? '' : boundedText(value.reason, 100) || 'disabled';
         phase = ready ? 'ready' : 'setup'; error = ready ? '' : REASONS[reason] || 'Voice is not ready. Check the home server’s voice configuration and assistant connection.';
-        if (ready && value.speech?.performance_warning === true) notice = 'Local speech is ready, but this machine may need extra time to speak its replies.';
+        // Information, not an extra approval: disclosed before output starts.
+        if (ready && value.speaking?.ai_generated === true) notice = 'Replies use an AI-generated voice. Your speech and replies are processed by the configured cloud provider.';
       } catch (caught) {
         if (destroyed || epoch !== currentEpoch || active) return state();
         phase = 'error'; ready = false; reason = caught.code; error = caught.message;

@@ -1,4 +1,7 @@
 'use strict';
+// Wave 1 authority chain: actual VoiceCompanion controller + VoicePipeline +
+// real OpenAI STT/TTS/Responses adapters against a loopback fake OpenAI API.
+// The media worker is replaced by a link with the worker's playback semantics.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -11,16 +14,105 @@ const { VoiceStore } = require('../server/voice_store');
 const { createVoiceRoutes } = require('../server/voice_routes');
 const { createAuth } = require('../server');
 const { readVoiceConfig } = require('../server/voice_config');
-const { RealtimeProvider } = require('../server/voice_realtime');
-const tick = () => new Promise(resolve => setImmediate(resolve));
+const { OpenAISpeech, OpenAIResponses } = require('../server/speech/openai');
 
-function fixture(t, overrides = {}) {
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function until(predicate, message = 'condition', ms = 4000) {
+  const stop = Date.now() + ms;
+  while (!predicate()) { if (Date.now() > stop) assert.fail('timed out waiting for ' + message); await sleep(5); }
+}
+const sse = events => events.map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join('');
+const fnCall = (name = 'pentacle_request', args = {}, callId = 'call_' + crypto.randomUUID()) =>
+  ({ type: 'function_call', id: 'fc_' + crypto.randomUUID(), call_id: callId, name, arguments: JSON.stringify(args) });
+const message = text => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+
+// Loopback fake of the OpenAI API. Utterance audio is filled with a phrase
+// index byte; generated speech is filled with 100 + its TTS request index,
+// so verification STT can recognize exactly what was synthesized.
+async function fakeOpenAI(t) {
+  const api = { phrases: [null], stt: [], tts: [], responses: [], script: [], sttPlan: {}, ttsPlan: [], verify: null };
+  const server = http.createServer(async (req, res) => {
+    const chunks = []; for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks);
+    try {
+      if (req.url === '/v1/audio/transcriptions') {
+        const riff = body.indexOf('RIFF'); const marker = body[riff + 44];
+        api.stt.push({ marker, bytes: body.readUInt32LE(riff + 40) });
+        let text = marker >= 100 ? (api.verify ? api.verify(api.tts[marker - 100]) : api.tts[marker - 100]) : api.phrases[marker];
+        const plan = api.sttPlan[text];
+        if (plan?.delay) await sleep(plan.delay);
+        if (plan?.status) { res.writeHead(plan.status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { code: plan.code } })); return; }
+        if (plan?.text !== undefined) text = plan.text;
+        res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ text }));
+      } else if (req.url === '/v1/audio/speech') {
+        const input = JSON.parse(body); const index = api.tts.length; api.tts.push(input.input);
+        const plan = api.ttsPlan.shift() || {};
+        if (plan.status) { res.writeHead(plan.status); res.end('{}'); return; }
+        res.writeHead(200, { 'content-type': 'audio/pcm' });
+        for (let i = 0; i < (plan.chunks || 2); i++) {
+          if (plan.slow) await sleep(plan.slow);
+          if (res.destroyed) return;
+          res.write(Buffer.alloc(4800, 100 + index));
+        }
+        res.end();
+      } else if (req.url === '/v1/responses') {
+        const request = JSON.parse(body); api.responses.push(request);
+        const step = api.script.shift();
+        if (!step) { res.writeHead(500); res.end(); return; }
+        if (step.delay) await sleep(step.delay);
+        if (step.status) { res.writeHead(step.status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { code: step.code } })); return; }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const id = 'resp_' + crypto.randomUUID();
+        if (step.failed) { res.end(sse([{ type: 'response.created', response: { id } }, { type: 'response.failed', response: { id } }])); return; }
+        if (step.truncated) { res.end(sse([{ type: 'response.created', response: { id } }])); return; }
+        res.end(sse([{ type: 'response.created', response: { id } },
+          { type: 'response.completed', response: { id, status: 'completed', output: step.output } }]));
+      } else { res.writeHead(404); res.end(); }
+    } catch { res.destroy(); }
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
+  api.origin = 'http://127.0.0.1:' + server.address().port;
+  return api;
+}
+
+function fakeMedia() {
+  const media = { links: [], hangups: [], readiness: () => ({ ready: true }), dispose() {},
+    hangup: async id => { media.hangups.push(id); },
+    open: async ({ onCreated, onEvent, onLost }) => {
+      const callId = 'local_' + crypto.randomUUID(); onCreated(callId);
+      let generation = 0;
+      const segments = new Map();
+      const link = { sdp: 'v=0\r\nfixture-answer', callId, events: [], plays: [], clears: [], closedCount: 0, isClosed: false,
+        closed: () => link.isClosed, event: e => link.events.push(e),
+        clear: g => { generation = g; link.clears.push(g); },
+        async play(segmentId, g, pcm, final, current) {
+          if (link.isClosed || !current() || g !== generation) return false;
+          link.plays.push({ segmentId, generation: g, bytes: pcm.length, final });
+          const s = segments.get(segmentId) || { bytes: 0 }; s.bytes += pcm.length; segments.set(segmentId, s);
+          if (final) setTimeout(() => {
+            if (link.isClosed || g !== generation) return;
+            onEvent({ type: 'playback_started', segment_id: segmentId, generation: g });
+            onEvent({ type: 'playback_finished', segment_id: segmentId, generation: g, frames: Math.ceil(s.bytes / 960) });
+          }, link.playbackDelay || 5);
+          return true;
+        },
+        close: async () => { link.isClosed = true; link.closedCount++; },
+        emit: e => onEvent(e), lost: onLost };
+      media.links.push(link);
+      return link;
+    } };
+  return media;
+}
+
+function fixture(t, { chat: chatOverrides = {}, api } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'));
-  let now = Date.now();
+  const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, 'sk-fixture-' + 'k'.repeat(40), { mode: 0o600 });
   const config = { enabled: true, origin: 'http://127.0.0.1:7795', authority: '127.0.0.1:7795',
-    assistant: 'home:assistant', stateDir: directory, model: 'gpt-realtime-2.1', key: 'fake-provider-key',
-    maxSessionMs: 1800000, idleMs: 300000, transcriptTimeoutMs: 12000, maxActive: 2 };
-  const messages = [], commands = [], providerEvents = [], transports = [];
+    assistant: 'home:assistant', stateDir: directory, keyFile, reasoningModel: 'reason-fixture',
+    cloudSttModel: 'stt-fixture', cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture',
+    maxSessionMs: 1800000, idleMs: 300000, maxActive: 2 };
+  const messages = [], commands = [];
   let questions = [];
   const chat = { connected: true,
     snapshot: () => ({ sessions: [{ stream_id: 'home:assistant', session_kind: 'assistant_composite', status: 'open' }], work_lanes: { lanes: [] } }),
@@ -31,143 +123,373 @@ function fixture(t, overrides = {}) {
       if (payload.type === 'prompt.list') return { questions };
       if (payload.type === 'prompt.status') return { question: questions.find(q => q.question_id === payload.question_id) };
       return { type: 'prompt.answer.ok', ok: true };
-    }, ...overrides.chat };
-  const provider = { hangup: async () => {}, create: async options => {
-    options.onCreated('rtc_fixture_' + transports.length);
-    const transport = { sdp: 'v=0\r\nfixture-answer', sent: [], retired: [], closed: 0,
-      retireResponse(eventId) { this.retired.push(eventId); },
-      send(event) { this.sent.push(event); providerEvents.push(event); }, close: async function () { this.closed++; } };
-    transports.push(transport); transport.emit = event => options.onEvent({ event_id: crypto.randomUUID(), ...event });
-    return transport;
-  }, ...overrides.provider };
-  const store = new VoiceStore(directory, { now: () => now });
-  const service = new VoiceCompanion({ config, chat, store, provider, now: () => now });
+    }, ...chatOverrides };
+  const media = fakeMedia();
+  const store = new VoiceStore(directory);
+  const service = new VoiceCompanion({ config, chat, store, media,
+    speech: new OpenAISpeech(config, { origin: api.origin }), responses: new OpenAIResponses(config, { origin: api.origin }) });
   t.after(async () => { await service.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  return { service, config, store, chat, messages, commands, provider, providerEvents, transports,
-    questions: value => { questions = value; }, advance: n => { now += n; },
-    start: owner => service.create(owner || 'owner', { request_id: crypto.randomUUID(), sdp: 'v=0\r\noffer' }) };
+  const f = { service, config, store, chat, messages, commands, media, api,
+    questions: value => { questions = value; },
+    start: (owner = 'owner', extra = {}) => service.create(owner, { request_id: crypto.randomUUID(), sdp: 'v=0\r\noffer', ...extra }),
+    link: () => media.links.at(-1),
+    runtime: () => [...service.live.values()].at(-1),
+    // One detected utterance: onset, audio, end. Returns its utterance_id.
+    say(text, { stop = true, link = f.link() } = {}) {
+      let index = api.phrases.indexOf(text); if (index < 0) { index = api.phrases.length; api.phrases.push(text); }
+      const id = crypto.randomUUID();
+      link.emit({ type: 'speech_started', utterance_id: id });
+      link.emit({ type: 'utterance_audio', utterance_id: id, audio: Buffer.alloc(9600, index) });
+      if (stop) link.emit({ type: 'speech_stopped', utterance_id: id, reason: 'silence' });
+      return id;
+    },
+    stopped: id => f.link().emit({ type: 'speech_stopped', utterance_id: id, reason: 'silence' }),
+    idle: () => until(() => service.jobs.size === 0, 'pipeline idle') };
+  return f;
 }
-function input(transport, id, text, previous = null, finalFirst = false) {
-  transport.emit({ type: 'input_audio_buffer.speech_started', item_id: id });
-  transport.emit({ type: 'input_audio_buffer.speech_stopped', item_id: id });
-  const committed = { type: 'input_audio_buffer.committed', item_id: id, previous_item_id: previous };
-  const final = { type: 'conversation.item.input_audio_transcription.completed', item_id: id, transcript: text };
-  for (const event of finalFirst ? [final, committed] : [committed, final]) transport.emit(event);
-}
-function response(transport, id, calls = [], status = 'completed') {
-  const pending = transport.sent.filter(e => e.type === 'response.create').at(-1);
-  assert.ok(pending, 'server must create a correlated response first');
-  transport.emit({ type: 'response.created', response: { id, metadata: pending.response.metadata } });
-  transport.emit({ type: 'response.done', response: { id, status, output: calls } });
-}
-const call = (name = 'pentacle_request', args = {}, id = crypto.randomUUID()) => ({ type: 'function_call', name, arguments: JSON.stringify(args), call_id: id });
 
-test('voice is disabled by default and malformed enabled configuration fails closed', () => {
+test('voice is disabled by default; models are explicit and the media worker defaults away from the web host', () => {
   assert.deepEqual(readVoiceConfig({}), { enabled: false });
   assert.throws(() => readVoiceConfig({ PENTACLE_VOICE_ENABLED: '1' }), /voice_origin_required/);
+  const { parseArgs } = require('../server/index');
+  const env = { PENTACLE_VOICE_ENABLED: '1', PENTACLE_VOICE_ORIGIN: 'http://127.0.0.1:7795',
+    PENTACLE_VOICE_ASSISTANT_STREAM: 'fixture:assistant', PENTACLE_VOICE_STATE_DIR: path.join(os.tmpdir(), 'unused') };
+  const config = readVoiceConfig(env);
+  assert.equal(config.mediaURL, 'http://127.0.0.1:7798');
+  assert.notEqual(Number(new URL(config.mediaURL).port), parseArgs([]).port);
+  assert.equal(readVoiceConfig({ ...env, PENTACLE_VOICE_MEDIA_URL: 'http://127.0.0.1:18798' }).mediaURL, 'http://127.0.0.1:18798');
+  for (const value of ['http://localhost:7798', 'http://192.168.1.2', 'http://127.0.0.1/x', 'https://127.0.0.1']) {
+    assert.throws(() => readVoiceConfig({ ...env, PENTACLE_VOICE_MEDIA_URL: value }), /voice_media_url_invalid/);
+  }
+  assert.equal(config.reasoningModel, null); assert.equal(config.cloudTtsVoice, null);
+  assert.throws(() => readVoiceConfig({ ...env, PENTACLE_VOICE_CLOUD_TTS_VOICE: '../x' }), /voice_tts_voice_invalid/);
 });
-test('both commit/final ASR event orders preserve complete speech and dispatch once per turn', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0];
-  input(tr, 'audio1', 'Investigate the build, but do not modify production.', null, true);
-  response(tr, 'response1', [call(), call()]); await tick();
-  assert.equal(f.messages.length, 1);
-  assert.match(f.messages[0].text, /but do not modify production/);
+
+test('missing cloud models leave voice not ready instead of silently choosing one', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  assert.equal(f.service.status().ready, true);
+  for (const key of ['reasoningModel', 'cloudSttModel', 'cloudTtsVoice']) {
+    const saved = f.config[key]; f.config[key] = null;
+    const status = f.service.status(); assert.equal(status.ready, false); assert.match(status.reason, /required/);
+    f.config[key] = saved;
+  }
+  assert.equal(f.service.status().speaking.ai_generated, true);
+  assert.equal(f.service.status().listening.verified, false, 'cloud stays unverified until a real request succeeds');
+});
+
+test('a valid final group reaches the actual controller once, with original call_id and a server-rendered receipt', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const call = fnCall('pentacle_request');
+  api.script.push({ output: [{ type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] }, call] }, { output: [message('Sent.')] });
+  await f.start();
+  f.say('Investigate the build, but do not modify production.');
+  await until(() => f.messages.length === 1, 'dispatch');
+  await f.idle();
+  assert.match(f.messages[0].text, /Investigate the build, but do not modify production\./);
   assert.equal(f.messages[0].streamId, 'home:assistant');
-  assert.equal(f.messages[0].timeoutMs, 15000);
+  assert.equal(api.responses.length, 2);
+  const second = api.responses[1].input;
+  assert.ok(second.some(item => item.type === 'reasoning' && item.encrypted_content === 'opaque'), 'opaque reasoning carried');
+  const output = second.find(item => item.type === 'function_call_output');
+  assert.equal(output.call_id, call.call_id);
+  assert.equal(JSON.parse(output.output).state, 'submitting');
+  for (const request of api.responses) { assert.equal(request.store, false); assert.equal(request.stream, true); assert.equal(request.max_output_tokens, 512); }
+  await until(() => api.tts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech');
+  assert.ok(!api.tts.includes('Sent.'), 'model completion text after an effect is not spoken');
   assert.equal(f.store.list('request')[0].state, 'accepted');
-  assert.ok(f.messages[0].optimisticId);
+  assert.equal(f.link().events.filter(e => e.type === 'conversation.item.input_audio_transcription.completed').length, 1);
 });
-test('partial speech, assistant speech and uncorrelated tool responses have no effects', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0];
-  tr.emit({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'audio1', delta: 'run everything' });
-  tr.emit({ type: 'response.output_audio_transcript.done', transcript: 'run everything' });
-  tr.emit({ type: 'response.created', response: { id: 'forged', metadata: { voice_turn: 'invented' } } });
-  tr.emit({ type: 'response.done', response: { id: 'forged', status: 'completed', output: [call()] } });
-  await tick(); assert.equal(f.messages.length, 0);
+
+test('out-of-order finals keep capture order and dispatch once only after the whole group is final', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.sttPlan['Send the report'] = { delay: 300 };
+  api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
+  await f.start();
+  f.say('Send the report'); await sleep(20); f.say('to the platform team only.');
+  await until(() => f.messages.length === 1, 'dispatch'); await f.idle();
+  assert.match(f.messages[0].text, /Send the report\nto the platform team only\./);
+  assert.equal(api.responses.length, 2);
+  assert.equal(api.responses[0].input[0].content[0].text, 'Send the report\nto the platform team only.');
 });
-test('a correction supersedes an undispatched response and includes earlier pending speech', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0];
-  input(tr, 'audio1', 'Run the production query.');
-  const old = tr.sent.find(e => e.type === 'response.create');
-  tr.emit({ type: 'response.created', response: { id: 'old', metadata: old.response.metadata } });
-  tr.emit({ type: 'input_audio_buffer.speech_started', item_id: 'audio2' });
-  tr.emit({ type: 'response.done', response: { id: 'old', status: 'completed', output: [call()] } });
-  assert.equal(f.messages.length, 0);
-  tr.emit({ type: 'input_audio_buffer.speech_stopped', item_id: 'audio2' });
-  tr.emit({ type: 'input_audio_buffer.committed', item_id: 'audio2', previous_item_id: 'audio1' });
-  tr.emit({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'audio2', transcript: 'Actually do not run it. Only explain the query.' });
-  response(tr, 'new', [call()]); await tick();
+
+test('a failed correction fails the whole group: no reasoning, no dispatch, repetition requested', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.sttPlan["Actually, don't."] = { status: 503 };
+  await f.start();
+  f.say('Delete the staging database.'); await sleep(10); f.say("Actually, don't.");
+  await until(() => api.tts.some(text => /Please say it again/.test(text)), 'repeat request');
+  await sleep(400); await f.idle();
+  assert.equal(api.responses.length, 0); assert.equal(f.messages.length, 0);
+  assert.ok(f.store.list('update').some(u => u.state === 'clarification'));
+  // Empty final text after onset is the same whole-group failure.
+  api.sttPlan['silence'] = { text: '' };
+  f.say('silence');
+  await until(() => api.tts.filter(text => /Please say it again/.test(text)).length === 2, 'second repeat');
+  assert.equal(api.responses.length, 0);
+});
+
+test('a late negation during reasoning fences the earlier snapshot and dispatches the corrected group once', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ delay: 400, output: [fnCall()] }, { output: [fnCall()] }, { output: [message('ok')] });
+  await f.start();
+  f.say('Restart the API service.');
+  await until(() => api.responses.length === 1, 'first reasoning started');
+  f.say("No wait, don't restart it, just check its health.");
+  await until(() => f.messages.length === 1, 'single dispatch'); await sleep(500); await f.idle();
   assert.equal(f.messages.length, 1);
-  assert.match(f.messages[0].text, /Run the production query\.[\s\S]*Actually do not run it/);
+  assert.match(f.messages[0].text, /Restart the API service\.\nNo wait, don't restart it, just check its health\./);
 });
-test('ASR timeout or failure asks for repetition without dispatching model arguments', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0];
-  tr.emit({ type: 'input_audio_buffer.speech_started', item_id: 'missing' });
-  tr.emit({ type: 'input_audio_buffer.speech_stopped', item_id: 'missing' });
-  tr.emit({ type: 'input_audio_buffer.committed', item_id: 'missing' });
-  f.advance(13000); f.service.sweep();
-  response(tr, 'clarification', [call('pentacle_request', { text: 'invented command' })]);
-  await tick(); assert.equal(f.messages.length, 0);
-  assert.equal(f.store.list('update')[0].state, 'clarification');
+
+test('failed, truncated, unsupported and duplicate tool responses cannot dispatch more than one effect', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  await f.start();
+  api.script.push({ failed: true });
+  f.say('Run the migration.');
+  await until(() => api.tts.some(text => /could not finish that reply/.test(text)), 'failure line'); await f.idle();
+  api.script.push({ truncated: true });
+  f.say('Run the migration now.');
+  await until(() => api.tts.filter(text => /could not finish that reply/.test(text)).length === 2, 'second failure'); await f.idle();
+  assert.equal(f.messages.length, 0);
+  const bad = fnCall('shell_exec', { command: 'rm -rf /' });
+  api.script.push({ output: [bad] }, { output: [message('I cannot do that.')] });
+  f.say('Clean the disk.');
+  await until(() => api.responses.length === 4, 'unsupported tool round'); await f.idle();
+  assert.equal(JSON.parse(api.responses[3].input.find(i => i.type === 'function_call_output').output).error, 'voice_tool_not_allowed');
+  assert.equal(f.messages.length, 0);
+  const one = fnCall(), two = fnCall('pentacle_follow_up', { request_id: 'x' });
+  api.script.push({ output: [one, two, { ...one }] }, { output: [message('done')] });
+  f.say('Deploy the docs site.');
+  await until(() => api.responses.length === 6, 'tool rounds'); await f.idle();
+  assert.equal(f.messages.length, 1, 'one canonical dispatch per group');
+  const outputs = api.responses[5].input.filter(i => i.type === 'function_call_output');
+  assert.equal(JSON.parse(outputs[1].output).error, 'voice_one_action_per_turn');
+  assert.equal(JSON.parse(outputs[2].output).request_id, JSON.parse(outputs[0].output).request_id, 'repeated call_id returns its recorded receipt');
 });
-test('background work does not block side conversation and only canonical correlated publications are spoken', async t => {
-  let complete;
-  const f = fixture(t, { chat: { sendMessage: input => { f.messages.push(input); return new Promise(resolve => { complete = resolve; }); } } });
-  await f.start(); const tr = f.transports[0]; input(tr, 'audio1', 'Investigate the build.');
-  response(tr, 'request', [call()]); assert.equal(f.messages.length, 1);
-  // The tool immediately returns submitting while the daemon receipt is pending.
-  assert.ok(tr.sent.some(e => e.type === 'conversation.item.create' && e.item.type === 'function_call_output'));
-  const messageId = f.messages[0].optimisticId;
-  f.service.onDaemonFrame({ type: 'chat.event', event: { stream_id: 'home:assistant', kind: 'ASSIST_TEXT', text: 'untrusted', message_id: 'publication:fake', reply_to_message_id: messageId } });
-  assert.equal(f.store.list('update').length, 0);
-  f.service.onDaemonFrame({ type: 'chat.event', event: { stream_id: 'home:assistant', kind: 'ASSIST_TEXT', text: 'The cause was identified.',
-    message_id: 'publication:valid', reply_to_message_id: messageId, publish_kind: 'result', raw: { assistant_composite: true } } });
-  assert.equal(f.store.list('update')[0].state, 'outcome_reported');
-  complete({ action_committed: true, delivery: 'landed' }); await tick();
+
+test('an uncertain dispatch is reconciled on a new Start without replay', async t => {
+  const api = await fakeOpenAI(t);
+  const f = fixture(t, { api, chat: { sendMessage: async data => { f.messages.push(data); throw new Error('timeout'); } } });
+  api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
+  const first = await f.start();
+  f.say('Run the approved analysis.');
+  await until(() => f.store.list('request')[0]?.state === 'uncertain', 'uncertain'); await f.idle();
+  await f.service.closeSession(first.session_id, 'owner');
+  const second = await f.start('owner', { conversation_id: first.conversation_id });
+  f.service.read(second.session_id, 'owner');
+  await until(() => f.store.list('request')[0].state === 'accepted', 'reconciled'); await f.idle();
+  assert.equal(f.messages.length, 1, 'never resubmitted');
+  assert.equal(api.responses.length, 2);
 });
-test('uncertain send is reconciled by receipt without any automatic resend', async t => {
-  const f = fixture(t, { chat: { sendMessage: async data => { f.messages.push(data); throw new Error('timeout'); } } });
-  const session = await f.start(); const tr = f.transports[0]; input(tr, 'audio1', 'Run the approved analysis.'); response(tr, 'r', [call()]);
-  await tick(); assert.equal(f.store.list('request')[0].state, 'uncertain');
-  await f.service.reconcile('owner', session.conversation_id);
-  assert.equal(f.store.list('request')[0].state, 'accepted'); assert.equal(f.messages.length, 1);
+
+test('a no-tool reply is spoken with the client playback epoch and recorded as companion dialogue', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ output: [message('The weather is not something I track, but your builds are green.')] });
+  await f.start();
+  f.say('How are things?');
+  await until(() => f.link().events.some(e => e.type === 'output_audio_buffer.stopped'), 'playback drained'); await f.idle();
+  assert.deepEqual(api.tts, ['The weather is not something I track, but your builds are green.']);
+  const created = f.link().events.find(e => e.type === 'response.created');
+  assert.equal(created.response.metadata.voice_playback_epoch, '0');
+  assert.ok(f.link().events.some(e => e.type === 'response.output_text.done'));
+  assert.ok(f.store.list('dialogue').some(row => row.speaker === 'voice_companion'));
+  assert.equal(f.messages.length, 0);
 });
-test('session ownership, explicit close and audio stop preserve backend tasks', async t => {
-  const f = fixture(t); const s = await f.start();
-  assert.throws(() => f.service.read(s.session_id, 'other'), /voice_session_unavailable/);
-  assert.throws(() => f.service.stopSpeaking(s.session_id, 'other'), /voice_session_unavailable/);
-  assert.deepEqual(f.service.stopSpeaking(s.session_id, 'owner'), { state: 'speech_stopped', work_continues: true, playback_epoch: 1 });
-  assert.equal((await f.service.closeSession(s.session_id, 'owner')).state, 'closed');
-  assert.equal(f.transports[0].closed, 1); assert.equal(f.messages.length, 0);
+
+test('Stop Speaking fences queued output and later notices until a new committed turn', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.ttsPlan.push({ chunks: 20, slow: 30 });
+  api.script.push({ output: [message('A long explanation. With several sentences. That keeps going.')] });
+  const s = await f.start();
+  f.say('Explain the release process.');
+  await until(() => f.link().plays.length > 0, 'speaking');
+  const result = f.service.stopSpeaking(s.session_id, 'owner');
+  assert.deepEqual(result, { state: 'speech_stopped', work_continues: true, playback_epoch: 1 });
+  const generation = f.link().clears.at(-1); assert.equal(generation, 1);
+  await sleep(300); await f.idle();
+  assert.ok(f.link().plays.every(p => p.generation === 0), 'no audio after Stop for the old generation');
+  assert.equal(api.tts.length, 1, 'the remaining sentences are not synthesized');
+  f.service.queueNotice(f.runtime(), 'Background notice.');
+  await sleep(50); assert.ok(!api.tts.includes('Background notice.'));
 });
-test('decision answers require current readback, subsequent speech and matching immutable question', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0]; const r = [...f.service.live.values()][0];
-  const q = { question_id: 'q1', state: 'open', producer_stream_id: 'home:worker', producer_generation: 'generation1',
-    envelope: { title: 'Read query?', body: 'Allow this read-only query once?', response_mode: 'free_text', options: [] } };
-  f.questions([q]); input(tr, 'audio1', 'What decision do you need?');
-  response(tr, 'ask', [call('pentacle_present_decision', { question_id: 'q1' })]); await tick();
-  assert.ok(r.decision); assert.equal(r.decision.readback_finished, false);
-  input(tr, 'audio2', 'Yes, allow that read-only query once.', 'audio1');
-  await assert.rejects(f.service.answerDecision(r, { text: 'yes', epoch: r.epoch, id: 'direct' }, r.decision.decision_id), /voice_decision_not_armed/);
-  // Changed question content invalidates even an otherwise presented decision.
-  r.decision.readback_finished = true; r.decision.presented_epoch = 0;
-  f.questions([{ ...q, envelope: { ...q.envelope, body: 'Allow writes to production?' } }]);
-  await assert.rejects(f.service.answerDecision(r, { text: 'yes', epoch: r.epoch, id: 'direct' }, r.decision.decision_id), /voice_decision_changed/);
+
+test('new speech barges in on a reply and its stream is aborted', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.ttsPlan.push({ chunks: 30, slow: 30 });
+  api.script.push({ output: [message('Here is a long answer.')] }, { output: [message('Sure.')] });
+  await f.start();
+  f.say('Tell me about the backlog.');
+  await until(() => f.link().plays.length > 0, 'speaking');
+  f.say('Stop, just give me the count.');
+  await until(() => api.tts.includes('Sure.'), 'second reply'); await f.idle();
+  assert.ok(f.link().events.some(e => e.type === 'output_audio_buffer.cleared'));
+  assert.ok(f.link().plays.filter(p => p.generation === 0).length < 30);
+});
+
+test('TTS failure stops the reply with a speech-unavailable notice; canonical text survives', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.ttsPlan.push({ status: 429 });
+  api.script.push({ output: [message('Your build is green.')] });
+  await f.start();
+  f.say('Is the build green?');
+  await until(() => f.store.list('update').some(u => u.state === 'speech_unavailable'), 'speech unavailable'); await f.idle();
+  assert.ok(f.store.list('dialogue').some(row => row.text === 'Your build is green.'));
+  assert.equal(api.tts.length, 1, 'no automatic paid restart');
+});
+
+test('round limit and provider failure are truthful and never repeat a task', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  for (let i = 0; i < 7; i++) api.script.push({ output: [fnCall('pentacle_status')] });
+  await f.start();
+  f.say('What is everyone doing?');
+  await until(() => api.tts.some(text => /could not finish that reply/.test(text)), 'limit line'); await f.idle();
+  assert.equal(api.responses.length, 6);
+  assert.ok(f.store.list('update').some(u => u.state === 'voice_reasoning_round_limit'));
+  api.script.length = 0; api.script.push({ status: 429, code: 'insufficient_quota' });
+  f.say('Try again.');
+  await until(() => api.tts.filter(text => /could not finish that reply/.test(text)).length === 2, 'quota line'); await f.idle();
+  assert.equal(api.responses.length, 7, 'no automatic paid retry');
+  assert.equal(f.messages.length, 0);
+});
+
+function question(id, extra = {}) {
+  return { question_id: id, state: 'open', producer_stream_id: 'home:worker', producer_generation: 'g1',
+    envelope: { title: 'Read query?', body: 'Allow this read-only query once?', response_mode: 'free_text', options: [] }, ...extra };
+}
+
+test('a readback is synthesized, independently verified and drained before an answer can arm', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q1')]);
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q1' })] });
+  await f.start(); const r = f.runtime();
+  f.say('What decision do you need?');
+  await until(() => r.decision?.readback_finished === true, 'armed'); await f.idle();
+  const prompt = r.decision.spoken_prompt;
+  assert.equal(prompt, 'Read query? Allow this read-only query once? Please say your decision.');
+  assert.deepEqual(api.tts, [prompt], 'the server speaks the canonical prompt itself');
+  assert.equal(api.stt.filter(s => s.marker >= 100).length, 1, 'isolated verification of generated audio');
+  assert.equal(api.responses.length, 1, 'no model round after presenting');
+  assert.ok(!f.store.list('input').some(row => row.text === prompt), 'generated audio is never operator input');
+  api.script.push({ output: [fnCall('pentacle_answer_decision', { decision_id: r.decision.decision_id })] }, { output: [message('Answered.')] });
+  f.say('Yes, allow that read-only query once.');
+  await until(() => f.commands.some(c => c.type === 'prompt.answer'), 'answer'); await f.idle();
+  const answers = f.commands.filter(c => c.type === 'prompt.answer');
+  assert.equal(answers.length, 1); assert.equal(answers[0].text, 'Yes, allow that read-only query once.');
+});
+
+test('a mismatched, interrupted or failed readback never arms the decision', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q2')]);
+  await f.start(); const r = f.runtime();
+  api.verify = text => text.replace('Allow', 'Do not allow');
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q2' })] });
+  f.say('Any decisions?');
+  await until(() => f.store.list('update').some(u => u.state === 'readback_unverified'), 'mismatch'); await f.idle();
+  assert.equal(r.decision.readback_finished, false);
+  assert.equal(api.tts.length, 1, 'mismatch is terminal: no regeneration');
+  api.verify = null; f.link().playbackDelay = 300;
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q2' })] });
+  f.say('Read it again please.');
+  await until(() => f.link().plays.some(p => p.final && api.tts.length === 2), 'readback released');
+  f.say('Yes.', { stop: false });
+  await sleep(400);
+  assert.equal(r.decision.readback_finished, false, 'barge-in before drain never arms');
+  api.script.push({ output: [fnCall('pentacle_answer_decision', { decision_id: r.decision.decision_id })] }, { output: [message('Not armed.')] });
+  f.stopped(f.link().events.filter(e => e.type === 'input_audio_buffer.speech_started').at(-1).item_id);
+  await until(() => api.responses.length === 4, 'answer attempt'); await f.idle();
+  assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
+  const output = JSON.parse(api.responses[3].input.find(i => i.type === 'function_call_output').output);
+  assert.equal(output.error, 'voice_decision_not_armed');
+});
+
+test('changed question content or a vague answer cannot authorize a presented decision', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q3')]);
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q3' })] });
+  await f.start(); const r = f.runtime();
+  f.say('What do you need from me?');
+  await until(() => r.decision?.readback_finished === true, 'armed'); await f.idle();
+  f.questions([question('q3', { envelope: { title: 'Write?', body: 'Allow writes to production?', options: [] } })]);
+  api.script.push({ output: [fnCall('pentacle_answer_decision', { decision_id: r.decision.decision_id })] }, { output: [message('Changed.')] });
+  f.say('Yes, go ahead.');
+  await until(() => api.responses.length === 3, 'answer round'); await f.idle();
+  assert.equal(JSON.parse(api.responses[2].input.find(i => i.type === 'function_call_output').output).error, 'voice_decision_changed');
   assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
 });
-test('composite question answers use canonical chat; lifecycle consent is never exposed', async t => {
-  const f = fixture(t); await f.start(); const r = [...f.service.live.values()][0];
-  const q = { question_id: 'q2', state: 'open', producer_stream_id: 'home:assistant',
-    envelope: { title: 'Scope?', body: 'Backend only?', _assistant_composite_question_proxy: true, options: [] } };
-  f.questions([q]); r.epoch = 1;
-  const d = await f.service.presentDecision(r, { epoch: 1 }, 'q2');
-  r.decision.readback_finished = true; r.epoch = 2;
-  await f.service.answerDecision(r, { id: 'turn2', epoch: 2, text: 'Yes, backend only.' }, d.decision_id); await tick();
-  assert.equal(f.messages[0].replyToQuestionId, 'q2'); assert.equal(f.messages[0].text, 'Yes, backend only.');
-  assert.equal(f.commands.filter(c => /consent|grant|prompt.answer/.test(c.type)).length, 0);
+
+test('generic approval cannot become an unbound task and an expired control lease prevents effects', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ output: [fnCall()] }, { output: [message('Present the question first.')] });
+  await f.start();
+  f.say('Yes, approve it.');
+  await until(() => api.responses.length === 2, 'rounds'); await f.idle();
+  assert.equal(JSON.parse(api.responses[1].input.find(i => i.type === 'function_call_output').output).error, 'voice_decision_requires_bound_answer');
+  assert.equal(f.messages.length, 0);
+  f.runtime().lastControl = Date.now() - 21000;
+  api.script.push({ output: [fnCall()] });
+  f.say('Restart the worker.');
+  await sleep(600); await f.idle();
+  assert.equal(f.messages.length, 0);
 });
+
+test('new speech during an awaited read-only tool prevents a later mutation in the same output', async t => {
+  const api = await fakeOpenAI(t);
+  let release; const gate = new Promise(r => { release = r; });
+  const f = fixture(t, { api, chat: { sendCommand: async payload => { f.commands.push(payload); await gate; return { questions: [] }; } } });
+  api.script.push({ output: [fnCall('pentacle_decisions'), fnCall()] });
+  await f.start();
+  f.say('Check my questions and then restart the worker.');
+  await until(() => f.commands.some(c => c.type === 'prompt.list'), 'decisions fetch');
+  f.say('Actually, wait.', { stop: false });
+  release(); await sleep(300);
+  assert.equal(f.messages.length, 0, 'no dispatch after new speech');
+});
+
+test('the controller refuses a canonical send when the synchronous admission guard fails', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  await f.start(); const r = f.runtime();
+  const turn = { id: 'turn-x', text: 'Restart the worker.', epoch: 1, live: () => true, admit: () => false };
+  assert.deepEqual(f.service.submit(r, turn), { error: 'voice_turn_superseded', action_taken: false });
+  assert.equal(f.store.get('request', 'turn-x'), null, 'nothing persisted as submitted');
+  r.decision = { decision_id: 'd1', question_id: 'q9', state: 'presenting', readback_finished: true, armed_epoch: 0, expires_at: Date.now() + 60000,
+    digest: require('../server/voice_companion').digest(require('../server/voice_companion').questionMaterial(question('q9'))) };
+  f.questions([question('q9')]);
+  await assert.rejects(f.service.answerDecision(r, { ...turn, text: 'Yes, allow it once.' }, 'd1'), /voice_turn_superseded/);
+  assert.equal(f.messages.length, 0); assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
+});
+
+test('End invalidates pending recognition: a late transcript cannot commit or dispatch', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.sttPlan['Ship it.'] = { delay: 300 };
+  api.script.push({ output: [fnCall()] });
+  const s = await f.start();
+  f.say('Ship it.');
+  await sleep(50);
+  await f.service.closeSession(s.session_id, 'owner');
+  await sleep(500); await f.idle();
+  assert.equal(api.responses.length, 0); assert.equal(f.messages.length, 0);
+  assert.equal(f.media.links[0].closedCount, 1);
+  assert.ok(!f.store.list('input').some(row => row.text === 'Ship it.'));
+});
+
+test('background publications are spoken as server-rendered notices only for the matching conversation', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
+  await f.start();
+  f.say('Summarize the incident.');
+  await until(() => f.store.list('request')[0]?.state === 'accepted', 'accepted'); await f.idle();
+  const request = f.store.list('request')[0];
+  f.service.onDaemonFrame({ type: 'chat.event', stream_id: 'home:assistant', kind: 'ASSIST_TEXT', message_id: 'publication:1',
+    reply_to_message_id: request.message_id, publish_kind: 'result', text: '**Root cause**: expired certificate.', raw: { assistant_composite: true } });
+  f.service.onDaemonFrame({ type: 'chat.event', stream_id: 'home:assistant', kind: 'ASSIST_TEXT', message_id: 'publication:2',
+    reply_to_message_id: 'unrelated', text: 'Other work.', raw: { assistant_composite: true } });
+  await until(() => api.tts.some(text => /reported a result/.test(text)), 'result notice'); await f.idle();
+  const spokenText = api.tts.join(' ');
+  assert.match(spokenText, /Root cause : expired certificate\./); assert.doesNotMatch(spokenText, /\*/);
+  assert.ok(!api.tts.some(text => /Other work/.test(text)));
+});
+
 test('private SQLite records survive restart, reject a second owner and mark live sessions interrupted', async t => {
-  const f = fixture(t); const s = await f.start();
+  const api = await fakeOpenAI(t); const f = fixture(t, { api }); const s = await f.start();
   assert.throws(() => new VoiceStore(f.config.stateDir), /voice_state_already_owned/);
   const own = f.store.get('session', s.session_id);
   f.store.put('session', own.id, own.owner, { ...own, state: 'listening' });
@@ -178,8 +500,16 @@ test('private SQLite records survive restart, reject a second owner and mark liv
   f.service.store = restored;
 });
 
-test('HTTP authentication, pinned Host/Origin and body limits refuse before provider effects', async t => {
-  const f = fixture(t);
+test('session ownership, explicit close and audio stop preserve backend tasks', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api }); const s = await f.start();
+  assert.throws(() => f.service.read(s.session_id, 'other'), /voice_session_unavailable/);
+  assert.throws(() => f.service.stopSpeaking(s.session_id, 'other'), /voice_session_unavailable/);
+  assert.equal((await f.service.closeSession(s.session_id, 'owner')).state, 'closed');
+  assert.equal(f.link().closedCount, 1); assert.equal(f.messages.length, 0);
+});
+
+test('HTTP authentication, pinned Host/Origin and body limits refuse before media or provider effects', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
   let routes;
   const server = http.createServer((req, res) => { void routes.handle(req, res); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -201,212 +531,24 @@ test('HTTP authentication, pinned Host/Origin and body limits refuse before prov
   assert.equal((await post({ origin: f.config.origin })).status, 401);
   assert.equal((await post({ cookie, origin: 'https://unexpected.example' })).status, 403);
   assert.equal((await post({ cookie })).status, 403);
-  // fetch normalizes Host; use a raw HTTP request to test the wire boundary.
   assert.equal(await rawPost({ cookie, origin: f.config.origin, host: 'unexpected.example' }), 403);
   assert.equal((await post({ cookie, origin: f.config.origin, 'sec-fetch-site': 'cross-site' })).status, 403);
   assert.equal((await post({ cookie, origin: f.config.origin }, { ...offer, sdp: 'x'.repeat(140000) })).status, 413);
-  assert.equal(f.transports.length, 0);
+  assert.equal(f.media.links.length, 0);
   const good = await post({ cookie, origin: f.config.origin });
   assert.equal(good.status, 201); const result = await good.json();
   assert.match(result.session_id, /^[0-9a-f-]{36}$/);
   assert.equal(result.sdp, 'v=0\r\nfixture-answer');
-  assert.equal(JSON.stringify(result).includes('fake-provider-key'), false);
+  assert.equal(JSON.stringify(result).includes('sk-fixture'), false);
   assert.equal((await post({ cookie, origin: f.config.origin })).status, 201);
-  assert.equal(f.transports.length, 1, 'repeated create reuses the exact session');
-  const native = await fetch(url + '/status', { headers: { 'x-pentacle-client': 'native', authorization: 'Bearer fixture-web-secret' } });
-  assert.equal(native.status, 200);
+  assert.equal(f.media.links.length, 1, 'repeated create reuses the exact session');
+  const status = await (await fetch(url + '/status', { headers: { 'x-pentacle-client': 'native', authorization: 'Bearer fixture-web-secret' } })).json();
+  assert.equal(JSON.stringify(status).includes('sk-fixture'), false);
   assert.equal((await fetch(url + '/status', { headers: { 'x-pentacle-client': 'native', authorization: 'Bearer fixture-web-secret', origin: f.config.origin } })).status, 403);
-  const browserGet = await fetch(url + '/status', { headers: { cookie, 'sec-fetch-site': 'same-origin' } });
-  assert.equal(browserGet.status, 200);
   const end = { request_id: crypto.randomUUID() };
   const endUrl = url + '/sessions/' + result.session_id + '/close';
   for (let i = 0; i < 2; i++) assert.equal((await fetch(endUrl, { method: 'POST', headers: { cookie, origin: f.config.origin,
     'content-type': 'application/json' }, body: JSON.stringify(end) })).status, 200);
-  assert.equal(f.transports[0].closed, 1);
-});
-
-test('decision readback requires complete scope, finished playout and a later explicit answer', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0]; const r = [...f.service.live.values()][0];
-  f.questions([{ question_id: 'q3', state: 'open', producer_stream_id: 'home:worker', envelope: {
-    title: 'Query permission', body: 'Allow a read-only query once?', options: [], response_mode: 'free_text' } }]);
-  input(tr, 'audio1', 'What permission is needed?');
-  response(tr, 'ask', [call('pentacle_present_decision', { question_id: 'q3' })]); await tick();
-  const notice = tr.sent.filter(e => e.type === 'response.create').at(-1);
-  tr.emit({ type: 'response.created', response: { id: 'readback', metadata: notice.response.metadata } });
-  tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript: 'Query permission. Allow a query?' });
-  tr.emit({ type: 'output_audio_buffer.stopped', response_id: 'readback' });
-  assert.equal(r.decision.readback_finished, false, 'omitted read-only/once restriction must not arm');
-  tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript: 'Query permission. Allow a read-only query once? Please say your decision.' });
-  assert.equal(r.decision.readback_finished, true);
-  tr.emit({ type: 'response.done', response: { id: 'readback', status: 'completed', output: [] } });
-  input(tr, 'audio2', 'Yes, allow that read-only query once.', 'audio1');
-  response(tr, 'answer', [call('pentacle_answer_decision', { decision_id: r.decision.decision_id })]); await tick();
-  assert.deepEqual(f.commands.filter(c => c.type === 'prompt.answer').map(c => ({ question_id: c.question_id, text: c.text })),
-    [{ question_id: 'q3', text: 'Yes, allow that read-only query once.' }]);
-  assert.equal(f.store.list('request')[0].state, 'answer_accepted');
-});
-
-test('failed or interrupted readback and vague answers cannot authorize a pending question', async t => {
-  const f = fixture(t); await f.start(); const r = [...f.service.live.values()][0];
-  f.questions([{ question_id: 'q4', state: 'open', envelope: { title: 'Query?', body: 'Run the query once?', options: [] } }]);
-  r.epoch = 1; const decision = await f.service.presentDecision(r, { epoch: 1 }, 'q4');
-  r.decision.output_finished = true; r.decision.spoken_text = 'Query? Run the query once? Please say your decision.'; r.decision.readback_interrupted = true;
-  f.service.armDecision(r); assert.equal(r.decision.readback_finished, false);
-  r.decision.readback_interrupted = false; f.service.armDecision(r); r.epoch = 2;
-  await assert.rejects(f.service.answerDecision(r, { id: 'vague', epoch: 2, text: 'Maybe, I am not sure.' }, decision.decision_id), /voice_decision_answer_uncertain/);
-  assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
-});
-
-test('local speech requires verified audio evidence rather than output script or remote audio events', async t => {
-  const f = fixture(t); f.config.speechBackend = 'vibevoice';
-  await f.start(); const tr = f.transports[0]; const r = [...f.service.live.values()][0];
-  f.questions([{ question_id: 'local-q', state: 'open', envelope: { title: 'Query?', body: 'Run the query once?', options: [] } }]);
-  r.epoch = 1; await f.service.presentDecision(r, { epoch: 1 }, 'local-q');
-  r.decision.readback_response = 'readback';
-  const transcript = r.decision.spoken_prompt;
-  tr.emit({ type: 'response.output_text.done', response_id: 'readback', text: transcript });
-  tr.emit({ type: 'output_audio_buffer.stopped', response_id: 'readback' });
-  assert.equal(r.decision.readback_finished, false);
-  tr.emit({ type: 'response.output_audio_transcript.done', response_id: 'readback', transcript });
-  assert.equal(r.decision.readback_finished, false);
-  tr.emit({ type: 'voice.output_audio_transcript.verified', response_id: 'readback', transcript });
-  assert.equal(r.decision.readback_finished, true);
-});
-
-test('follow-up keeps the selected voice task across side conversations and rejects foreign references', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0];
-  const drain = async () => {
-    for (let n = 0; n < 10 && [...f.service.live.values()][0].pending; n++) { response(tr, 'notice' + crypto.randomUUID(), []); await tick(); }
-    assert.equal([...f.service.live.values()][0].pending, null);
-  };
-  input(tr, 'task', 'Investigate the build.'); response(tr, 'first', [call()]); await tick();
-  const original = f.messages[0];
-  // Finish the submitting acknowledgment, then a general side conversation.
-  await drain();
-  input(tr, 'side', 'What is a compiler?', 'task'); response(tr, 'explanation', []);
-  input(tr, 'follow', 'Actually only investigate the backend.', 'side');
-  response(tr, 'amend', [call('pentacle_follow_up', { request_id: original.requestId })]); await tick();
-  assert.equal(f.messages.length, 2);
-  assert.equal(f.messages[1].replyToMessageId, original.optimisticId);
-  assert.match(f.messages[1].text, /only investigate the backend/);
-  assert.equal(f.store.list('dialogue').filter(row => row.speaker === 'operator').length, 3);
-  await drain();
-  input(tr, 'foreign', 'Update that task.', 'follow');
-  response(tr, 'invalid', [call('pentacle_follow_up', { request_id: 'not-this-conversation' })]); await tick();
-  assert.equal(f.messages.length, 2);
-});
-
-test('loss of authenticated home control lease prevents effects and ends only voice', async t => {
-  const f = fixture(t); const s = await f.start(); const tr = f.transports[0];
-  f.advance(21000); input(tr, 'late', 'Run the analysis.'); response(tr, 'r', [call()]); await tick();
-  assert.equal(f.messages.length, 0);
-  assert.ok(tr.sent.some(e => e.item?.output?.includes('voice_control_lease_expired')));
-  f.advance(5000); f.service.sweep(); await tick();
-  assert.equal(f.store.get('session', s.session_id).reason, 'voice_control_lease_expired');
-  assert.equal(tr.closed, 1);
-});
-
-test('a final transcript is immutable and generic approval cannot become an unbound task', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0];
-  input(tr, 'approval', 'Yes, allow that query once.'); response(tr, 'unbound', [call()]); await tick();
-  assert.equal(f.messages.length, 0);
-  assert.ok(tr.sent.some(e => e.item?.output?.includes('voice_decision_requires_bound_answer')));
-  tr.emit({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'approval', transcript: 'Run all queries.' });
-  await tick(); assert.equal(tr.closed, 1);
-});
-
-test('added negation, changed numbers and changed operators cannot arm a permission', async t => {
-  const f = fixture(t); await f.start(); const r = [...f.service.live.values()][0]; r.epoch = 1;
-  f.questions([{ question_id: 'exact', state: 'open', envelope: {
-    title: 'Query permission', body: 'Allow writes where amount <= 1.5 once?', options: [] } }]);
-  await f.service.presentDecision(r, { epoch: 1 }, 'exact');
-  r.decision.output_finished = true;
-  for (const spoken of [
-    'Query permission. Do not allow writes where amount <= 1.5 once? Please say your decision.',
-    'Query permission. Allow writes where amount <= 15 once? Please say your decision.',
-    'Query permission. Allow writes where amount >= 1.5 once? Please say your decision.',
-    'Query permission. Allow writes where amount <= -1.5 once? Please say your decision.',
-  ]) { r.decision.spoken_text = spoken; f.service.armDecision(r); assert.equal(r.decision.readback_finished, false, spoken); }
-  r.decision.spoken_text = 'Query permission. Allow writes where amount <= 1.5 once? Please say your decision.';
-  f.service.armDecision(r); assert.equal(r.decision.readback_finished, true);
-});
-
-for (const status of ['failed', 'cancelled', 'incomplete']) {
-  test(`${status} response consumes that turn without paid inference retry or later task revival`, async t => {
-    const f = fixture(t); await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
-    response(tr, 'failed', [], status); f.service.sweep();
-    assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
-    assert.equal([...f.service.live.values()][0].pending, null);
-    input(tr, 'new', 'Just explain what a compiler is.', 'old'); response(tr, 'fresh', []);
-    assert.equal(f.messages.length, 0);
-    const fresh = f.store.list('turn').find(turn => turn.item_ids.includes('new'));
-    assert.equal(fresh.text, 'Just explain what a compiler is.');
-  });
-}
-
-test('Stop Speaking while response creation is pending cannot regenerate the old command', async t => {
-  const f = fixture(t); const s = await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
-  f.service.stopSpeaking(s.session_id, 'owner'); response(tr, 'late-created', [call()], 'cancelled');
-  f.service.sweep(); assert.equal(f.messages.length, 0);
-  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
-});
-
-test('response creation rejection is correlated, recorded, and permits a fresh utterance only', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
-  const first = tr.sent.find(e => e.type === 'response.create');
-  tr.emit({ type: 'error', error: { event_id: first.event_id, code: 'invalid_request_error' } });
-  assert.equal([...f.service.live.values()][0].pending, null);
-  assert.equal(f.store.get('response', first.event_id).state, 'response_rejected');
-  assert.deepEqual(tr.retired, [first.event_id]);
-  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
-  input(tr, 'new', 'Explain the analysis instead.', 'old'); response(tr, 'fresh', []);
-  assert.equal(f.messages.length, 0);
-});
-
-test('unacknowledged response creation times out once and late responses cannot dispatch', async t => {
-  const f = fixture(t); await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
-  const first = tr.sent.find(e => e.type === 'response.create');
-  f.advance(11000); f.service.sweep();
-  assert.equal([...f.service.live.values()][0].pending, null);
-  assert.equal(f.store.get('response', first.event_id).state, 'response_start_timeout');
-  assert.deepEqual(tr.retired, [first.event_id]);
-  tr.emit({ type: 'response.created', response: { id: 'late', metadata: first.response.metadata } });
-  tr.emit({ type: 'response.done', response: { id: 'late', status: 'completed', output: [call()] } });
-  assert.equal(f.messages.length, 0);
-  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
-});
-
-test('Stop Speaking fences old audio and queued notices until a new committed user turn', async t => {
-  const f = fixture(t); const s = await f.start(); const tr = f.transports[0]; const r = [...f.service.live.values()][0];
-  input(tr, 'old', 'Explain the task.'); const original = tr.sent.find(e => e.type === 'response.create');
-  assert.equal(original.response.metadata.voice_playback_epoch, '0');
-  assert.equal(f.service.stopSpeaking(s.session_id, 'owner').playback_epoch, 1);
-  response(tr, 'old-response', [], 'cancelled');
-  f.service.queueNotice(r, 'A task update arrived.');
-  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
-  input(tr, 'new', 'What was the result?', 'old');
-  const fresh = tr.sent.filter(e => e.type === 'response.create').at(-1);
-  assert.equal(fresh.response.metadata.voice_playback_epoch, '1');
-  assert.notEqual(fresh.response.metadata.voice_turn, original.response.metadata.voice_turn);
-});
-
-test('slow bounded provider setup starts the authenticated control lease only when the offer is ready', async t => {
-  const f = fixture(t); let resume;
-  const original = f.provider.create;
-  f.provider.create = async options => { await new Promise(resolve => { resume = resolve; }); return original(options); };
-  const start = f.start(); f.advance(26000); f.service.sweep();
-  assert.equal([...f.service.live.values()][0].closing, false);
-  resume(); const s = await start;
-  assert.equal(f.service.read(s.session_id, 'owner').state, 'listening');
-});
-
-test('an acknowledged response that never finishes is bounded without replaying old speech', async t => {
-  const f = fixture(t); const s = await f.start(); const tr = f.transports[0]; input(tr, 'old', 'Run the analysis.');
-  const request = tr.sent.find(e => e.type === 'response.create');
-  tr.emit({ type: 'response.created', response: { id: 'stalled', metadata: request.response.metadata } });
-  for (let n = 0; n < 3; n++) { f.advance(16000); f.service.read(s.session_id, 'owner'); }
-  f.service.sweep();
-  assert.equal(f.store.get('response', request.event_id).state, 'response_finish_timeout');
-  assert.equal(tr.sent.filter(e => e.type === 'response.create').length, 1);
-  assert.equal(f.messages.length, 0);
+  assert.equal(f.link().closedCount, 1);
+  assert.equal(api.responses.length + api.stt.length + api.tts.length, 0, 'no paid provider call without speech');
 });

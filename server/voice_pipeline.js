@@ -1,0 +1,227 @@
+'use strict';
+// One live voice session's chained pipeline:
+//   media endpointing -> STT -> committed turn group -> Responses rounds ->
+//   existing controller tools -> TTS -> media playback.
+// The media worker and speech providers return audio/text only; authority
+// comes from committed turn groups and the companion's synchronous guards.
+const crypto = require('node:crypto');
+const { TurnGroups } = require('./speech/turns');
+const { Speaker } = require('./speech/speaker');
+const { converse } = require('./speech/conversation');
+const { MAX_STT_BYTES, SpeechError } = require('./speech/contract');
+
+const SESSION_LIMITS = { stt: 120, tts: 120, responses: 120, groups: 120 };
+const REPEAT = 'I could not reliably hear that. Please say it again. No task was submitted.';
+
+class VoicePipeline {
+  constructor({ runtime, companion, link, speech, responses, now = Date.now, limits = {} }) {
+    this.r = runtime; this.companion = companion; this.link = link;
+    this.speech = speech; this.responses = responses; this.now = now;
+    this.limits = { ...SESSION_LIMITS, ...limits };
+    this.counts = { stt: 0, tts: 0, responses: 0, groups: 0 };
+    this.turns = new TurnGroups({ now });
+    this.speaker = new Speaker({ tts: speech, link, now, count: kind => this.count(kind),
+      notify: (type, fields) => this.client({ type, ...fields }) });
+    this.audio = new Map();   // utterance_id -> Buffer[] (memory only)
+    this.conversing = null;   // snapshot being reasoned over
+    this.lifetime = new AbortController();
+    this.notices = [];
+    this.timer = null; this.closed = false;
+  }
+  count(kind) {
+    if (this.counts[kind] >= this.limits[kind]) return false;
+    this.counts[kind]++; return true;
+  }
+  live() { return !this.closed && !this.r.closing && this.now() - this.r.lastControl <= 20000; }
+  client(event) { if (!this.closed && !this.link.closed()) { try { this.link.event(event); } catch { /* lost() handles */ } } }
+  start() { this.client({ type: 'session.updated' }); }
+  // ---- media events ----------------------------------------------------
+  onMedia(event) {
+    if (this.closed) return;
+    if (event.type.startsWith('playback_')) { this.speaker.onMedia(event); return; }
+    this.companion.touch(this.r);
+    if (event.type === 'speech_started') {
+      // Barge-in: new speech fences every older reply, readback and stream.
+      if (this.speaker.speaking() || this.conversing) this.speaker.interrupt();
+      const d = this.r.decision;
+      if (d?.state === 'presenting' && !d.readback_finished) d.readback_interrupted = true;
+      this.erase();
+      const result = this.turns.onset(event.utterance_id);
+      if (result.failed) { this.failed(result.reason); return; }
+      this.audio.set(event.utterance_id, []);
+      this.client({ type: 'input_audio_buffer.speech_started', item_id: event.utterance_id });
+    } else if (event.type === 'utterance_audio') {
+      const chunks = this.audio.get(event.utterance_id);
+      if (!chunks) return; // audio of a failed or superseded capture
+      if (!this.turns.audio(event.utterance_id, event.audio.length)) {
+        this.audio.delete(event.utterance_id);
+        if (!this.turns.pending()) this.failed(this.turns.group?.reason || 'voice_capture_failed');
+        return;
+      }
+      chunks.push(event.audio);
+      if (chunks.reduce((n, c) => n + c.length, 0) > MAX_STT_BYTES) this.failed(this.turns.fail('voice_utterance_too_large')?.reason);
+    } else if (event.type === 'speech_stopped') {
+      if (event.reason === 'max_duration') { this.failed(this.turns.fail('voice_utterance_too_long')?.reason); return; }
+      const attempt = this.turns.stopped(event.utterance_id);
+      if (attempt && typeof attempt === 'object') { this.failed(attempt.reason); return; }
+      if (attempt) this.companion.track(this.transcribe(event.utterance_id, attempt));
+    }
+  }
+  erase(keep = null) {
+    for (const id of [...this.audio.keys()]) if (!this.turns.slots.has(id) && id !== keep) this.audio.delete(id);
+  }
+  // ---- recognition -----------------------------------------------------
+  async transcribe(utteranceId, attempt) {
+    const audio = Buffer.concat(this.audio.get(utteranceId) || []);
+    if (!this.count('stt')) { this.failed(this.turns.fail('voice_session_stt_limit')?.reason); return; }
+    let text;
+    try { text = await this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs: 12000 }); }
+    catch (error) {
+      if (this.closed) return;
+      const failure = this.turns.fail(error.code || 'voice_stt_failed', utteranceId, attempt);
+      if (failure) this.failed(failure.reason);
+      return;
+    } finally { this.audio.delete(utteranceId); }
+    if (this.closed || !this.turns.recognized(utteranceId, attempt, text)) {
+      if (!this.turns.pending() && this.turns.group?.reason === 'voice_transcript_empty') this.failed('voice_transcript_empty');
+      return;
+    }
+    this.companion.recordInput(this.r, utteranceId, text);
+    this.client({ type: 'conversation.item.input_audio_transcription.completed', item_id: utteranceId, transcript: text });
+    this.tick();
+  }
+  failed(reason) {
+    if (!reason || this.closed) return;
+    this.erase();
+    this.companion.update(this.r, 'conversation', REPEAT, 'clarification');
+    this.say(REPEAT);
+  }
+  // ---- commit and conversation -------------------------------------------
+  // Called after every recognition and from the companion's 1 s sweep. The
+  // quiet grace is enforced by TurnGroups.commit(); a short timer re-checks.
+  tick() {
+    if (this.closed) return;
+    clearTimeout(this.timer);
+    const snapshot = this.turns.commit();
+    if (!snapshot) {
+      if (this.turns.pending() && !this.turns.speaking) { this.timer = setTimeout(() => this.tick(), 60); this.timer.unref?.(); }
+      return;
+    }
+    if (this.conversing === snapshot) return;
+    if (!this.count('groups')) { this.failed(this.turns.fail('voice_session_turn_limit')?.reason); return; }
+    this.r.quiet = false;
+    this.conversing = snapshot;
+    this.companion.track(this.respond(snapshot));
+  }
+  // The snapshot still owns the conversation: no speech since it committed,
+  // same generation, live session and control lease.
+  quiet(snapshot) {
+    return this.live() && this.turns.epoch === snapshot.epoch && this.turns.generation === snapshot.generation && !this.turns.speaking;
+  }
+  turn(snapshot) {
+    return { id: snapshot.id, text: snapshot.text, epoch: snapshot.epoch,
+      live: () => this.quiet(snapshot),
+      // Synchronous last guard immediately before a canonical mutation.
+      // Resolving the group here makes later speech a new follow-up.
+      admit: () => this.live() && this.turns.current(snapshot) && this.turns.resolve(snapshot) };
+  }
+  async respond(snapshot) {
+    try { await this.reason(snapshot); } finally { this.flush(); }
+  }
+  async reason(snapshot) {
+    const turn = this.turn(snapshot);
+    let result;
+    try {
+      result = await converse({ responses: this.responses, snapshot, owner: this.r.record.owner, now: this.now,
+        context: this.companion.history(this.r), guard: () => this.quiet(snapshot),
+        runTool: (name, args, call) => this.companion.voiceTool(this.r, turn, name, args, call),
+        count: kind => this.count(kind) });
+    } finally { if (this.conversing === snapshot) this.conversing = null; }
+    if (!this.quiet(snapshot)) return;
+    if (this.turns.current(snapshot)) this.turns.resolve(snapshot);
+    if (result.state === 'reply') {
+      // After an admitted effect, the receipt notice is server-rendered from
+      // actual receipt state; the model's completion text is not spoken.
+      if (result.effect || !result.text) return;
+      const id = 'reply_' + crypto.randomUUID();
+      this.companion.recordReply(this.r, id, result.text);
+      this.client({ type: 'response.output_text.done', response_id: id, item_id: id, text: result.text });
+      await this.speak(id, result.text, () => this.quiet(snapshot));
+    } else if (result.state === 'presented') {
+      await this.readback(result.decision.decision_id);
+    } else if (result.state === 'limit' || result.state === 'failed') {
+      const line = result.effect ? 'I could not finish the reply. Your request was submitted; check its status before repeating it.'
+        : 'I could not finish that reply. No new task was submitted. Please say it again.';
+      this.companion.update(this.r, 'conversation', line, result.reason || 'response_failed');
+      this.say(line);
+    }
+  }
+  async speak(id, text, guard = () => this.live()) {
+    this.client({ type: 'response.created', response: { id, metadata: { voice_turn: id, voice_playback_epoch: String(this.r.playbackEpoch) } } });
+    const result = await this.speaker.reply({ id, text, guard });
+    if (result.state === 'failed') this.companion.update(this.r, 'speech', 'Speech unavailable; read the reply.', 'speech_unavailable');
+    this.flush();
+    return result;
+  }
+  // Server-rendered lines (receipts, failures). Queued while the operator is
+  // speaking, a group is pending, or output is active; dropped after Stop.
+  say(text) {
+    if (this.closed || this.r.quiet) return;
+    this.notices.push(text); this.notices = this.notices.slice(-4);
+    this.flush();
+  }
+  flush() {
+    if (this.closed || this.r.quiet || !this.notices.length || this.turns.speaking || this.turns.pending()
+        || this.conversing || this.speaker.speaking() || !this.live()) return;
+    const text = this.notices.splice(0).join(' ');
+    const id = 'notice_' + crypto.randomUUID();
+    this.client({ type: 'response.output_text.done', response_id: id, item_id: id, text });
+    this.companion.track(this.speak(id, text));
+  }
+  // ---- spoken decisions -------------------------------------------------
+  async readback(decisionId, regenerate = true) {
+    const d = this.r.decision;
+    if (!d || d.decision_id !== decisionId) return;
+    const check = () => this.live() && this.r.decision === d && d.state === 'presenting' && !d.readback_interrupted
+      && d.expires_at > this.now() && !this.turns.speaking;
+    const result = await this.speaker.readback({ id: 'decision_' + d.decision_id, text: d.spoken_prompt, expiresAt: d.expires_at, check,
+      verify: (audio, { timeoutMs }) => {
+        if (!this.count('stt')) throw new SpeechError('protocol', 'voice_session_stt_limit');
+        // Isolated verification: no expected wording is supplied to STT, and
+        // the generated waveform never enters the operator-input path.
+        return this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs });
+      } });
+    if (result.state === 'drained' && check()) {
+      // Only a successful drained event arms the decision. Answer epoch must
+      // be strictly later than this armed epoch.
+      d.readback_finished = true; d.armed_epoch = this.turns.epoch; d.spoken_text = result.transcript;
+      this.client({ type: 'response.output_text.done', response_id: 'decision_' + d.decision_id, item_id: 'decision_' + d.decision_id, text: d.spoken_prompt });
+      return;
+    }
+    // One whole-readback regeneration after an eligible provider/transport
+    // failure only; never after interruption, mismatch or expiry.
+    if (regenerate && ['failed', 'unverified'].includes(result.state) && new SpeechError(result.kind || 'protocol').fallback && check()) {
+      this.speaker.interrupt();
+      return this.readback(decisionId, false);
+    }
+    if (result.state !== 'interrupted') {
+      d.readback_interrupted = true;
+      this.companion.update(this.r, 'decision', 'The spoken question could not be verified. Please answer it on your phone.', 'readback_unverified');
+    }
+  }
+  // ---- controls -----------------------------------------------------------
+  stop() {
+    this.r.quiet = true; this.notices = [];
+    this.speaker.interrupt();
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true; clearTimeout(this.timer);
+    this.turns.invalidate('voice_session_closed');
+    this.lifetime.abort();
+    try { this.speaker.interrupt(); } catch { /* link already gone */ }
+    this.audio.clear(); this.notices = [];
+  }
+}
+
+module.exports = { VoicePipeline, SESSION_LIMITS, REPEAT };

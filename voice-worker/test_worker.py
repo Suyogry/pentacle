@@ -1,60 +1,115 @@
 import asyncio
 import base64
+from fractions import Fraction
 import json
 from pathlib import Path
-from queue import Queue
 import tempfile
-import shutil
-import time
-from types import SimpleNamespace
 import unittest
 import uuid
 
 from aiohttp import ClientSession, web
-from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
-from engine import BoundedStreamer, ResidentEngine, SpeechFailure, choose_device
-from worker import Call, Service, credential
+from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from av import AudioFrame
+from endpoint import Endpointer, FRAME_BYTES, VAD_FRAME_BYTES
+from worker import Service, SpeechFailure, credential, frame_bytes
+
+LOUD = (b"\x00\x40" * (FRAME_BYTES // 2))
+QUIET = b"\0" * FRAME_BYTES
 
 
-class FakeEngine:
-    def __init__(self):
-        self.ready, self.active = True, None
-        self.info = {"model": "microsoft/VibeVoice-Realtime-0.5B", "device": "fixture"}
-        self.started = []
-        self.cancelled = False
+class EnergyVad:
+    """Deterministic stand-in: a 16 kHz frame is speech when it is not silent."""
 
-    async def stream(self, identity, text):
-        if self.active:
-            raise SpeechFailure("speech_busy")
-        self.active, self.cancelled = identity, False
-        self.started.append(text)
-        try:
-            # Distinct nonzero PCM in deliberately unaligned chunks.
-            for _ in range(6):
-                if self.cancelled:
-                    return
-                yield b"\x00\x10" * 1600
-                await asyncio.sleep(.005)
-        finally:
-            self.active = None
-
-    def cancel(self):
-        self.cancelled = True
-
-    async def close(self):
-        self.ready = False
+    def is_speech(self, frame, rate):
+        assert rate == 16000 and len(frame) == VAD_FRAME_BYTES
+        return any(frame)
 
 
-def stuck_child(commands, output):
-    identity, _ = commands.get()
-    output.put(("audio", identity, b"\0\0" * 100))
-    time.sleep(30)
+def run(pattern, tuning=None):
+    events = []
+    endpoint = Endpointer(lambda frame: any(frame), lambda kind, **f: events.append((kind, f)), tuning,
+                          new_id=iter(f"u{i}" for i in range(100)).__next__)
+    for voiced in pattern:
+        endpoint.push(LOUD if voiced else QUIET, (b"\x01\x00" if voiced else b"\0\0") * (VAD_FRAME_BYTES // 2))
+    return events
+
+
+def captured(events, utterance):
+    return sum(len(f["audio"]) for k, f in events if k == "utterance_audio" and f["utterance_id"] == utterance) // FRAME_BYTES
+
+
+class EndpointTests(unittest.TestCase):
+    def test_silence_and_short_blips_create_no_utterance(self):
+        self.assertEqual(run([0] * 200), [])
+        self.assertEqual(run([1, 1, 0, 0, 0, 1, 0, 0, 0, 0] * 20), [])
+
+    def test_onset_needs_three_of_five_and_includes_bounded_preroll(self):
+        events = run([0] * 30 + [1, 0, 1, 0, 1] + [1] * 20 + [0] * 45)
+        kinds = [k for k, _ in events]
+        self.assertEqual(kinds[0], "speech_started")
+        self.assertEqual(kinds[-1], "speech_stopped")
+        self.assertEqual(events[-1][1], {"utterance_id": "u0", "reason": "silence"})
+        # 15 preroll frames (300 ms, including the onset window) + 20 voiced + 45 trailing.
+        self.assertEqual(captured(events, "u0"), 15 + 20 + 45)
+
+    def test_trailing_silence_threshold_and_mid_utterance_pause(self):
+        events = run([1] * 5 + [0] * 44 + [1] * 5 + [0] * 44)
+        self.assertNotIn("speech_stopped", [k for k, _ in events])
+        events = run([1] * 5 + [0] * 45)
+        self.assertEqual([k for k, _ in events][-1], "speech_stopped")
+
+    def test_maximum_utterance_is_reported_not_split(self):
+        events = run([1] * 120, {"max_frames": 100})
+        stops = [f for k, f in events if k == "speech_stopped"]
+        self.assertEqual(stops[0], {"utterance_id": "u0", "reason": "max_duration"})
+        self.assertEqual(captured(events, "u0"), 100)
+
+    def test_reset_drops_capture_without_audio(self):
+        events = []
+        endpoint = Endpointer(lambda frame: any(frame), lambda kind, **f: events.append(kind))
+        for _ in range(4):
+            endpoint.push(LOUD, b"\x01\x00" * (VAD_FRAME_BYTES // 2))
+        endpoint.reset()
+        self.assertEqual(events, ["speech_started"])
+        with self.assertRaises(ValueError):
+            endpoint.push(LOUD[:10], b"")
+
+    def test_real_webrtc_vad_classifies_silence_as_non_speech(self):
+        import webrtcvad
+        vad = webrtcvad.Vad(1)
+        events = run_with(lambda f: vad.is_speech(f, 16000), [b"\0" * VAD_FRAME_BYTES] * 100)
+        self.assertEqual(events, [])
+
+
+def run_with(is_speech, frames16):
+    events = []
+    endpoint = Endpointer(is_speech, lambda kind, **f: events.append(kind))
+    for frame in frames16:
+        endpoint.push(QUIET, frame)
+    return events
+
+
+class ScriptedMic(MediaStreamTrack):
+    """48 kHz client microphone: `loud_frames` of signal, then silence."""
+    kind = "audio"
+
+    def __init__(self, loud_frames):
+        super().__init__()
+        self.loud_frames, self.pts = loud_frames, 0
+
+    async def recv(self):
+        await asyncio.sleep(0.02)
+        samples = 960
+        frame = AudioFrame(format="s16", layout="mono", samples=samples)
+        frame.planes[0].update((b"\x00\x30" if self.pts < self.loud_frames * samples else b"\0\0") * samples)
+        frame.sample_rate, frame.time_base, frame.pts = 48000, Fraction(1, 48000), self.pts
+        self.pts += samples
+        return frame
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.engine = FakeEngine()
-        self.service = Service(self.engine, "a" * 48, "pending")
+        self.service = Service("a" * 48, "pending", EnergyVad)
         self.runner = web.AppRunner(self.service.app())
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -88,6 +143,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(WSServerHandshakeError):
                 await self.http.ws_connect(self.base + f"/v1/calls/{identity}/control", headers=headers)
         self.assertIsNone(self.service.calls[identity].control)
+        async with self.http.get(self.base + "/v1/health") as response:
+            self.assertEqual(await response.json(), {"protocol": 2, "ready": True, "role": "media", "endpointing": "webrtcvad"})
 
     async def test_two_calls_limit_and_unknown_fields(self):
         await self.reserve()
@@ -97,39 +154,52 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.post(self.base + "/v1/calls", json={"call_id": str(uuid.uuid4()), "model": "malicious"}) as response:
             self.assertEqual(response.status, 400)
 
-    async def test_repeated_barge_in_same_playback_epoch_and_stale_release(self):
+    async def test_playback_generation_fencing_and_bounds(self):
         identity = await self.reserve()
         call = self.service.calls[identity]
-        for generation in (1, 2):
-            call.message({"type": "cancel", "call_id": identity, "epoch": 0, "media_generation": generation})
-            self.assertEqual(call.generation, generation)
-        call.message({"type": "cancel", "call_id": identity, "epoch": 0, "media_generation": 1})
-        self.assertEqual(call.generation, 2)
+        play = lambda segment, generation, audio, final=False: call.message({"type": "play", "call_id": identity,
+            "segment_id": segment, "generation": generation, "audio": base64.b64encode(audio).decode(), "final": final})
+        a = str(uuid.uuid4())
+        play(a, 0, LOUD * 2)
+        self.assertEqual(len(call.track.queue), 2)
+        call.message({"type": "clear", "call_id": identity, "generation": 1})
+        self.assertEqual(call.track.queue, [])
+        play(a, 0, LOUD)  # late audio for the fenced generation is dropped
+        self.assertEqual(call.track.queue, [])
+        call.message({"type": "clear", "call_id": identity, "generation": 1})  # not newer: ignored
         with self.assertRaises(SpeechFailure):
-            call.message({"type": "speak", "call_id": identity, "epoch": 0, "media_generation": 1,
-                "utterance_id": str(uuid.uuid4()), "response_id": "r1", "text": "stale", "verify_readback": False})
-        self.assertEqual(self.engine.started, [])
+            play(str(uuid.uuid4()), 2, LOUD)  # a generation the server never set
+        b = str(uuid.uuid4())
+        play(b, 1, LOUD[:100])
+        play(b, 1, b"", True)
+        self.assertEqual(len(call.track.queue), 2, "padded tail frame plus final marker")
+        with self.assertRaises(SpeechFailure):
+            play(b, 1, LOUD)  # segment already finished
+        for bad in (b"\x01", b"\0" * 9602):
+            with self.assertRaises(SpeechFailure):
+                play(str(uuid.uuid4()), 1, bad)
+        with self.assertRaises(SpeechFailure):
+            play(str(uuid.uuid4()), 1, b"", True)  # empty segment
+        with self.assertRaises(SpeechFailure):
+            call.message({"type": "play", "call_id": identity, "segment_id": str(uuid.uuid4()), "generation": 1, "audio": "!!", "final": False})
+        with self.assertRaises(SpeechFailure):
+            for _ in range(200):
+                play(str(uuid.uuid4()), 1, LOUD * 10)
+        with self.assertRaises(SpeechFailure):
+            call.message({"type": "speak", "call_id": identity, "text": "legacy"})
 
-    async def test_unready_never_reserves_or_runs_synthesis(self):
-        self.engine.ready = False
-        async with self.http.post(self.base + "/v1/calls", json={"call_id": str(uuid.uuid4())}) as response:
-            self.assertEqual(response.status, 503)
-        self.assertEqual(self.service.calls, {})
-
-    async def connected(self):
+    async def connected(self, mic):
         identity = await self.reserve()
         ws = await self.http.ws_connect(self.base + f"/v1/calls/{identity}/control", heartbeat=1)
         peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.peers.append(peer)
-        peer.addTrack(AudioStreamTrack())
+        peer.addTrack(mic)
         channel = peer.createDataChannel("oai-events")
         client_events = []
         channel.on("message", lambda raw: client_events.append(json.loads(raw)))
         await ws.send_json({"type": "event", "call_id": identity, "event": {"type": "session.updated"}})
         incoming = asyncio.Queue()
-        @peer.on("track")
-        def track(track):
-            incoming.put_nowait(track)
+        peer.on("track", lambda track: incoming.put_nowait(track))
         await peer.setLocalDescription(await peer.createOffer())
         async with self.http.post(self.base + f"/v1/calls/{identity}/offer", json={"sdp": peer.localDescription.sdp}) as response:
             self.assertEqual(response.status, 200)
@@ -138,37 +208,51 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         track = await asyncio.wait_for(incoming.get(), 3)
         for _ in range(150):
             if channel.readyState == "open" and any(e.get("type") == "session.updated" for e in client_events):
-                return identity, ws, peer, channel, track
+                return identity, ws, channel, track
             await asyncio.sleep(.02)
         self.fail("real loopback WebRTC data channel did not open")
 
-    async def test_real_webrtc_media_and_client_commands_are_inert(self):
-        identity, ws, peer, channel, track = await self.connected()
-        spoof = {"type": "speak", "call_id": identity, "utterance_id": str(uuid.uuid4()),
-            "response_id": "r1", "epoch": 0, "media_generation": 0, "text": "spoof", "verify_readback": False}
-        channel.send(json.dumps(spoof))
-        await asyncio.sleep(.05)
-        self.assertEqual(self.engine.started, [])
-        spoof["text"] = "fixture speech"
-        await ws.send_json(spoof)
-        types = set()
+    async def test_real_webrtc_capture_is_endpointed_and_client_messages_are_inert(self):
+        identity, ws, channel, track = await self.connected(ScriptedMic(loud_frames=25))
+        channel.send(json.dumps({"type": "play", "call_id": identity, "segment_id": str(uuid.uuid4()),
+                                 "generation": 0, "audio": base64.b64encode(LOUD).decode(), "final": True}))
+        kinds, audio = [], 0
+        while "speech_stopped" not in kinds:
+            message = await ws.receive_json(timeout=5)
+            kinds.append(message["type"])
+            if message["type"] == "utterance_audio":
+                audio += len(base64.b64decode(message["audio"]))
+        self.assertEqual(kinds[0], "speech_started")
+        self.assertNotIn("playback_started", kinds, "a client data-channel message never reaches playback")
+        self.assertGreaterEqual(audio, 20 * FRAME_BYTES)
+        self.assertEqual(audio % FRAME_BYTES, 0)
+        await ws.close()
+
+    async def test_real_webrtc_playback_reports_finished_after_every_frame(self):
+        identity, ws, channel, track = await self.connected(ScriptedMic(loud_frames=0))
+        segment = str(uuid.uuid4())
+        for final in (False, True):
+            await ws.send_json({"type": "play", "call_id": identity, "segment_id": segment, "generation": 0,
+                                "audio": base64.b64encode(LOUD * 5).decode(), "final": final})
+        events = {}
+
         async def control():
-            while "playback_finished" not in types:
+            while "playback_finished" not in events:
                 message = await ws.receive_json(timeout=3)
-                types.add(message["type"])
+                events[message["type"]] = message
+
         async def receive():
-            heard = False
-            for _ in range(100):
+            heard = 0
+            for _ in range(150):
                 frame = await asyncio.wait_for(track.recv(), 3)
-                heard |= bool(abs(frame.to_ndarray().astype("int32")).max() > 100)
-                if heard and "playback_finished" in types:
-                    return heard
+                heard += any(frame_bytes(frame))
+                if "playback_finished" in events:
+                    break
             return heard
-        done, heard = await asyncio.gather(control(), receive())
-        self.assertTrue(heard)
-        self.assertIn("input_audio", types)
-        self.assertIn("playback_started", types)
-        self.assertEqual(self.engine.started, ["fixture speech"])
+        _, heard = await asyncio.gather(control(), receive())
+        self.assertGreater(heard, 0)
+        self.assertEqual(events["playback_started"]["segment_id"], segment)
+        self.assertEqual(events["playback_finished"]["frames"], 10)
         await ws.close()
         for _ in range(50):
             if identity not in self.service.calls:
@@ -176,93 +260,59 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.01)
         self.assertNotIn(identity, self.service.calls)
 
-    async def test_expired_held_readback_cannot_play(self):
-        identity = await self.reserve()
-        call = self.service.calls[identity]
-        u = {"utterance_id": str(uuid.uuid4()), "response_id": "r1", "epoch": 0,
-            "media_generation": 0, "held": b"\0\0", "held_until": time.monotonic() - 1}
-        call.utterance = u
-        with self.assertRaises(SpeechFailure):
-            call.message({"type": "release_readback", "call_id": identity,
-                **{k: u[k] for k in ("utterance_id", "response_id", "epoch", "media_generation")}})
-        self.assertTrue(call.track.queue.empty())
 
-    async def test_readback_is_held_until_explicit_verified_release(self):
-        identity, ws, peer, channel, track = await self.connected()
-        u = {"utterance_id": str(uuid.uuid4()), "response_id": "r1", "epoch": 0, "media_generation": 0}
-        await ws.send_json({"type": "speak", "call_id": identity, **u, "text": "Do not delete production.", "verify_readback": True})
-        total = 0
-        while True:
-            message = await ws.receive_json(timeout=3)
-            self.assertNotEqual(message["type"], "playback_started")
-            if message["type"] == "readback_audio":
-                total += len(base64.b64decode(message["audio"]))
-                if message["final"]:
-                    break
-        self.assertGreater(total, 0)
-        self.assertTrue(self.service.calls[identity].track.queue.empty())
-        await ws.send_json({"type": "release_readback", "call_id": identity, **u})
-        while True:
-            message = await ws.receive_json(timeout=3)
-            if message["type"] == "playback_started":
-                break
-        await ws.close()
-
-    async def test_hung_owned_child_is_terminated_on_cancel(self):
-        engine = ResidentEngine("unused")
-        engine.process = engine.context.Process(target=stuck_child, args=(engine.commands, engine.output))
-        engine.process.start()
-        engine.ready = True
-        stream = engine.stream("test", "test")
-        await asyncio.wait_for(anext(stream), 5)
-        started = time.monotonic()
-        await stream.aclose()
-        await engine.close()
-        self.assertFalse(engine.process.is_alive())
-        self.assertFalse(engine.ready)
-        self.assertLess(time.monotonic() - started, 5)
-
-    async def test_node_adapter_and_real_worker_interoperate_over_webrtc(self):
+    async def test_node_controller_and_real_worker_complete_a_cloud_turn_over_webrtc(self):
+        import os
+        import shutil
         with tempfile.TemporaryDirectory() as root:
             key = Path(root) / "key"
             key.write_text("a" * 48)
             key.chmod(0o600)
-            child = await asyncio.create_subprocess_exec(shutil.which("node"),
-                str(Path(__file__).with_name("test_node_bridge.cjs")), self.base, str(key),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            node = os.environ.get("PENTACLE_TEST_NODE") or shutil.which("node")
+            child = await asyncio.create_subprocess_exec(node, str(Path(__file__).with_name("test_node_bridge.cjs")),
+                self.base, str(key), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
-                first = await asyncio.wait_for(child.stdout.readline(), 5)
-                url = json.loads(first)["url"]
+                ready = json.loads(await asyncio.wait_for(child.stdout.readline(), 10))
+                self.assertTrue(ready["ready"], "Node probed the real worker's media health")
                 peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
                 self.peers.append(peer)
-                peer.addTrack(AudioStreamTrack())
+                peer.addTrack(ScriptedMic(loud_frames=40))
                 channel = peer.createDataChannel("oai-events")
                 events, incoming = [], asyncio.Queue()
                 channel.on("message", lambda raw: events.append(json.loads(raw)))
                 peer.on("track", lambda track: incoming.put_nowait(track))
                 await peer.setLocalDescription(await peer.createOffer())
-                headers = {"Authorization": "Bearer fixture-only"}
-                async with self.http.post(url + "/offer", headers=headers, json={"sdp": peer.localDescription.sdp}) as response:
-                    self.assertEqual(response.status, 200)
+                async with self.http.post(ready["url"] + "/offer", json={"sdp": peer.localDescription.sdp}) as response:
+                    self.assertEqual(response.status, 200, await response.text())
                     answer = await response.json()
                 await peer.setRemoteDescription(RTCSessionDescription(sdp=answer["sdp"], type="answer"))
-                track = await asyncio.wait_for(incoming.get(), 3)
-                for _ in range(150):
-                    if any(e["type"] == "session.updated" for e in events):
+                track = await asyncio.wait_for(incoming.get(), 5)
+                heard = 0
+                for _ in range(600):
+                    frame = await asyncio.wait_for(track.recv(), 3)
+                    samples = frame_bytes(frame)
+                    heard += max(abs(int.from_bytes(samples[i:i + 2], "little", signed=True)) for i in range(0, len(samples), 2)) > 1000
+                    if heard > 10 and any(e.get("type") == "output_audio_buffer.stopped" for e in events):
+                        break
+                async with self.http.get(ready["url"] + "/state") as response:
+                    state = await response.json()
+                self.assertEqual(len(state["messages"]), 1, state)
+                self.assertIn("do not modify production", state["messages"][0])
+                self.assertEqual(state["responses"], 2)
+                self.assertGreaterEqual(state["stt"][0], 20 * FRAME_BYTES, "endpointed utterance reached STT as one WAV")
+                self.assertTrue(any("Pentacle accepted the request" in text for text in state["tts"]))
+                self.assertGreater(heard, 10, "receipt speech was audible over the real WebRTC track")
+                types = [e.get("type") for e in events]
+                for expected in ("session.updated", "input_audio_buffer.speech_started",
+                                 "conversation.item.input_audio_transcription.completed", "output_audio_buffer.started"):
+                    self.assertIn(expected, types)
+                async with self.http.get(ready["url"] + "/close") as response:
+                    self.assertEqual((await response.json())["state"], "closed")
+                for _ in range(100):
+                    if not self.service.calls:
                         break
                     await asyncio.sleep(.02)
-                self.assertTrue(any(e["type"] == "session.updated" for e in events), "startup event must survive data-channel negotiation")
-                async with self.http.post(url + "/reply", headers=headers, json={}) as response:
-                    self.assertEqual(response.status, 200)
-                heard = False
-                for _ in range(100):
-                    frame = await asyncio.wait_for(track.recv(), 3)
-                    heard |= bool(abs(frame.to_ndarray().astype("int32")).max() > 100)
-                    if heard and any(e["type"] == "output_audio_buffer.stopped" for e in events):
-                        break
-                self.assertTrue(heard)
-                self.assertTrue(any(e["type"] == "response.created" and e["response"]["metadata"]["voice_playback_epoch"] == "0" for e in events))
-                self.assertEqual(self.engine.started, ["Synthetic integrated speech."])
+                self.assertEqual(self.service.calls, {}, "End released the worker call")
             finally:
                 child.terminate()
                 try:
@@ -271,41 +321,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     child.kill()
                     await child.communicate()
 
-    async def test_cancel_interrupts_a_hung_active_stream_without_caller_aclose(self):
-        engine = ResidentEngine("unused")
-        engine.process = engine.context.Process(target=stuck_child, args=(engine.commands, engine.output))
-        engine.process.start()
-        engine.ready = True
-        stream = engine.stream("test", "test")
-        try:
-            await asyncio.wait_for(anext(stream), 5)
-            engine.cancel()
-            with self.assertRaises(SpeechFailure):
-                await asyncio.wait_for(anext(stream), 3)
-            self.assertFalse(engine.ready)
-        finally:
-            await stream.aclose()
-            await engine.close()
-        self.assertFalse(engine.process.is_alive())
-
 
 class PolicyTests(unittest.TestCase):
-    def test_explicit_device_never_falls_back(self):
-        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False), backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
-        self.assertEqual(choose_device("auto", torch), "cpu")
-        with self.assertRaises(SpeechFailure):
-            choose_device("cuda", torch)
-
-    def test_stalled_vendor_sink_is_bounded(self):
-        import threading
-        import torch
-        output = Queue(maxsize=1)
-        output.put("full")
-        sink = BoundedStreamer(output, threading.Event(), "id")
-        with self.assertRaises(SpeechFailure):
-            sink.put(torch.zeros((1, 2400)), torch.tensor([0]))
-        self.assertEqual(output.qsize(), 1)
-
     def test_unsafe_credential_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             p = Path(root) / "key"
@@ -315,6 +332,33 @@ class PolicyTests(unittest.TestCase):
             p.chmod(0o644)
             with self.assertRaises(SpeechFailure):
                 credential(str(p))
+
+    def test_default_port_differs_from_web_host_and_override_wins(self):
+        import os
+        import re
+        from unittest.mock import patch
+        import worker
+
+        def bind(extra):
+            captured = {}
+
+            def capture(app, **kwargs):
+                captured.update(kwargs)
+
+            with tempfile.TemporaryDirectory() as root:
+                key = Path(root) / "key"
+                key.write_text("a" * 48)
+                key.chmod(0o600)
+                env = {"PENTACLE_SPEECH_TOKEN_FILE": str(key), **extra}
+                with patch.dict(os.environ, env, clear=True), patch.object(worker.web, "run_app", capture):
+                    worker.main()
+            return captured["host"], captured["port"]
+
+        index = (Path(__file__).resolve().parent.parent / "server" / "index.js").read_text()
+        web_port = int(re.search(r"const DEFAULT_PORT = (\d+);", index).group(1))
+        self.assertEqual(bind({}), ("127.0.0.1", 7798))
+        self.assertNotEqual(bind({})[1], web_port)
+        self.assertEqual(bind({"PENTACLE_SPEECH_PORT": "18798"}), ("127.0.0.1", 18798))
 
 
 if __name__ == "__main__":

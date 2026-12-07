@@ -67,6 +67,21 @@ test('checking setup never opens a microphone or creates a provider session', as
   h.controller.destroy();
 });
 
+test('ready status discloses the AI-generated voice and cloud processing before any microphone use', async () => {
+  const h = harness();
+  h.routes.set('/api/voice/v1/status', async () => response({ protocol: 1, enabled: true, ready: true, backend_connected: true,
+    assistant_available: true, speaking: { route: 'cloud', ai_generated: true } }));
+  await h.controller.check();
+  assert.equal(h.controller.state().phase, 'ready');
+  assert.match(h.controller.state().notice, /AI-generated voice/);
+  assert.match(h.controller.state().notice, /cloud provider/);
+  assert.equal(h.micCalls(), 0);
+  h.routes.set('/api/voice/v1/status', async () => response({ protocol: 1, enabled: true, ready: false, reason: 'voice_media_unavailable' }));
+  await h.controller.check();
+  assert.match(h.controller.state().error, /media worker/);
+  h.controller.destroy();
+});
+
 test('disabled and unauthenticated status fail closed with actionable guidance', async () => {
   const h = harness();
   h.routes.set('/api/voice/v1/status', async () => response({ protocol: 1, enabled: false, ready: false, reason: 'disabled' }));

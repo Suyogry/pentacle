@@ -2,16 +2,16 @@
 id: spec_pentacle__vibevoice_speech
 title: Portable local VibeVoice speech for the voice companion
 type: spec
-status: in_progress
+status: deprecated
 canonical: false
 created_at: '2026-12-02'
-updated_at: '2026-12-03'
-source_path: work/in_progress/pentacle__vibevoice_speech/spec.md
+updated_at: '2026-12-06'
+source_path: work/deprecated/pentacle__vibevoice_speech/spec.md
 machine: local
 owner: maintainer
 tags: [pentacle, voice]
 summary: Optional local speech synthesis with portable device selection and unchanged command authority.
-related: [spec_pentacle__voice_companion]
+related: [spec_pentacle__voice_companion, spec_pentacle__speech_routing]
 ---
 
 # Goal and ownership
@@ -154,44 +154,23 @@ Windows/CUDA/MPS combinations remain unqualified, not automatically supported.
 Full conversation API credentials, native SDK/device/CarPlay entitlement and live
 acoustic/noisy-car acceptance remain prerequisites of the active parent work.
 
-## Current checkpoint
+## Disposition
 
-Independent spec QA ACCEPT recorded Dec 2 before implementation (spec hash
-29424facccb4f52856e2d3d4cf315ad84c87a373b3f06dda58979cf1c9d28b6f,
-protocol hash cbbf073a87e4e6f096cd7c2a53678d2be4d726dea8bce3a44103bd3a1f8582dd).
-Optional worker, primary-WS adapter, controller integration, readiness and setup
-are implemented on the isolated branch. Original installation remains unchanged.
+Deprecated on 2026-12-06; successor spec_pentacle__speech_routing. The user chose
+local-first STT and TTS on a separately operated service with cloud fallback, and
+the accepted routing spec retires home-host VibeVoice inference. Its Wave 1
+replaced this item's combined Realtime/local-synthesis path in place on
+feat/voice-companion: worker.py became media-only and engine.py, external.py,
+prepare_assets.py, smoke.py, the 1.5B adapter and docs/local_speech.md were removed
+with their tests. b138e12bf3b35bafed10fd5932357b77a0d200a4 is the rollback commit
+and remains the last candidate of this item.
 
-Builder evidence: 80 focused Node checks; 17 optional worker checks passed; actual Node/worker/aiortc boundary with synthetic TTS; real
-pinned 0.5B inference on macOS arm64/MPS. One short steady-state probe measured
-120 ms first chunk, with short-probe RTF varying 0.974–1.16 after warmup.
-The latest actual model cancellation completed in 148 ms; a subsequent synthetic
-utterance also completed. A factor above 1 is reported as a performance warning. These are TTS measurements, not
-full conversation, accuracy or CarPlay qualification. Other OS/device cells and
-an actual external 1.5B implementation remain unqualified.
+Accepted evidence keeps its original bounds: spec QA (Dec 2), source review
+accepting the b138e12b repair (Dec 3) and the supported npm gate on b138e12b.
+Real MPS synthesis measurements describe VibeVoice itself and may inform the
+user's separate Mac service; they do not qualify any Pentacle route. Not shipped,
+never pushed or activated. Live/native acceptance stays in the parent item.
 
-Builder failures retained: newest Diffusers conflicts with the vendor-required
-Transformers; initially pinned compatible 0.35.2; advisory review then selected compatible
-patched 0.39.0, with actual MPS synthesis/cancellation repeated. Current restricted PyTorch cache loading
-required an allowlisted inert ModelOutput container adapter; weights_only stays
-true and the official voice digest is checked. First integrated media check found
-missing playback event names in the worker allowlist; fixed and replayed the same
-real media fixture. Repeated interruption, stale audio, generated-readback input
-separation, exact negation checks and hung model cancellation have focused proof.
-
-Parent server1661d55c and mobile6d672bc source reviews remain accepted within their
-original bounds; parent server full supported npm gate passed. Candidate6f11dfea passed the supported full npm gate (268 test files;
-attempt7f113c83-625d-42e8-99db-c7820b424a05) and independent source review
-rejected two reproduced lifecycle defects: abandoned admission slots and an
-unhandled verification rejection after control loss. A bounded repair retires
-matching provider errors and controller timeouts, invalidates closed readbacks,
-and contains asynchronous verification failure. Four targeted wire regressions
-were added; 84 focused Node and 17 worker checks pass. Diffusers0.39 real MPS
-inference/cancellation also pass. Metadata validation found the auxiliary wire
-contract belonged under _artifacts; it was relocated and its public link repaired.
-The finite next checkpoint is delta QA and final supported regression on this
-repair, preserving unchanged accepted media/security surfaces.
-Live API, native SDK/signing/entitlement/device and acoustic acceptance stay in
-the parent work. No API credential, microphone capture, paid session, service
-activation, push or merge is claimed. Raw evidence is retained privately outside
-the checkout; next: finish final gates, freeze candidate and independent review.
+Retrospective: the combined design coupled recognition, conversation and
+synthesis to one provider session, which made a local/cloud split a rewrite
+rather than a configuration change. Separate capabilities from the start.

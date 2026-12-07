@@ -203,6 +203,27 @@
     "status": "stable"
   },
   {
+    "id": "spec_pentacle__speech_routing",
+    "path": "work/in_progress/pentacle__speech_routing/spec.md",
+    "title": "Local-first STT and TTS with cloud fallback",
+    "type": "spec",
+    "canonical": false,
+    "updated_at": "2026-12-06",
+    "source_path": "work/in_progress/pentacle__speech_routing/spec.md",
+    "tags": [
+      "pentacle"
+    ],
+    "summary": "Separate speech services from conversation reasoning and route each capability independently.",
+    "related": [
+      "work_pentacle__speech_routing",
+      "spec_pentacle__voice_companion",
+      "spec_pentacle__vibevoice_speech"
+    ],
+    "status": "in_progress",
+    "machine": "local",
+    "owner": "maintainer"
+  },
+  {
     "id": "spec_pentacle__upstream_sync_20261121",
     "path": "work/in_progress/pentacle__upstream_sync_20261121/spec.md",
     "title": "Merge official Pentacle updates into the personal fork",
@@ -218,6 +239,24 @@
     "related": [
       "work_pentacle__upstream_sync_20261121"
     ],
+    "status": "in_progress",
+    "machine": "local",
+    "owner": "maintainer"
+  },
+  {
+    "id": "spec_pentacle__voice_companion",
+    "path": "work/in_progress/pentacle__voice_companion/spec.md",
+    "title": "Optional conversational voice companion",
+    "type": "spec",
+    "canonical": false,
+    "updated_at": "2026-12-06",
+    "source_path": "work/in_progress/pentacle__voice_companion/spec.md",
+    "tags": [
+      "pentacle",
+      "voice"
+    ],
+    "summary": "Add an optional interruptible voice companion attached to the existing persistent assistant.",
+    "related": [],
     "status": "in_progress",
     "machine": "local",
     "owner": "maintainer"
@@ -323,6 +362,25 @@
     "owner": "dot"
   },
   {
+    "id": "work_pentacle__speech_routing",
+    "path": "work/in_progress/pentacle__speech_routing/summary.md",
+    "title": "Local-first STT and TTS with cloud fallback",
+    "type": "work",
+    "canonical": false,
+    "updated_at": "2026-12-06",
+    "source_path": "work/in_progress/pentacle__speech_routing/summary.md",
+    "tags": [
+      "pentacle"
+    ],
+    "summary": "Separate speech services from conversation reasoning and route each capability independently.",
+    "related": [
+      "spec_pentacle__speech_routing"
+    ],
+    "status": "in_progress",
+    "machine": "local",
+    "owner": "maintainer"
+  },
+  {
     "id": "work_pentacle__upstream_sync_20261121",
     "path": "work/in_progress/pentacle__upstream_sync_20261121/summary.md",
     "title": "Merge official Pentacle updates into the personal fork",
@@ -337,6 +395,26 @@
     "summary": "Integrate current official main while preserving fork security, desktop compatibility, and feature branches.",
     "related": [
       "spec_pentacle__upstream_sync_20261121"
+    ],
+    "status": "in_progress",
+    "machine": "local",
+    "owner": "maintainer"
+  },
+  {
+    "id": "work_pentacle__voice_companion",
+    "path": "work/in_progress/pentacle__voice_companion/summary.md",
+    "title": "Optional conversational voice companion",
+    "type": "work",
+    "canonical": false,
+    "updated_at": "2026-12-06",
+    "source_path": "work/in_progress/pentacle__voice_companion/summary.md",
+    "tags": [
+      "pentacle",
+      "voice"
+    ],
+    "summary": "Server-owned conversational voice and native CarPlay client integration.",
+    "related": [
+      "spec_pentacle__voice_companion"
     ],
     "status": "in_progress",
     "machine": "local",

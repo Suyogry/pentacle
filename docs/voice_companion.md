@@ -1,6 +1,6 @@
 # Optional conversational voice companion
 
-The voice companion is a separate conversational model attached to your existing
+The voice companion is a conversational layer attached to your existing
 persistent assistant. It can submit spoken tasks, read agent status, explain
 results, hold side conversations, and relay answers to ordinary pending questions.
 The persistent assistant still owns execution, delegation and task policy. Existing
@@ -11,38 +11,70 @@ from a live voice or CarPlay qualification. See the acceptance boundary below.
 
 ## What runs where
 
-The iPhone or browser exchanges live audio with OpenAI over WebRTC. The existing
-Pentacle web host keeps the API key, owns the authenticated provider sideband,
-tracks voice conversations in a private SQLite journal, and uses its existing
-authenticated daemon connection. A native iPhone client connects to that same
-web host over private HTTPS, for example through Tailscale Serve. No room-mic
-service or new public daemon listener is needed.
+The phone or browser sends and receives audio over WebRTC with Pentacle's **home
+server** only. On the home server:
 
-The initial provider is OpenAI Realtime (`gpt-realtime-2.1` by default). GPT-Live
-was evaluated, but its transcript fragments do not provide the same finalized
-input-item boundary. Realtime's committed audio and finalized ASR events let the
-server bind an instruction to an exact user turn. This improves admission; speech
-recognition and semantic turn detection remain probabilistic and need live testing.
+| Part | Role |
+| --- | --- |
+| Media worker (`voice-worker/worker.py`) | Terminates WebRTC, detects where each utterance starts and ends (WebRTC VAD), and plays audio it is given. Runs no speech model and holds no credentials beyond its own loopback token. |
+| Web host (Node) | Owns sessions, turn authority, the OpenAI API key, conversation state, task dispatch and receipts. |
+| Speech-to-text | One completed utterance per request to OpenAI `/v1/audio/transcriptions`. |
+| Conversation | OpenAI Responses API (`store: false`); Pentacle keeps the bounded history. |
+| Text-to-speech | Streamed PCM from OpenAI `/v1/audio/speech`. |
 
-Audio is processed by OpenAI and incurs API usage charges. A signed-in Codex or
-Claude CLI does not provide the voice service's API credential. Eligible ChatGPT
+Recognition, conversation and speech output are separately configured. Speech
+services return audio or text only; they receive no task, daemon or tool authority.
+A native iPhone client connects to the same web host over private HTTPS, for
+example through Tailscale Serve. No room-mic service or public listener is needed.
+
+Audio and text are processed by OpenAI and incur API usage charges. A signed-in
+Codex or Claude CLI does not provide this API credential. Eligible ChatGPT
 Pro/Business plans may have API credits that must first be activated for an API
-organization; model/project access still applies. See [API credit benefits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
+organization; see [API credit benefits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
+The speaking voice is AI-generated; the Voice page says so before you start.
+
+A local-first option, where a separately operated speech service (for example on
+a Mac) handles STT and TTS with automatic cloud fallback, is planned and not yet
+implemented. Its interface contract is in
+[the speech routing work item](../process/work/in_progress/pentacle__speech_routing/_artifacts/mac_service_contract.md).
 
 ## Server setup
 
 Requires Node **22.13+**, the existing authenticated web host and daemon, an enabled
-canonical assistant composite, and an OpenAI project key with access to the selected
-Realtime and transcription models. The optional journal uses Node's built-in
+canonical assistant composite, Python **3.13** for the media worker, and an OpenAI
+project key with access to the models you choose. The journal uses Node's built-in
 `node:sqlite`; Node 22 may print its experimental warning. No npm runtime package
-is added. The ordinary host's existing Node support is unaffected while voice is off.
+is added, and the ordinary host is unaffected while voice is off.
 
-Create a dedicated private state directory and a private key file outside the
-checkout. Enter the key with a private editor or secret manager rather than in
-shell history. The file must be an owner-owned regular file, mode `0600`, with no
-symlink and a single nonempty value. Do not commit it.
+### Media worker
 
-Set these in the environment that **actually launches the web host**:
+Install the worker into its own environment outside the checkout. It needs no
+GPU, PyTorch or model downloads:
+
+```sh
+python3.13 -m venv "$HOME/.local/share/pentacle-voice-media/venv"
+"$HOME/.local/share/pentacle-voice-media/venv/bin/python" -m pip install -r voice-worker/requirements.txt
+```
+
+Create a private worker token: an owner-owned regular file, mode `0600`, holding
+one value of 32–256 characters from `A-Z a-z 0-9 _ -`. The worker and web host
+both read it. Never paste it into a browser, client, repository or chat.
+
+```sh
+PENTACLE_SPEECH_TOKEN_FILE=<absolute-private-token-file> \
+  "$HOME/.local/share/pentacle-voice-media/venv/bin/python" voice-worker/worker.py
+```
+
+The worker binds `127.0.0.1:7798` by default (`PENTACLE_SPEECH_BIND`,
+`PENTACLE_SPEECH_PORT` override it; the bind address must be loopback). It
+accepts only authenticated requests with its exact Host and no browser Origin.
+Do not publish its port.
+
+### Web host
+
+Create a dedicated private state directory and a private OpenAI key file outside
+the checkout (owner-owned, mode `0600`, no symlink, one value). Set these in the
+environment that **actually launches the web host**:
 
 ```sh
 export PENTACLE_VOICE_ENABLED=1
@@ -50,14 +82,21 @@ export PENTACLE_VOICE_ORIGIN=https://home.example-tailnet.ts.net
 export PENTACLE_VOICE_ASSISTANT_STREAM=home:assistant
 export PENTACLE_VOICE_STATE_DIR="$HOME/.local/state/pentacle-voice"
 export PENTACLE_VOICE_OPENAI_KEY_FILE="$HOME/.config/pentacle-voice/openai.key"
+export PENTACLE_VOICE_MEDIA_TOKEN_FILE=<same-private-token-file-as-the-worker>
+export PENTACLE_VOICE_REASONING_MODEL=<responses-model>
+export PENTACLE_VOICE_CLOUD_STT_MODEL=<transcription-model>
+export PENTACLE_VOICE_CLOUD_TTS_MODEL=<speech-model>
+export PENTACLE_VOICE_CLOUD_TTS_VOICE=<voice-name>
 ```
 
-Replace the origin and stream with your actual values. The origin must be a bare
-HTTPS origin without a trailing slash; HTTP is admitted only for a literal
-loopback/localhost development origin. `OPENAI_API_KEY` in the server environment
-is an alternative; the private file takes precedence. `PENTACLE_VOICE_MODEL` may
-select another available `gpt-realtime*` model. Input transcription is configured
-as `gpt-4o-transcribe`; account access to both models must be verified live.
+Replace every value with your own. No model or voice is chosen for you: a missing
+one leaves Voice in setup with a message naming it. The origin must be a bare HTTPS
+origin without a trailing slash; HTTP is admitted only for a literal loopback
+development origin. `OPENAI_API_KEY` in the server environment is an alternative;
+the private file takes precedence. `PENTACLE_VOICE_MEDIA_URL` changes the worker
+address (default `http://127.0.0.1:7798`; loopback IP literals only). The reasoning
+model must support Responses function calling; account access to each model is
+verified only by a real request.
 
 The state directory must be private (`0700`) and outside the source checkout.
 Start only one voice-enabled web host against it. For a Tailscale installation,
@@ -65,141 +104,129 @@ use the existing web host's `--auth tailscale`, exact login allowlist and canoni
 `--origin` configuration. The proxy must preserve the canonical Host header.
 Tailscale Serve is private; Funnel is not part of this setup. For token mode,
 start with the existing `--token-file` web login. Voice refuses unauthenticated
-loopback mode too. The daemon credential remains a distinct server-side credential.
+loopback mode too. Changing a shell variable does not reconfigure a running host.
 
-After starting that host, sign in and select **Settings → Voice companion → Talk
-to Pentacle**, or open `/voice/`. Checking setup never records audio or starts a
-paid provider session. Select **Start conversation** explicitly. The browser
-requires HTTPS or localhost and microphone permission.
+After starting both, sign in and select **Settings → Voice companion → Talk to
+Pentacle**, or open `/voice/`. Checking setup never records audio or makes a paid
+request. Select **Start conversation** explicitly. The browser requires HTTPS or
+localhost and microphone permission.
 
 For native iPhone setup, use the matching Pentacle Mobile voice-companion build.
 Enter this **web host's** HTTPS origin and web-login token in the native voice
-settings, or choose Tailscale identity mode. This is not the daemon's enrollment
-credential. The native client stores its voice setup in the device Keychain and
-never receives the OpenAI key. Native CarPlay requires the separate iOS build,
-entitlement and qualification described in the mobile repository's voice guide.
+settings, or choose Tailscale identity mode. The native client never receives the
+OpenAI key. Native CarPlay requires the separate iOS build, entitlement and
+qualification described in the mobile repository's voice guide.
 
 ## Conversation and task behavior
 
-The server disables automatic provider responses. It waits for both
-`input_audio_buffer.committed` and
-`conversation.item.input_audio_transcription.completed` for the same audio item.
-Only then does it create a correlated model response. Partial transcripts,
-assistant speech, invented tool arguments and uncorrelated responses cannot
-become task instructions. Missing/failed ASR asks for repetition. A new speech
-start invalidates older, undispatched calls; pending speech and its correction
-are retained together. A correction after dispatch is a new instruction, not an
-automatic undo of work already accepted.
+The media worker reports speech start, the utterance audio and speech end. Each
+utterance gets a slot in a **turn group** the moment speech starts, before any
+recognition result can return. A group commits only when every slot, in the order
+spoken, has a complete non-empty final transcript, nobody is speaking, and a 250 ms
+quiet grace has passed. Out-of-order results cannot release an earlier part.
+
+If any part fails — recognition error, empty result after detected speech, capture
+too long or too large — the **whole group** is discarded and you are asked to
+repeat it. "Send it" followed by a failed "don't" never sends. New speech before a
+task is dispatched extends the group and fences any reasoning already under way,
+so a late correction is included in the one instruction that is sent. A
+correction after dispatch is a new follow-up, not an undo.
+
+Each committed group gets at most 6 reasoning rounds, 8 tool calls, 512 output
+tokens per round, 64 KiB of context and 25 seconds (10 per round). Only a
+completed response can reach a tool; failed, truncated or unsupported output
+cannot. The server checks the group is still current after every wait and once
+more, synchronously, immediately before any canonical send. At most one new task
+is dispatched per group; a repeated call returns the recorded receipt.
 
 The companion forwards the original finalized words, including restrictions and
-negations, through canonical assistant intake. Stable message/request identities
-are written before dispatch. Follow-ups use a task reference constrained to this
-operator's voice conversation. General discussion stays with the voice companion.
-Each tool call returns promptly while the daemon and workers continue independently.
+negations, through canonical assistant intake with stable message/request IDs
+written before dispatch. Follow-ups use a task reference constrained to this
+operator's voice conversation. Receipt announcements ("Pentacle accepted the
+request…") are rendered by the server from the actual receipt, not by the model.
+An uncertain send is checked using the original daemon receipt; absence of a
+receipt never authorizes resubmission. `accepted`, `acknowledged`,
+`reply_received` and `outcome_reported` remain different states.
 
-An uncertain send is checked using the original daemon receipt. Absence of a
-receipt never authorizes automatic resubmission. Typed, correlated canonical
-assistant publications supply result updates; raw terminal output is not read
-aloud. `accepted`, `acknowledged`, `reply_received`, and `outcome_reported` remain
-different states. A spoken acknowledgment does not prove task completion.
+**Mute** stops microphone transmission. **Stop speaking** fences all queued and
+in-flight speech and keeps accepted work running; queued notices stay quiet until
+your next turn. Speaking over a reply (barge-in) does the same. **End
+conversation** releases the voice session and microphone and invalidates any
+recognition still in progress. Task cancellation is an explicit request to the
+persistent assistant and needs its real outcome.
 
-**Mute** stops microphone transmission. **Stop speaking** cancels current voice
-output, keeping accepted agent work running. **End conversation** releases the
-voice session and microphone, also keeping that work running. Task cancellation
-is an explicit request to the persistent assistant and needs its real outcome.
-
-Browser navigation/backgrounding stops capture. Native background/CarPlay behavior
-belongs to the native session owner. Reconnection never silently restarts capture.
-Conversation text and task references can be restored after an explicit new start;
-historical commands are not replayed. Provider delivery is distinct from audio
-playout; this implementation does not claim proof that a person heard a result.
+If speech synthesis fails, that reply stops and the page shows "Speech
+unavailable; read the reply"; the text, receipts and accepted work are kept.
+Nothing is retried automatically at cost. Delivery to the media worker is not
+proof that a person heard a result.
 
 ## Spoken decisions
 
-The companion can list ordinary open operator questions and present one at a time.
-The server binds its immutable question material, producer, digest and expiry to
-that voice session. It defines an exact spoken prompt and requires completed
-provider playout plus a matching transcript. Normalization preserves negations,
-numbers, signs and operators; substring matches and paraphrases cannot arm an
-answer. Interrupted or
-incomplete readback cannot arm an answer. A subsequent finalized operator turn
-must answer within the 60-second window; vague/questioning answers are refused.
-Complex questions whose full readback exceeds the voice bound require the phone.
+The companion can list ordinary open operator questions and present one at a
+time. The server binds its immutable question material, producer, digest and
+60-second expiry to the voice session and **speaks the canonical prompt itself**;
+the model never paraphrases it. The complete prompt is synthesized, then
+transcribed in a separate verification request (no expected wording is supplied)
+within 10 seconds, and released only on an exact match. Normalization preserves
+negations, numbers, signs and operators. Generated audio never enters the operator
+input path.
 
-Before applying an answer, the server rereads the current question. Changed,
-closed, replaced or expired questions refuse. Composite questions use canonical
-chat replies with `reply_to_question_id`; ordinary questions use `prompt.answer`.
-An acknowledgment is issued only for the actual backend result. A reply cannot
-be applied twice. Generic approval-like speech cannot bypass the bound-answer
-path by calling the task-submit tool instead.
+Only a completed playback with every frame transmitted arms the question. Speech,
+Stop, End or expiry before that leaves it unarmed. One whole-prompt regeneration is
+allowed after a provider or transport failure, never after a mismatch or
+interruption. A later finalized turn must answer; vague or questioning answers are
+refused. Before applying an answer the server rereads the question; a changed,
+closed or expired question refuses. Composite questions use canonical chat replies
+with `reply_to_question_id`; ordinary questions use `prompt.answer`. Generic
+approval-like speech cannot bypass this path through the task tool.
 
 This answers existing task questions; it adds no generic shell or SQL approval
 system. Signed lifecycle designation/revocation and biometric consent remain
-unchanged. A trusted authenticated phone identifies the device/session, not the
-speaker; voice recognition is not a biometric authentication method.
+unchanged. A trusted authenticated phone identifies the device, not the speaker;
+voice is not biometric authentication.
 
 ## Bounds, recovery and privacy
 
 - All voice routes require authentication, exact Host and expected browser Origin.
   Native requests require the explicit native marker, no browser Origin or Fetch
-  headers, and either the web token or verified proxy identity. The marker alone
-  grants nothing. Every request, including status and close, is checked.
+  headers, and either the web token or verified proxy identity.
 - Clients renew an authenticated control lease through session reads every two
-  seconds. After 20 seconds without one, tool effects refuse; after 25 seconds,
-  voice is closed. A separate cloud audio connection cannot indefinitely retain
-  command access after the home-server connection fails.
-- At most two active voice sessions per host and six starts per minute. Sessions
-  have a 30-minute absolute limit and a five-minute activity limit. There is no
-  automatic paid-session retry. Start, ICE, ASR, sideband and shutdown are bounded.
-  Response creation has a ten-second acknowledgment bound; an acknowledged
-  response has a 45-second completion bound. Rejected, failed or cancelled current
-  turns are fenced without automatically regenerating inference or old commands.
-  New corrective speech remains eligible as a new turn.
-- Stop speaking returns a monotonic playback epoch. Clients stay locally quiet
-  until the latest stop is acknowledged and a fresh response carries that epoch.
-  Delayed old responses cannot undo the control, and queued notices wait for new
-  speech. Overlapping client stop requests are serialized.
-- A private `voice.sqlite` stores text, original request IDs, question bindings and
-  receipts; it stores no audio or provider API key. SDP credentials are private
-  while needed for idempotent setup and removed on close. Journal history has a
-  rolling 30-day retention window, pruned at the next start, and a record ceiling.
-- Closing voice hangs up the provider call. A host restart marks old sessions
-  interrupted; the next explicit start first attempts to end known abandoned calls.
-  An unconfirmed hangup is shown honestly rather than reported as successful.
-- `owner.lock` prevents competing hosts. After a crash, inspect its recorded PID
-  and confirm that owner is gone before removing this **voice-owned lock only**.
-  Preserve `voice.sqlite` for receipts. Never remove a live owner's lock or edit
-  the daemon database to recover voice.
+  seconds. After 20 seconds without one, effects refuse; after 25 seconds, voice
+  closes.
+- At most two active sessions per host and six starts per minute; 30-minute
+  absolute and five-minute idle limits. Per session at most 120 transcriptions,
+  120 spoken segments, 120 reasoning requests and 120 turns. Utterances are at
+  most 60 seconds; a group at most four utterances and 60 seconds of audio.
+- Replies are spoken as at most 8 sentence segments (1,600 characters). Speech
+  requests have first-byte (3 s), stall (2 s), attempt (45 s) and reply (60 s)
+  deadlines. At most 2 seconds of audio is queued ahead of playback.
+- Raw audio stays in memory and is discarded after recognition, failure or End.
+  A private `voice.sqlite` stores text, request IDs, question bindings and
+  receipts; no audio and no API key. Journal history has a 30-day window.
+- A host restart marks old sessions interrupted; the next explicit start first
+  closes known abandoned media calls. An unconfirmed close is reported honestly.
+- `owner.lock` prevents competing hosts. After a crash, confirm the recorded PID
+  is gone before removing this **voice-owned lock only**. Preserve `voice.sqlite`.
 
-To disable, remove `PENTACLE_VOICE_ENABLED` from the launch environment and restart
-that web host normally. This removes the voice entry/routes and leaves ordinary
-assistant, desktop, mobile recording, room-mic and execution policies unchanged.
+To disable, remove `PENTACLE_VOICE_ENABLED` from the launch environment, restart
+that web host normally, and stop the media worker.
 
 ## Validation and acceptance boundary
 
-Run `node --test test/voice_companion_*.test.js` and the existing web-auth,
-daemon-client and voice regressions. `node test/voice_companion_visual.cjs` checks
-responsive browser assets with fixture API responses, no microphone or paid call.
+```sh
+node --test test/speech_core.test.js test/voice_companion_server.test.js test/voice_companion_browser.test.js
+cd voice-worker && <media-venv>/bin/python -m unittest test_worker
+```
 
-Fixture tests cover actual loopback HTTP/WebSocket boundaries, finalized-input
-ordering, correction/stale-call rejection, duplicate dispatch, receipt recovery,
-question readback and expiry, authenticated ownership and resource cleanup.
-They do not establish speech recognition quality, live provider schema/account
-compatibility, native SDK compilation, latency or acoustic performance.
+`node test/voice_companion_visual.cjs` checks responsive browser assets with
+fixture responses. The Node suites drive the actual controller with real HTTP
+adapters against a loopback fake of the OpenAI API. The worker suite runs real
+WebRTC, real WebRTC VAD on silence, and a cross-process test in which a WebRTC
+microphone reaches one dispatched task and audible spoken receipt through the
+real worker and Node controller (set `PENTACLE_TEST_NODE` to choose Node).
 
-Before enabling for everyday use, qualify the live provider and signed native
-build, locked-phone operation, Siri/calls/navigation interruptions, car routes,
-wired/wireless CarPlay, cellular/Tailscale transitions and task accuracy. Compare
-useful answer latency (not just acknowledgment), interrupted speech, false task
-submission, preserved constraints, permission accuracy and session cost. Native
-CarPlay needs Apple entitlement approval and full Xcode. Keep this optional while
-those gates remain outstanding; source-only checks are not a CarPlay release.
-
-Protocol references: [Realtime voice activity detection](https://developers.openai.com/api/docs/guides/realtime-vad),
-[Realtime conversations](https://developers.openai.com/api/docs/guides/realtime-conversations),
-[server-side controls](https://developers.openai.com/api/docs/guides/voice-server-controls?api=realtime).
-# Local speech option
-
-See [optional local VibeVoice speech](local_speech.md) for Realtime-0.5B synthesis,
-portable device selection, measured readiness and the separate optional 1.5B
-service contract. Recognition/conversation still use the configured cloud provider.
+These tests do not establish recognition accuracy, live provider compatibility,
+latency, acoustic behavior (echo, noise, quiet speech), native SDK compilation or
+CarPlay operation. Before everyday use, qualify the live provider, the signed
+native build, locked-phone operation, interruptions, car routes and task accuracy.
+Keep the feature optional while those gates remain outstanding.

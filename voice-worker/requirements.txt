@@ -1,10 +1,5 @@
-# Optional environment only; never installed by npm or the room mic service.
+# Optional voice media worker only; never installed by npm or the room mic service.
+# No speech model runs here: recognition and synthesis are remote services.
 aiohttp==3.14.5
 aiortc==1.17.2
-torch==2.15.0
-transformers==4.51.3
-accelerate==1.16.0
-diffusers==0.39.0
-librosa==1.0.1
-ml-collections==1.1.0
-absl-py==2.5.1
+webrtcvad-wheels==2.0.14.post1

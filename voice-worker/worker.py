@@ -1,6 +1,11 @@
-"""Private loopback WebRTC media service. Conversation authority stays in Node."""
+"""Private loopback WebRTC media service. Speech inference and authority stay elsewhere.
+
+The worker terminates the client's WebRTC call, detects utterance boundaries
+locally and plays PCM supplied by the Node host. It runs no speech model.
+"""
 import asyncio
 import base64
+import binascii
 from fractions import Fraction
 import hmac
 import ipaddress
@@ -9,19 +14,24 @@ import os
 from pathlib import Path
 import re
 import time
-import uuid
 
 from aiohttp import web, WSMsgType
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from av import AudioFrame, AudioResampler
-from engine import MAX_AUDIO, RATE, ResidentEngine, SpeechFailure
+from endpoint import Endpointer, FRAME_BYTES, RATE, VAD_FRAME_BYTES, VAD_RATE
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 PASSIVE = {"session.updated", "input_audio_buffer.speech_started",
            "conversation.item.input_audio_transcription.completed", "response.created",
            "response.output_text.done", "output_audio_buffer.started",
            "output_audio_buffer.stopped", "output_audio_buffer.cleared", "error"}
+PLAYBACK_FRAMES = 150      # 3 s hard ceiling; Node keeps <= 2 s outstanding
+INPUT_BACKLOG = RATE * 2   # 1 s of unsent captured audio is terminal
+MAX_PLAY_CHUNK = 9600      # 200 ms per play message
+
+
+class SpeechFailure(Exception):
+    pass
 
 
 def credential(filename):
@@ -37,11 +47,19 @@ def credential(filename):
     return token
 
 
+def frame_bytes(frame):
+    """Exact packed s16 mono samples; plane buffers may carry padding."""
+    return bytes(frame.planes[0])[: frame.samples * 2]
+
+
 class PlaybackTrack(AudioStreamTrack):
+    """Plays only the current generation. A final marker is consumed after the
+    segment's last audio frame was handed to the encoder, then reported."""
+
     def __init__(self, call):
         super().__init__()
         self.call = call
-        self.queue = asyncio.Queue(maxsize=50)  # one second; model IPC holds <=one more
+        self.queue = []
         self.clock = None
         self.pts = 0
 
@@ -49,49 +67,56 @@ class PlaybackTrack(AudioStreamTrack):
         if self.clock is None:
             self.clock = time.monotonic()
         await asyncio.sleep(max(0, self.clock + self.pts / RATE - time.monotonic()))
-        data = b"\0" * 960
-        while not self.queue.empty():
-            utterance, chunk = self.queue.get_nowait()
-            if not self.call.current(utterance):
+        data = b"\0" * FRAME_BYTES
+        while self.queue:
+            segment, chunk = self.queue.pop(0)
+            if segment["generation"] != self.call.generation:
                 continue
             if chunk is None:
-                self.call.emit("playback_finished", utterance)
-                self.call.utterance = None
+                self.call.emit("playback_finished", segment_id=segment["segment_id"],
+                               generation=segment["generation"], frames=segment["frames"])
                 continue
-            if not utterance.get("started"):
-                utterance["started"] = True
-                self.call.emit("playback_started", utterance)
-            data = chunk.ljust(960, b"\0")
+            if not segment["started"]:
+                segment["started"] = True
+                self.call.emit("playback_started", segment_id=segment["segment_id"], generation=segment["generation"])
+            segment["frames"] += 1
+            if segment["frames"] % 10 == 0:
+                self.call.emit("playback_progress", generation=segment["generation"], queued=len(self.queue))
+            data = chunk
             break
-        frame = AudioFrame(format="s16", layout="mono", samples=480)
+        frame = AudioFrame(format="s16", layout="mono", samples=FRAME_BYTES // 2)
         frame.planes[0].update(data)
         frame.sample_rate = RATE
         frame.time_base = Fraction(1, RATE)
         frame.pts = self.pts
-        self.pts += 480
+        self.pts += FRAME_BYTES // 2
         return frame
 
+    def put(self, segment, chunk):
+        if len(self.queue) >= PLAYBACK_FRAMES:
+            raise SpeechFailure("speech_playback_overflow")
+        self.queue.append((segment, chunk))
+
     def clear(self):
-        while not self.queue.empty():
-            self.queue.get_nowait()
+        self.queue.clear()
 
 
 class Call:
-    def __init__(self, service, identity):
+    def __init__(self, service, identity, vad_factory):
         self.service, self.id = service, identity
         self.pc = None
         self.control = None
         self.channel = None
         self.pending_events = []
-        self.outgoing = asyncio.Queue(maxsize=40)
+        self.outgoing = asyncio.Queue(maxsize=80)
         self.queued_input_bytes = 0
         self.tasks = set()
         self.closed = False
         self.generation = 0
-        self.epoch = 0
-        self.utterance = None
+        self.segments = {}
         self.track = PlaybackTrack(self)
-        self.used = set()
+        vad = vad_factory()
+        self.endpoint = Endpointer(lambda frame: vad.is_speech(frame, VAD_RATE), self.endpoint_event)
         self.spawn(self.expire_setup())
 
     def spawn(self, operation):
@@ -109,24 +134,21 @@ class Call:
         if not self.pc or self.pc.connectionState != "connected":
             await self.close()
 
-    def current(self, u):
-        return not self.closed and self.utterance is u and u["media_generation"] == self.generation and u["epoch"] == self.epoch
+    def endpoint_event(self, kind, **fields):
+        if kind == "utterance_audio":
+            fields["audio"] = base64.b64encode(fields["audio"]).decode()
+        self.emit(kind, **fields)
 
-    def envelope(self, kind, **fields):
-        return {"type": kind, "call_id": self.id, **fields}
-
-    def emit(self, kind, u=None, **fields):
+    def emit(self, kind, **fields):
         if self.closed:
             return
-        if u:
-            fields.update({k: u[k] for k in ("utterance_id", "response_id", "epoch", "media_generation")})
-        if kind == "input_audio":
-            self.queued_input_bytes += len(base64.b64decode(fields["audio"]))
-            if self.queued_input_bytes > 48000:
+        if kind == "utterance_audio":
+            self.queued_input_bytes += len(fields["audio"]) * 3 // 4
+            if self.queued_input_bytes > INPUT_BACKLOG:
                 self.spawn(self.close())
                 return
         try:
-            self.outgoing.put_nowait(self.envelope(kind, **fields))
+            self.outgoing.put_nowait({"type": kind, "call_id": self.id, **fields})
         except asyncio.QueueFull:
             self.spawn(self.close())
 
@@ -135,8 +157,8 @@ class Call:
             while not self.closed:
                 value = await self.outgoing.get()
                 await asyncio.wait_for(self.control.send_json(value), 1)
-                if value["type"] == "input_audio":
-                    self.queued_input_bytes -= len(base64.b64decode(value["audio"]))
+                if value["type"] == "utterance_audio":
+                    self.queued_input_bytes -= len(value["audio"]) * 3 // 4
         except Exception:
             await self.close()
 
@@ -152,6 +174,7 @@ class Call:
                 self.spawn(self.close())
                 return
             self.channel = channel
+
             def flush():
                 if channel.readyState == "open":
                     for event in self.pending_events:
@@ -160,6 +183,7 @@ class Call:
             channel.on("open", flush)
             flush()
             # Intentionally no incoming message handler: client messages grant no authority.
+
             @channel.on("close")
             def closed():
                 self.spawn(self.close())
@@ -184,17 +208,25 @@ class Call:
         return pc.localDescription.sdp
 
     async def read_audio(self, track):
-        resampler = AudioResampler(format="s16", layout="mono", rate=RATE)
+        main = AudioResampler(format="s16", layout="mono", rate=RATE)
+        vad = AudioResampler(format="s16", layout="mono", rate=VAD_RATE)
         try:
             while not self.closed:
                 frame = await track.recv()
-                for converted in resampler.resample(frame):
-                    raw = converted.to_ndarray().astype("<i2", copy=False).tobytes()
-                    for start in range(0, len(raw), 4800):
-                        # Forty 20ms messages is <1 second; stalled control is terminal.
-                        self.emit("input_audio", audio=base64.b64encode(raw[start:start + 4800]).decode())
+                self.feed(b"".join(frame_bytes(f) for f in main.resample(frame)),
+                          b"".join(frame_bytes(f) for f in vad.resample(frame)))
         except Exception:
             await self.close()
+
+    def feed(self, pcm24, pcm16):
+        """Pairs the original and VAD copies frame by frame (same duration)."""
+        self.buffer24 = getattr(self, "buffer24", b"") + pcm24
+        self.buffer16 = getattr(self, "buffer16", b"") + pcm16
+        while len(self.buffer24) >= FRAME_BYTES and len(self.buffer16) >= VAD_FRAME_BYTES:
+            self.endpoint.push(self.buffer24[:FRAME_BYTES], self.buffer16[:VAD_FRAME_BYTES])
+            self.buffer24, self.buffer16 = self.buffer24[FRAME_BYTES:], self.buffer16[VAD_FRAME_BYTES:]
+        if len(self.buffer24) > INPUT_BACKLOG or len(self.buffer16) > INPUT_BACKLOG:
+            raise SpeechFailure("speech_input_backlog")
 
     def message(self, value):
         if not isinstance(value, dict) or value.get("call_id") != self.id:
@@ -202,9 +234,8 @@ class Call:
         kind = value.get("type")
         fields = {
             "event": {"event"},
-            "speak": {"utterance_id", "response_id", "epoch", "media_generation", "text", "verify_readback"},
-            "cancel": {"epoch", "media_generation"},
-            "release_readback": {"utterance_id", "response_id", "epoch", "media_generation"},
+            "play": {"segment_id", "generation", "audio", "final"},
+            "clear": {"generation"},
         }.get(kind)
         if fields is None or set(value) != fields | {"type", "call_id"}:
             raise SpeechFailure("speech_protocol_invalid")
@@ -221,109 +252,57 @@ class Call:
             else:
                 raise SpeechFailure("speech_client_stalled")
             return
-        for field in ("epoch", "media_generation"):
-            if type(value[field]) is not int or not 0 <= value[field] < 2**31:
-                raise SpeechFailure("speech_generation_invalid")
-        if kind == "cancel":
-            if value["media_generation"] <= self.generation:
-                return
-            if value["epoch"] < self.epoch:
-                raise SpeechFailure("speech_generation_invalid")
-            self.generation, self.epoch = value["media_generation"], value["epoch"]
-            self.cancel()
-            self.emit("playback_cleared", epoch=self.epoch, media_generation=self.generation)
-            return
-        if value["media_generation"] != self.generation or value["epoch"] != self.epoch:
+        generation = value["generation"]
+        if type(generation) is not int or not 0 <= generation < 2**31:
             raise SpeechFailure("speech_generation_invalid")
-        if not UUID.fullmatch(value["utterance_id"]) or not ID.fullmatch(value["response_id"]):
-            raise SpeechFailure("speech_identity_invalid")
-        if kind == "release_readback":
-            u = self.utterance
-            if not u or any(u[k] != value[k] for k in ("utterance_id", "response_id", "epoch", "media_generation")):
-                raise SpeechFailure("speech_identity_invalid")
-            if not u.get("held") or u.get("released") or time.monotonic() >= u["held_until"]:
-                raise SpeechFailure("speech_readback_expired")
-            u["released"] = True
-            self.spawn(self.play(u, u.pop("held")))
+        if kind == "clear":
+            if generation <= self.generation:
+                return
+            self.generation = generation
+            self.track.clear()
+            self.segments.clear()
+            self.emit("playback_cleared", generation=generation)
             return
-        if self.utterance or value["utterance_id"] in self.used or len(self.used) >= 512:
-            raise SpeechFailure("speech_busy")
-        if not isinstance(value["text"], str) or not value["text"].strip() or len(value["text"]) > 1600 or type(value["verify_readback"]) is not bool:
-            raise SpeechFailure("speech_text_invalid")
-        if self.service.engine.active is not None:
-            raise SpeechFailure("speech_busy")
-        self.used.add(value["utterance_id"])
-        self.utterance = dict(value)
-        self.spawn(self.synthesize(self.utterance))
-
-    def cancel(self):
-        u, self.utterance = self.utterance, None
-        self.track.clear()
-        if u and self.service.engine.active == u["utterance_id"]:
-            self.service.engine.cancel()
-        if u:
-            u.pop("held", None)
-
-    async def play(self, u, audio):
-        for start in range(0, len(audio), 960):
-            if not self.current(u):
-                return
-            await asyncio.wait_for(self.track.queue.put((u, audio[start:start + 960])), 2)
-        if self.current(u):
-            await asyncio.wait_for(self.track.queue.put((u, None)), 2)
-
-    async def synthesize(self, u):
-        held = bytearray()
-        total = 0
-        stream = self.service.engine.stream(u["utterance_id"], u["text"])
+        if generation < self.generation:
+            return  # late audio for a fenced generation is dropped silently
+        if generation > self.generation:
+            raise SpeechFailure("speech_generation_invalid")
+        if not isinstance(value["segment_id"], str) or not UUID.fullmatch(value["segment_id"]) or type(value["final"]) is not bool:
+            raise SpeechFailure("speech_identity_invalid")
         try:
-            async for audio in stream:
-                if not self.current(u):
-                    return
-                total += len(audio)
-                if total > MAX_AUDIO:
-                    raise SpeechFailure("speech_audio_limit")
-                if u["verify_readback"]:
-                    held.extend(audio)
-                    self.emit("readback_audio", u, audio=base64.b64encode(audio).decode(), final=False)
-                else:
-                    await self.queue_pcm(u, audio)
-            if not self.current(u):
-                return
-            if not total:
-                raise SpeechFailure("speech_empty")
-            if u["verify_readback"]:
-                u["held"], u["held_until"] = bytes(held), time.monotonic() + 12
-                self.emit("readback_audio", u, audio="", final=True)
-                await asyncio.sleep(12)
-                if self.current(u) and not u.get("released"):
-                    self.cancel()
-                    self.emit("fault", code="speech_readback_expired")
-            else:
-                await self.queue_pcm(u, b"", final=True)
-                await asyncio.wait_for(self.track.queue.put((u, None)), 2)
-        except Exception:
-            if self.current(u):
-                self.emit("fault", code="speech_generation_failed")
-                await self.close()
-        finally:
-            await stream.aclose()
-            held.clear()
-
-    async def queue_pcm(self, u, audio, final=False):
-        data = u.pop("tail", b"") + audio
-        complete = len(data) if final else len(data) // 960 * 960
-        for start in range(0, complete, 960):
-            if not self.current(u):
-                return
-            await asyncio.wait_for(self.track.queue.put((u, data[start:min(start + 960, complete)])), 2)
-        u["tail"] = data[complete:]
+            audio = base64.b64decode(value["audio"], validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            raise SpeechFailure("speech_audio_invalid") from None
+        if len(audio) % 2 or len(audio) > MAX_PLAY_CHUNK:
+            raise SpeechFailure("speech_audio_invalid")
+        segment = self.segments.get(value["segment_id"])
+        if segment is None:
+            if len(self.segments) >= 64:
+                raise SpeechFailure("speech_segment_limit")
+            segment = self.segments[value["segment_id"]] = {"segment_id": value["segment_id"], "generation": generation,
+                                                            "started": False, "frames": 0, "tail": b"", "done": False}
+        if segment["done"]:
+            raise SpeechFailure("speech_segment_closed")
+        data = segment["tail"] + audio
+        whole = len(data) // FRAME_BYTES * FRAME_BYTES
+        for start in range(0, whole, FRAME_BYTES):
+            self.track.put(segment, data[start:start + FRAME_BYTES])
+        segment["tail"] = data[whole:]
+        if value["final"]:
+            if segment["tail"]:
+                self.track.put(segment, segment["tail"].ljust(FRAME_BYTES, b"\0"))
+                segment["tail"] = b""
+            if not segment["frames"] and not any(s is segment for s, _ in self.track.queue):
+                raise SpeechFailure("speech_audio_empty")
+            segment["done"] = True
+            self.track.put(segment, None)
 
     async def close(self):
         if self.closed:
             return
         self.closed = True
-        self.cancel()
+        self.track.clear()
+        self.endpoint.reset()
         self.track.stop()
         self.pending_events.clear()
         owned = [task for task in self.tasks if task is not asyncio.current_task()]
@@ -338,8 +317,8 @@ class Call:
 
 
 class Service:
-    def __init__(self, engine, token, host):
-        self.engine, self.token, self.host = engine, token, host
+    def __init__(self, token, host, vad_factory):
+        self.token, self.host, self.vad_factory = token, host, vad_factory
         self.calls = {}
 
     def app(self):
@@ -360,16 +339,7 @@ class Service:
         app.router.add_post("/v1/calls/{id}/close", self.end)
         app.router.add_get("/v1/calls/{id}/control", self.control)
         app.on_cleanup.append(self.cleanup)
-        app.on_startup.append(self.start_monitor)
         return app
-
-    async def start_monitor(self, app):
-        async def monitor():
-            while True:
-                await asyncio.sleep(.1)
-                if not self.engine.ready:
-                    await asyncio.gather(*(call.close() for call in list(self.calls.values())))
-        self.monitor = asyncio.create_task(monitor())
 
     def lookup(self, request):
         call = self.calls.get(request.match_info["id"])
@@ -378,18 +348,17 @@ class Service:
         return call
 
     async def health(self, request):
-        return web.json_response({"protocol": 1, "ready": self.engine.ready,
-                                  "engine": "vibevoice", **self.engine.info})
+        return web.json_response({"protocol": 2, "ready": True, "role": "media", "endpointing": "webrtcvad"})
 
     async def reserve(self, request):
         value = await request.json()
         if set(value) != {"call_id"} or not isinstance(value["call_id"], str) or not UUID.fullmatch(value["call_id"]):
             raise SpeechFailure("speech_identity_invalid")
-        if not self.engine.ready or len(self.calls) >= 2:
+        if len(self.calls) >= 2:
             raise web.HTTPServiceUnavailable()
         if value["call_id"] in self.calls:
             raise web.HTTPConflict()
-        self.calls[value["call_id"]] = Call(self, value["call_id"])
+        self.calls[value["call_id"]] = Call(self, value["call_id"], self.vad_factory)
         return web.json_response({"call_id": value["call_id"]}, status=201)
 
     async def offer(self, request):
@@ -429,39 +398,20 @@ class Service:
         return ws
 
     async def cleanup(self, app):
-        self.monitor.cancel()
-        await asyncio.gather(self.monitor, return_exceptions=True)
         await asyncio.gather(*(call.close() for call in list(self.calls.values())))
-        await self.engine.close()
 
 
 def main():
+    import webrtcvad
+
     host = os.environ.get("PENTACLE_SPEECH_BIND", "127.0.0.1")
     if not ipaddress.ip_address(host).is_loopback:
         raise SpeechFailure("speech_loopback_required")
-    port = int(os.environ.get("PENTACLE_SPEECH_PORT", "7795"))
+    port = int(os.environ.get("PENTACLE_SPEECH_PORT", "7798"))
     token = credential(os.environ["PENTACLE_SPEECH_TOKEN_FILE"])
-    selected = os.environ.get("PENTACLE_SPEECH_MODEL", "realtime-0.5b")
-    if selected == "realtime-0.5b":
-        engine = ResidentEngine(os.environ["PENTACLE_SPEECH_ASSETS"], os.environ.get("PENTACLE_SPEECH_DEVICE", "auto"))
-    elif selected == "external-1.5b":
-        from external import ExternalEngine
-        engine = ExternalEngine(os.environ["PENTACLE_SPEECH_EXTERNAL_URL"],
-            credential(os.environ["PENTACLE_SPEECH_EXTERNAL_TOKEN_FILE"]), os.environ["PENTACLE_SPEECH_EXTERNAL_REVISION"])
-    else:
-        raise SpeechFailure("speech_model_invalid")
     wire_host = ("[" + host + "]" if ":" in host else host) + ":" + str(port)
-    async def app():
-        service = Service(engine, token, wire_host)
-        try:
-            await engine.start()
-        except BaseException as error:
-            await engine.close()
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            raise SpeechFailure("speech_start_failed") from None
-        return service.app()
-    web.run_app(app(), host=host, port=port, access_log=None, print=None)
+    service = Service(token, wire_host, lambda: webrtcvad.Vad(1))
+    web.run_app(service.app(), host=host, port=port, access_log=None, print=None)
 
 
 if __name__ == "__main__":
