@@ -47,7 +47,7 @@ async function fakeOpenAI(t) {
       } else if (req.url === '/v1/audio/speech') {
         const input = JSON.parse(body); const index = api.tts.length; api.tts.push(input.input);
         const plan = api.ttsPlan.shift() || {};
-        if (plan.status) { res.writeHead(plan.status); res.end('{}'); return; }
+        if (plan.status) { res.writeHead(plan.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(plan.code ? { error: { code: plan.code } } : {})); return; }
         res.writeHead(200, { 'content-type': 'audio/pcm' });
         for (let i = 0; i < (plan.chunks || 2); i++) {
           if (plan.slow) await sleep(plan.slow);
@@ -474,6 +474,45 @@ test('a failed readback synthesis regenerates once for transient failures and ne
   f.say('Read it again.');
   await until(() => f.store.list('update').filter(u => u.state === 'readback_unverified').length === 2, 'auth failure'); await f.idle();
   assert.equal(api.tts.length, 3, 'an auth failure is not regenerated against the same provider');
+  assert.equal(r.decision.readback_finished, false);
+});
+
+test('quota is attributed to the failing capability; a speech-only block keeps the repeat prompt', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q5')]);
+  const prompt = 'Read query? Allow this read-only query once? Please say your decision.';
+  api.sttPlan[prompt] = { status: 429, code: 'insufficient_quota' };
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q5' })] });
+  await f.start();
+  f.say('Any decisions?');
+  await until(() => f.service.status().quota_blocked?.length === 1, 'quota recorded'); await f.idle();
+  assert.deepEqual(f.service.status().quota_blocked, ['stt'], 'verification is listening, not speech');
+});
+
+test('a speech-only quota block does not suppress the repeat prompt', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.ttsPlan.push({ status: 429, code: 'insufficient_quota' });
+  api.script.push({ output: [message('Your build is green.')] });
+  await f.start();
+  f.say('Is the build green?');
+  await until(() => f.service.status().quota_blocked?.length === 1, 'tts quota'); await f.idle();
+  assert.deepEqual(f.service.status().quota_blocked, ['tts']);
+  api.sttPlan['Mumble.'] = { text: '' };
+  f.say('Mumble.'); await until(() => f.store.list('update').some(u => u.state === 'clarification'), 'repeat prompt'); await f.idle();
+  assert.ok(!f.store.list('update').some(u => u.state === 'voice_cloud_quota_exhausted'), 'listening still works');
+  assert.equal(api.tts.length, 1, 'no further paid speech');
+});
+
+test('Stop during a question readback leaves it unarmed with an answer-on-phone update', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  f.questions([question('q6')]);
+  api.ttsPlan.push({ chunks: 20, slow: 30 });
+  api.script.push({ output: [fnCall('pentacle_present_decision', { question_id: 'q6' })] });
+  const s = await f.start(); const r = f.runtime();
+  f.say('Any decisions?');
+  await until(() => api.tts.length === 1, 'readback synthesis');
+  f.service.stopSpeaking(s.session_id, 'owner');
+  await until(() => f.store.list('update').some(u => u.state === 'readback_stopped'), 'stopped update'); await f.idle();
   assert.equal(r.decision.readback_finished, false);
 });
 

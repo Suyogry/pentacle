@@ -34,9 +34,10 @@ class VoicePipeline {
     this.notices = [];
     this.timer = null; this.closed = false;
   }
+  listeningBlocked() { return this.companion.quotaBlocked('stt') || this.companion.quotaBlocked('reasoning'); }
   count(kind) {
     // A quota-blocked cloud profile makes no new paid request.
-    if (['stt', 'responses'].includes(kind) && (this.companion.quotaBlocked('stt') || this.companion.quotaBlocked('reasoning'))) return false;
+    if (['stt', 'responses'].includes(kind) && this.listeningBlocked()) return false;
     if (kind === 'tts' && this.companion.quotaBlocked('tts')) return false;
     if (this.counts[kind] >= this.limits[kind]) return false;
     this.counts[kind]++; return true;
@@ -85,7 +86,7 @@ class VoicePipeline {
   async transcribe(utteranceId, attempt) {
     const audio = Buffer.concat(this.audio.get(utteranceId) || []);
     if (!this.count('stt')) {
-      this.failed(this.turns.fail(this.companion.quota.size ? 'voice_cloud_quota_exhausted' : 'voice_session_stt_limit')?.reason);
+      this.failed(this.turns.fail(this.listeningBlocked() ? 'voice_cloud_quota_exhausted' : 'voice_session_stt_limit')?.reason);
       return;
     }
     let text;
@@ -108,7 +109,9 @@ class VoicePipeline {
   failed(reason) {
     if (!reason || this.closed) return;
     this.erase();
-    if (reason === 'voice_cloud_quota_exhausted' || this.companion.quota.size) {
+    // Only a listening or reasoning block makes repetition pointless; with a
+    // speech-only block the repeat prompt still applies (shown as text).
+    if (reason === 'voice_cloud_quota_exhausted' || this.listeningBlocked()) {
       // Asking to repeat would only make another paid attempt. Say it once.
       if (!this.quotaSaid) {
         this.quotaSaid = true;
@@ -241,7 +244,8 @@ class VoicePipeline {
         // the generated waveform never enters the operator-input path.
         return this.speech.transcribe(audio, { signal: this.lifetime.signal, timeoutMs });
       } });
-    if (result.kind === 'quota') this.companion.blockQuota('tts');
+    // Verification is a transcription request: its quota blocks listening.
+    if (result.kind === 'quota') this.companion.blockQuota(result.state === 'unverified' ? 'stt' : 'tts');
     if (result.state === 'drained' && check()) {
       // Only a successful drained event arms the decision. Answer epoch must
       // be strictly later than this armed epoch.
@@ -259,6 +263,10 @@ class VoicePipeline {
     if (result.state !== 'interrupted') {
       d.readback_interrupted = true;
       this.companion.update(this.r, 'decision', 'The spoken question could not be verified. Please answer it on your phone.', 'readback_unverified');
+    } else if (this.r.quiet && this.r.decision === d && !d.readback_finished) {
+      // Stopped by the operator before the question was fully read.
+      d.readback_interrupted = true;
+      this.companion.update(this.r, 'decision', 'Speech was stopped before the question was read. Please answer it on your phone.', 'readback_stopped');
     }
   }
   // ---- controls -----------------------------------------------------------
