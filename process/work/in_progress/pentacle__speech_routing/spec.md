@@ -833,7 +833,7 @@ Wave 2c deployed (2026-12-07): 3fe7aab4 on the voice host with per-turn Claude C
 reasoning (claude-haiku-5-5, effort low), STT and TTS local-only, no OpenAI key.
 Review accepted with advisories; npm-test and web-gate pass on 3fe7aab4; the CLI
 live check passed against the real state dir. Private receipt
-deploy-3fe7aab4-origin-server.md (preimage and rollback recorded).
+deploy-3fe7aab4 receipt (preimage and rollback recorded).
 
 Local STT accuracy attempt 1 for set-v1 and local-stt revision
 938b61f33a7b-sha256:987bd3e141c7 sealed FAILED: intent 93.5% (bar 95%), critical
