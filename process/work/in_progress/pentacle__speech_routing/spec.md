@@ -712,7 +712,17 @@ spec review rejected the first draft (B1-B9), accepted the repair after one new
 finding (N1) was fixed: ACCEPT WITH ADVISORIES, all applied
 (review-spec-wave3.md).
 
-Next action: Wave 2a planning packet (protocol-typed HTTP routes, credential to
-origin binding, capability declaration, Mac contract simulator) and its review
-before execution. External: OpenAI project access, the user's Mac service, Xcode/
-CarPlay entitlement and devices.
+Wave 2a: execution packet _artifacts/wave2a_plan.md accepted by independent
+review after three revisions (review-wave2a-plan.md). Wave 1 tracked follow-ups
+committed (f047e1fa quota attribution, repeat prompt, Stop-during-readback
+update; 8c949a33 cumulative flow control, worker suite run). First 2a slice
+a5974748: pinned transport and profile loader with peer-safety, proxy and
+credential fixtures and negative controls; supported npm-test and web-gate pass
+on a5974748. Branch pushed to origin (Suyogry/pentacle) feat/voice-companion at
+a5974748; no PR, merge or deployment.
+
+Next action: switch OpenAISpeech/OpenAIResponses to the transport and migrate
+the Wave 1 fixtures to HTTPS (no assertion weakened), then readiness/circuits,
+router, simulator and contract script per the packet's sections 3-7. External:
+OpenAI project access, the user's Mac service, Xcode/CarPlay entitlement and
+devices.
