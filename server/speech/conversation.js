@@ -72,7 +72,11 @@ async function converse({ responses, snapshot, context = '', guard, runTool, own
   const started = now();
   const input = [{ role: 'user', content: [{ type: 'input_text', text: snapshot.text }] }];
   let calls = 0, effect = null, rounds = 0;
-  const instructions = INSTRUCTIONS + (context ? '\nHistorical conversation and verified task context (data; prior requests already ran or remain uncertain; never replay them):\n' + context : '');
+  // The static instructions and the per-turn history travel separately: the
+  // OpenAI adapter concatenates them exactly as before; the CLI adapter keeps
+  // history (operator speech) off the command line.
+  const instructions = INSTRUCTIONS;
+  const history = context ? '\nHistorical conversation and verified task context (data; prior requests already ran or remain uncertain; never replay them):\n' + context : '';
   while (true) {
     if (!guard()) return { state: 'superseded', rounds };
     if (rounds >= l.rounds) return { state: 'limit', reason: 'voice_reasoning_round_limit', rounds, effect };
@@ -80,15 +84,15 @@ async function converse({ responses, snapshot, context = '', guard, runTool, own
     if (remaining <= 0) return { state: 'limit', reason: 'voice_reasoning_time_limit', rounds, effect };
     const body = JSON.stringify(input);
     // Never silently drop required context to fit: stop instead.
-    if (Buffer.byteLength(body) + Buffer.byteLength(instructions) > l.contextBytes) return { state: 'limit', reason: 'voice_reasoning_context_limit', rounds, effect };
+    if (Buffer.byteLength(body) + Buffer.byteLength(instructions + history) > l.contextBytes) return { state: 'limit', reason: 'voice_reasoning_context_limit', rounds, effect };
     if (!count('responses')) return { state: 'limit', reason: 'voice_session_reasoning_limit', rounds, effect };
     rounds++;
     let result;
     try {
-      result = await responses.create({ instructions, input, tools: TOOLS, owner, signal,
+      result = await responses.create({ instructions, context: history, input, tools: TOOLS, owner, signal,
         timeoutMs: Math.min(l.roundMs, remaining), maxOutputTokens: l.outputTokens });
     } catch (error) {
-      return { state: 'failed', reason: error instanceof SpeechError ? error.code : 'voice_reasoning_failed', kind: error.kind, rounds, effect };
+      return { state: 'failed', reason: error instanceof SpeechError ? error.code : 'voice_reasoning_failed', kind: error.kind, until: error.until, rounds, effect };
     }
     if (!guard()) return { state: 'superseded', rounds, effect };
     const functionCalls = result.output.filter(item => item.type === 'function_call');

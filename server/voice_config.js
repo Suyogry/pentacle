@@ -40,7 +40,21 @@ function readVoiceConfig(env = process.env) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(value)) fail('voice_' + kind + '_invalid', 503);
     return value;
   };
+  // Reasoning provider (Wave 2c): the OpenAI Responses API, or a one-shot
+  // call to the operator's Claude or Codex CLI at an explicit absolute path.
+  const provider = env.PENTACLE_VOICE_REASONING_PROVIDER || 'openai';
+  if (!['openai', 'claude', 'codex'].includes(provider)) fail('voice_reasoning_provider_invalid', 503);
+  const cliPath = env.PENTACLE_VOICE_REASONING_CLI || null;
+  const effort = env.PENTACLE_VOICE_REASONING_EFFORT || null;
+  if (provider === 'openai') {
+    if (cliPath) fail('voice_reasoning_cli_unexpected', 503);
+    if (effort) fail('voice_reasoning_effort_invalid', 503);
+  } else {
+    if (!cliPath || !path.isAbsolute(cliPath) || /[\0\r\n]/.test(cliPath)) fail('voice_reasoning_cli_required', 503);
+    if (effort && !['low', 'medium', 'high'].includes(effort)) fail('voice_reasoning_effort_invalid', 503);
+  }
   return { enabled: true, origin: origin.origin, authority: origin.host, assistant, stateDir,
+    reasoningProvider: provider, reasoningCli: cliPath, reasoningEffort: effort,
     reasoningModel: name('PENTACLE_VOICE_REASONING_MODEL', 'reasoning_model'),
     cloudSttModel: name('PENTACLE_VOICE_CLOUD_STT_MODEL', 'stt_model'),
     cloudTtsModel: name('PENTACLE_VOICE_CLOUD_TTS_MODEL', 'tts_model'),

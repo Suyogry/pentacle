@@ -13,6 +13,7 @@ const { MAX_STT_BYTES, SpeechError } = require('./speech/contract');
 const SESSION_LIMITS = { stt: 120, tts: 120, responses: 120, groups: 120 };
 const REPEAT = 'I could not reliably hear that. Please say it again. No task was submitted.';
 const QUOTA = 'Cloud speech quota is exhausted. Please continue on your phone or laptop.';
+const CLI_QUOTA = 'Your Claude or Codex usage limit was reached. Please continue on your phone or laptop.';
 // A quota block on listening or reasoning leaves the session unable to
 // answer, so it stops every paid STT and Responses request; TTS is blocked
 // only by its own quota.
@@ -117,10 +118,14 @@ class VoicePipeline {
     // speech-only block the repeat prompt still applies (shown as text).
     if (reason === 'voice_cloud_quota_exhausted' || this.listeningBlocked()) {
       // Asking to repeat would only make another paid attempt. Say it once.
-      if (!this.quotaSaid) {
-        this.quotaSaid = true;
-        this.companion.update(this.r, 'conversation', QUOTA, 'voice_cloud_quota_exhausted');
-        this.say(QUOTA);
+      // Said once per block: a CLI usage-limit block that expired and came
+      // back is a new block and is announced again.
+      const cli = this.companion.cliQuotaUntil > this.now();
+      const key = cli ? 'cli:' + this.companion.cliQuotaUntil : 'cloud';
+      if (this.quotaSaid !== key) {
+        this.quotaSaid = key;
+        this.companion.update(this.r, 'conversation', cli ? CLI_QUOTA : QUOTA, cli ? 'voice_reasoning_quota' : 'voice_cloud_quota_exhausted');
+        this.say(cli ? CLI_QUOTA : QUOTA);
       }
       return;
     }
@@ -189,7 +194,7 @@ class VoicePipeline {
       if (this.conversing === snapshot) this.conversing = null;
       if (this.reasoning === reasoning) this.reasoning = null;
     }
-    if (result.kind === 'quota') this.companion.blockQuota('reasoning');
+    if (result.kind === 'quota') this.companion.blockQuota('reasoning', result.until);
     if (!this.quiet(snapshot)) {
       // Fenced by the lease alone (no new speech, same session): hold for the
       // repeat request instead of leaving the turn pending.
@@ -220,6 +225,10 @@ class VoicePipeline {
       await this.speak(id, result.text, audible);
     } else if (result.state === 'presented') {
       await this.readback(result.decision.decision_id);
+    } else if (result.state === 'failed' && result.kind === 'quota' && !result.effect && this.companion.cli) {
+      // A CLI usage limit: asking to repeat is pointless while it holds, so
+      // announce the block once. (OpenAI keeps its Wave 1 behaviour.)
+      this.failed(result.reason);
     } else if (result.state === 'limit' || result.state === 'failed') {
       const line = result.effect ? 'I could not finish the reply. Your request was submitted; check its status before repeating it.'
         : 'I could not finish that reply. No new task was submitted. Please say it again.';

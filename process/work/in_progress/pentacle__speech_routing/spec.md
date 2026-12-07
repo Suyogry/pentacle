@@ -32,6 +32,15 @@ The user builds/operates the Mac inference service; Pentacle owns its API client
 routing and media transport. This turn authorizes planning documents and review,
 not product implementation, credentials, paid calls, deployment, push or merge.
 
+Amendment (user decisions of 2026-12-07): deploy first with local STT and TTS
+only and run the per-turn conversation reasoning as a one-shot call to the
+operator's existing Claude or Codex CLI login instead of the OpenAI Responses
+API; OpenAI models follow later through the unchanged path. Such a deployment
+needs no OpenAI key. Local STT is still qualified by an accuracy run; under a
+`local-only` STT policy the comparison with a cloud baseline is dropped and
+every other accuracy bar stays. Execution packet:
+[_artifacts/wave2c_plan.md](_artifacts/wave2c_plan.md) (Wave 2c).
+
 Planner: root; independent spec QA required by AGENTS.md. Proposed execution
 owner: one commissioned Pentacle server lead after spec acceptance and an explicit
 implementation instruction. The Mac inference owner is the user. No coordinator
@@ -801,7 +810,20 @@ engine); both reproduced RED from the reviewer's scripts, fixed with
 regression fixtures and negative controls, and the contract check passed 7/7
 (TTS) and 6/6 (STT) over Realtime against the user's real service.
 
-Next action: delta implementation review, gates on the final candidate, push.
+Delta implementation review accepted; gates passed on 39dcb94c; pushed.
+
+Wave 2c (user decisions of 2026-12-07; packet _artifacts/wave2c_plan.md):
+independent plan review REJECT (B1-B5), REJECT (R1, second on the attempt
+rule; scope reassessed), REJECT (R2, R3), then ACCEPT WITH ADVISORIES on
+revision 4 (review-wave2c-plan.md). Implementation: one-shot Claude/Codex
+reasoning adapter with tool lockdown and stdin-only operator text, provider
+configuration, key-optional status, CLI identity record and live check
+script, time-bounded CLI quota block, local-only accuracy rule bound to the
+reasoner and attempt 1, accuracy set, recorder and scorer with the attempts
+log. Real CLI event streams captured on the user's server before fixtures.
+
+Next action: negative controls, implementation review, gates, push; then the
+live reasoning check, the user's accuracy recording and deployment.
 Not in 2a/2b: Realtime WebSocket (2b), emotion/Test voice/wording and the
 voice-down phrase (3), UI (4), live Mac/OpenAI/device runs and the STT accuracy
 run (5). External: OpenAI project access, the user's Mac service, Xcode/CarPlay

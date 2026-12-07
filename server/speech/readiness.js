@@ -31,7 +31,10 @@ const sameSet = (a, b) => Array.isArray(a) && a.length === b.length
 // ---- qualification receipt -------------------------------------------------
 // Returns true only for a receipt that names exactly this profile. Any read or
 // schema problem is simply "not qualified"; it is never a startup error.
-function qualified(profile) {
+// `context`: the loaded STT `policy` and the configured `reasoning`
+// { provider, model }. Intent accuracy was measured through one reasoner, so
+// an STT receipt qualifies only with that reasoner (Wave 2c section 4).
+function qualified(profile, context = {}) {
   if (profile.route !== 'local') return true;
   let value;
   try { value = JSON.parse(readPrivate(profile.receiptFile, 16384).text); } catch { return false; }
@@ -50,13 +53,19 @@ function qualified(profile) {
     && Number.isInteger(a.critical_cases) && a.critical_cases >= 20
     && a.critical_preserved === true && a.false_dispatch === 0
     && finite(a.intent_rate) && a.intent_rate <= 1 && a.intent_rate >= 0.95
-    && finite(a.cloud_intent_rate) && a.cloud_intent_rate <= 1 && a.intent_rate >= a.cloud_intent_rate;
+    && a.attempt === 1 && !!context.reasoning
+    && a.reasoning_provider === context.reasoning.provider && a.reasoning_model === context.reasoning.model
+    // Without a cloud route there is no baseline: local-only needs an
+    // explicit "none"; a local-only receipt never qualifies local-first.
+    && ((context.policy ?? 'local-first') === 'local-only'
+      ? a.cloud_intent_rate === null && a.baseline === 'none'
+      : finite(a.cloud_intent_rate) && a.cloud_intent_rate <= 1 && a.intent_rate >= a.cloud_intent_rate && a.baseline !== 'none');
 }
 
 // True only when this profile's valid receipt records that the contract suite
 // checked verbatim Realtime output (transcript equal to the input).
-function receiptVerbatim(profile) {
-  if (profile.route !== 'local' || profile.protocol !== 'openai-realtime-ws' || profile.capability !== 'tts' || !qualified(profile)) return false;
+function receiptVerbatim(profile, context = {}) {
+  if (profile.route !== 'local' || profile.protocol !== 'openai-realtime-ws' || profile.capability !== 'tts' || !qualified(profile, context)) return false;
   try { return JSON.parse(readPrivate(profile.receiptFile, 16384).text).verbatim_tts === true; } catch { return false; }
 }
 
@@ -152,7 +161,7 @@ function classifyError(error) {
 
 // ---- state machine ---------------------------------------------------------
 class Health {
-  constructor(profile, { now = Date.now, isQualified = qualified } = {}) {
+  constructor(profile, { now = Date.now, context = {}, isQualified = p => qualified(p, context) } = {}) {
     this.profile = profile; this.now = now;
     this.unqualified = !isQualified(profile);
     // No good probe yet: stale until the first one completes.

@@ -4,6 +4,9 @@ const { VoiceError, providerKey } = require('./voice_config');
 const { VoiceStore } = require('./voice_store');
 const { MediaWorker } = require('./speech/media');
 const { OpenAIResponses } = require('./speech/openai');
+const { CliReasoning, cliTrusted, cliIdentity, IDENTITY_FILE, QUOTA_HOLD_MS } = require('./speech/cli_reasoning');
+const fs = require('node:fs');
+const path = require('node:path');
 const { Router } = require('./speech/router');
 const { Transport } = require('./speech/transport');
 const { loadProfiles, reasoningProfile } = require('./speech/profiles');
@@ -31,14 +34,31 @@ class VoiceCompanion {
     // must resolve to permitted addresses before any session can start.
     this.health = new Map(); this.probers = [];
     for (const profile of this.loaded.profiles.filter(p => p.route === 'local')) {
-      const health = new Health(profile); this.health.set(profile.id, health);
+      const context = { policy: this.loaded.policy?.[profile.capability], reasoning: { provider: config.reasoningProvider || 'openai', model: config.reasoningModel } };
+      const health = new Health(profile, { context }); this.health.set(profile.id, health);
       const prober = new Prober({ health, loaded: this.loaded, transport: this.transport });
       this.probers.push(prober); prober.start();
     }
     this.speech = speech || new Router({ loaded: this.loaded, transport: this.transport, health: this.health, now });
-    this.responses = responses || new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport });
-    // The reasoning host is checked with the speech cloud hosts.
-    this.cloudCheck = new CloudCheck({ profiles: [...this.loaded.profiles, reasoningProfile(this.loaded)], transport: this.transport });
+    const cli = this.cli = config.reasoningProvider === 'claude' || config.reasoningProvider === 'codex';
+    this.responses = responses || (cli ? new CliReasoning(config, { env, now })
+      : new OpenAIResponses(config, { loaded: this.loaded, transport: this.transport }));
+    // A CLI is identified once at host start (hashing the binary); status then
+    // only compares cheap file facts. The identity must match the record the
+    // live check wrote after a passing canary run.
+    this.cliStart = null; this.cliReason = null;
+    if (cli) {
+      this.cliStart = cliTrusted(config.reasoningCli);
+      let identity = null, record = null;
+      try { identity = this.cliStart && cliIdentity(config.reasoningCli); } catch { identity = null; }
+      try { record = JSON.parse(fs.readFileSync(path.join(config.stateDir, IDENTITY_FILE), 'utf8')); } catch { record = null; }
+      this.cliReason = !identity ? 'voice_reasoning_cli_unavailable'
+        : !record || record.provider !== config.reasoningProvider || record.realpath !== identity.realpath
+          || record.sha256 !== identity.sha256 ? 'voice_reasoning_cli_unverified' : null;
+    }
+    this.cliQuotaUntil = 0;
+    // The OpenAI reasoning host is checked with the speech cloud hosts.
+    this.cloudCheck = new CloudCheck({ profiles: cli ? this.loaded.profiles : [...this.loaded.profiles, reasoningProfile(this.loaded)], transport: this.transport });
     this.cloudCheck.start();
     this.live = new Map(); this.creating = new Map(); this.jobs = new Set(); this.closed = false;
     // Reasoning blocked by terminal quota exhaustion until host restart. Speech
@@ -58,12 +78,31 @@ class VoiceCompanion {
     return { backend_connected, assistant_available: backend_connected && !!assistant && assistant.status !== 'closed' };
   }
   quotaBlocked(capability) {
-    return capability === 'reasoning' ? this.quota.has('reasoning') : !!this.speech.quotaBlocked?.(capability);
+    if (capability === 'reasoning') return this.quota.has('reasoning') || this.cliQuotaUntil > this.now();
+    return !!this.speech.quotaBlocked?.(capability);
   }
-  blockQuota(capability) { if (capability === 'reasoning') this.quota.add('reasoning'); }
+  // A CLI subscription limit resets by itself: the block is time-bounded.
+  blockQuota(capability, until) {
+    if (capability !== 'reasoning') return;
+    if (this.cli) this.cliQuotaUntil = Math.max(this.cliQuotaUntil, Number.isFinite(until) ? until : this.now() + QUOTA_HOLD_MS);
+    else this.quota.add('reasoning');
+  }
+  // The key is needed for OpenAI reasoning or any profile on the reasoning credential.
+  keyRequired() {
+    return !this.cli || this.loaded.profiles.some(p => p.credentialIdentity === 'reasoning' || p.credentialFile === 'env:OPENAI_API_KEY');
+  }
+  cliStatus() {
+    if (!this.cli) return null;
+    if (this.cliReason) return this.cliReason;
+    const now = cliTrusted(this.config.reasoningCli);
+    if (!now) return 'voice_reasoning_cli_unavailable';
+    const s = this.cliStart;
+    return now.real !== s.real || now.ino !== s.ino || now.size !== s.size || now.mtimeMs !== s.mtimeMs ? 'voice_reasoning_cli_changed' : null;
+  }
   status() {
     let reason = this.closed ? 'voice_host_stopped' : null;
-    try { providerKey(this.config); } catch (e) { reason ||= e.code || 'voice_api_key_unavailable'; }
+    if (this.keyRequired()) { try { providerKey(this.config); } catch (e) { reason ||= e.code || 'voice_api_key_unavailable'; } }
+    reason ||= this.cliStatus();
     if (!this.config.reasoningModel) reason ||= 'voice_reasoning_model_required';
     if (this.loaded.source === 'environment') {
       if (!this.config.cloudSttModel) reason ||= 'voice_cloud_stt_model_required';
@@ -75,7 +114,7 @@ class VoiceCompanion {
     if (!media.ready) reason ||= media.reason || 'voice_media_unavailable';
     reason ||= this.cloudCheck.reason;
     const quota = ['reasoning', 'stt', 'tts'].filter(c => this.quotaBlocked(c));
-    if (quota.length) reason ||= 'voice_cloud_quota_exhausted';
+    if (quota.length) reason ||= this.cliQuotaUntil > this.now() ? 'voice_reasoning_quota' : 'voice_cloud_quota_exhausted';
     // Per capability: policy, current route, local readiness and cloud state.
     // No credentials, addresses or receipt contents.
     const speech = {};
@@ -90,7 +129,7 @@ class VoiceCompanion {
     };
     const tts = this.loaded.profiles.find(p => p.capability === 'tts' && p.route === (speech.tts?.route === 'local' ? 'local' : 'cloud'));
     return { protocol: 1, enabled: true, ready: !reason, reason, ...backend, quota_blocked: quota.sort(),
-      provider: 'openai', reasoning_model: this.config.reasoningModel,
+      provider: this.config.reasoningProvider || 'openai', reasoning_model: this.config.reasoningModel,
       listening: summary('stt'),
       speaking: { ...summary('tts'), voice: tts?.voice ?? null, ai_generated: true },
       speech, media: { ready: media.ready } };
@@ -485,6 +524,7 @@ class VoiceCompanion {
     this.cloudCheck.close();
     await Promise.allSettled([...this.live.values()].map(r => this.closeSession(r.record.id, r.record.owner, 'host_stopped')));
     await Promise.allSettled([...this.jobs]);
+    await this.responses.close?.();
     this.media.dispose?.();
     this.store.close();
   }

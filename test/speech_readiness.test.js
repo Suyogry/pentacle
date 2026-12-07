@@ -35,7 +35,8 @@ function receiptFor(p, change = {}) {
   return { receipt: 'pentacle-speech-qualification/1', capability: p.capability, model: p.model, revision: p.expectedRevision,
     origin: p.origin, enrolled_addresses: [...p.enrolled], contract_suite: 'pass', created_at: '2026-12-06T10:00:00Z',
     accuracy: p.capability === 'stt' ? { set_version: 'v1', utterances: 40, critical_cases: 20, critical_preserved: true,
-      false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null, ...change };
+      false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96, attempt: 1, reasoning_provider: 'openai',
+      reasoning_model: 'gpt-test' } : null, ...change };
 }
 const sttRecord = (change = {}) => ({ protocol: 'pentacle-speech/1', capability: 'stt', ready: true, model: 'local-stt', revision: 'rev-1',
   input_formats: ['wav-pcm16-mono-24000'], max_audio_seconds: 60, max_concurrent_requests: 1, last_warmup_ms: 350, ...change });
@@ -45,11 +46,13 @@ const ttsRecord = (change = {}) => ({ protocol: 'pentacle-speech/1', capability:
 // A fetch-like response for the pure classifier.
 const reply = (status, value) => ({ status, body: [Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))] });
 
+const CTX = { policy: 'local-first', reasoning: { provider: 'openai', model: 'gpt-test' } };
 test('the qualification receipt must name exactly this profile; STT also needs the accuracy gate', t => {
+  const qualifiedAs = qualified; const qualifiedCtx = p => qualifiedAs(p, CTX);
   const stt = profile(t, 'stt');
-  assert.equal(qualified(stt), true);
-  const tts = profile(t, 'tts'); assert.equal(qualified(tts), true, 'TTS needs only the contract suite');
-  assert.equal(qualified(profile(t, 'stt', 443, null)), false, 'missing receipt');
+  assert.equal(qualifiedCtx(stt), true);
+  const tts = profile(t, 'tts'); assert.equal(qualifiedCtx(tts), true, 'TTS needs only the contract suite');
+  assert.equal(qualifiedCtx(profile(t, 'stt', 443, null)), false, 'missing receipt');
   const bad = {
     model: { model: 'other' }, revision: { revision: 'rev-2' }, origin: { origin: 'https://other.test' },
     enrolled: { enrolled_addresses: ['127.0.0.1', '10.0.0.2'] }, suite: { contract_suite: 'fail' },
@@ -61,9 +64,9 @@ test('the qualification receipt must name exactly this profile; STT also needs t
     rate: { accuracy: { ...receiptFor(stt).accuracy, intent_rate: 0.94, cloud_intent_rate: 0.9 } },
     worse: { accuracy: { ...receiptFor(stt).accuracy, intent_rate: 0.95, cloud_intent_rate: 0.96 } },
   };
-  for (const [name, change] of Object.entries(bad)) assert.equal(qualified(profile(t, 'stt', 443, receiptFor(stt, change))), false, name);
+  for (const [name, change] of Object.entries(bad)) assert.equal(qualifiedCtx(profile(t, 'stt', 443, receiptFor(stt, change))), false, name);
   const loose = profile(t, 'stt'); fs.chmodSync(loose.receiptFile, 0o644);
-  assert.equal(qualified(loose), false, 'receipt must be private');
+  assert.equal(qualifiedCtx(loose), false, 'receipt must be private');
   // An unqualified profile is absorbing: no probe or request changes it.
   const h = new Health(profile(t, 'stt', 443, null));
   h.probe({ outcome: 'good', declared: {} }, Date.now()); h.request('success');
@@ -214,7 +217,7 @@ test('the probe loop uses the profile credential on the fixed health path and dr
   const p = profile(t, 'stt', mac.port);
   const loaded = { profiles: [p], reasoning: { keyFile: null, key: null }, openai: 'https://api.openai.com' };
   const s = scheduler();
-  const health = new Health(p, { now: s.now });
+  const health = new Health(p, { now: s.now, context: CTX });
   const prober = new Prober({ health, loaded, transport: new Transport({ resolver: async () => ['127.0.0.1'], ca: tls.ca }), ...s });
   prober.start(); await prober.running;
   assert.equal(health.state(), 'ready');
@@ -235,7 +238,7 @@ test('the probe loop never probes an unqualified profile and treats a refused pe
   prober.start(); assert.equal(prober.running, null); assert.equal(s.pending(), 0); assert.equal(mac.seen.length, 0);
   // The name resolves to an address outside the enrolled set: setup, no bytes sent.
   const p = profile(t, 'stt', mac.port); const s2 = scheduler();
-  const health = new Health(p, { now: s2.now });
+  const health = new Health(p, { now: s2.now, context: CTX });
   const rebound = new Prober({ health, loaded: loaded(p), transport: new Transport({ resolver: async () => ['127.0.0.1', '10.9.9.9'], ca: tls.ca }), ...s2 });
   rebound.start(); await rebound.running; rebound.close();
   assert.equal(health.state(), 'setup_needed'); assert.equal(health.reason, 'voice_speech_peer_refused'); assert.equal(mac.seen.length, 0);
@@ -269,4 +272,27 @@ test('the cloud host check: permitted, forbidden, and DNS pending then failed', 
   await s.advance(10000); assert.equal(flaky.reason, 'voice_speech_cloud_dns_failed');
   assert.equal(calls, 31, 'the first lookup and a retry every 10s up to 5 minutes'); assert.equal(s.pending(), 0);
   const none = new CloudCheck({ profiles: [], transport: new Transport() }); assert.equal(none.reason, null);
+});
+
+test('Wave 2c: a local-only STT receipt has no baseline, binds the reasoner and attempt 1', t => {
+  const LOCAL = { policy: 'local-only', reasoning: { provider: 'claude', model: 'haiku' } };
+  const base = p => receiptFor(p, { accuracy: { ...receiptFor(p).accuracy, cloud_intent_rate: null, baseline: 'none',
+    reasoning_provider: 'claude', reasoning_model: 'haiku' } });
+  const stt = profile(t, 'stt');
+  const ok = profile(t, 'stt', 443, base(stt));
+  assert.equal(qualified(ok, LOCAL), true);
+  assert.equal(qualified(ok, { ...LOCAL, policy: 'local-first' }), false, 'a local-only receipt never qualifies local-first');
+  assert.equal(qualified(ok, { policy: 'local-only' }), false, 'no reasoner configured');
+  assert.equal(qualified(ok, { ...LOCAL, reasoning: { provider: 'codex', model: 'haiku' } }), false, 'other provider');
+  assert.equal(qualified(ok, { ...LOCAL, reasoning: { provider: 'claude', model: 'other' } }), false, 'other model');
+  const variant = change => profile(t, 'stt', 443, receiptFor(stt, { accuracy: { ...base(stt).accuracy, ...change } }));
+  assert.equal(qualified(variant({ cloud_intent_rate: 0.9 }), LOCAL), false, 'numeric baseline under local-only');
+  assert.equal(qualified(variant({ baseline: undefined }), LOCAL), false, 'baseline must be "none"');
+  assert.equal(qualified(variant({ attempt: 2 }), LOCAL), false, 'only attempt 1 qualifies');
+  assert.equal(qualified(variant({ attempt: undefined }), LOCAL), false);
+  assert.equal(qualified(variant({ intent_rate: 0.94 }), LOCAL), false, 'the 0.95 bar stays');
+  assert.equal(qualified(variant({ false_dispatch: 1 }), LOCAL), false);
+  assert.equal(qualified(variant({ critical_preserved: false }), LOCAL), false);
+  // The cloud-baseline rule still applies to local-first.
+  assert.equal(qualified(profile(t, 'stt', 443, receiptFor(stt, { accuracy: { ...receiptFor(stt).accuracy, baseline: 'none' } })), CTX), false);
 });

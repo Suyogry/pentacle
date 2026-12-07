@@ -74,7 +74,9 @@ Do not publish its port.
 ### Web host
 
 Create a dedicated private state directory and a private OpenAI key file outside
-the checkout (owner-owned, mode `0600`, no symlink, one value). Set these in the
+the checkout (owner-owned, mode `0600`, no symlink, one value). The key is not
+needed when the conversation runs on Claude or Codex and both speech
+capabilities are local (see below). Set these in the
 environment that **actually launches the web host**:
 
 ```sh
@@ -117,6 +119,53 @@ Enter this **web host's** HTTPS origin and web-login token in the native voice
 settings, or choose Tailscale identity mode. The native client never receives the
 OpenAI key. Native CarPlay requires the separate iOS build, entitlement and
 qualification described in the mobile repository's voice guide.
+
+### Conversation on Claude or Codex (no OpenAI key)
+
+The per-turn conversation model can run as a one-shot call to the Claude Code
+or Codex CLI already signed in for the web host's user, instead of the OpenAI
+Responses API. With local speech profiles for both listening and speaking
+(`local-only` policies, next section), voice then needs no OpenAI key:
+
+```sh
+export PENTACLE_VOICE_REASONING_PROVIDER=claude        # or codex; unset means openai
+export PENTACLE_VOICE_REASONING_CLI=/absolute/path/to/claude
+export PENTACLE_VOICE_REASONING_MODEL=<fast-model>      # passed to --model / -m
+export PENTACLE_VOICE_REASONING_EFFORT=low              # optional: low, medium or high
+```
+
+Each turn makes one CLI call (two when a tool is used), typically 3 to 4 seconds
+each, using your subscription. Prefer a fast model and `low` effort: a call has a
+10 second limit. The CLI runs with no tools (Claude `--tools ""` with no MCP
+servers or settings; Codex read-only, ephemeral, user config ignored and tool
+features disabled), in a fresh private directory, with only `HOME`, `PATH`,
+locale and CLI config variables in its environment and auto-update disabled.
+Your speech and history go on standard input, never on the command line. If the
+CLI's output shows any tool use, the turn fails and the process is killed.
+
+The CLI binary must be an absolute path owned by you or root, with no group- or
+world-writable file or parent directory. Before voice uses a CLI, run the live
+check on the server as the web host's user with its environment:
+
+```sh
+set -a; . /path/to/the/web/host/environment; set +a
+node scripts/voice_reasoning_check.js
+```
+
+It makes a few real calls: a reply, a status tool choice, a canary file the CLI
+must not be able to read, a rule temporarily added to your `~/.claude/CLAUDE.md`
+or `~/.codex/AGENTS.md` that must not be followed (the file is restored
+byte-for-byte and verified), and a search for any session transcript of the
+test speech. For Codex it also checks the disabled feature names against the
+installed version. On a full pass it records the CLI's path and SHA-256 in the
+state directory; restart the web host. Voice reports
+`voice_reasoning_cli_unverified` until that record matches, and
+`voice_reasoning_cli_changed` when the binary changes while running (for
+example an automatic update): run the check again, then restart.
+
+A Claude or Codex usage limit pauses voice until the limit's reset time (15
+minutes when none is given): listening stops, voice says so once, and it resumes
+without a restart. A plain rate-limit response is treated as temporarily busy.
 
 ### Local speech service (optional)
 
@@ -217,10 +266,39 @@ only if every check passes. A TTS profile is then usable. A local STT profile
 additionally needs a recorded accuracy result (`accuracy` in the receipt: at
 least 40 utterances, 20 critical cases, no false dispatch, intent rate at least
 0.95 and not below cloud). The contract suite writes `accuracy: null`, so local
-STT stays unused until that accuracy run is recorded. Restart the web host after
+STT stays unused until that accuracy run is recorded (below). Restart the web host after
 writing a receipt. A revision change needs a new receipt, and so does a
 protocol change: a receipt qualifies only the protocol it was checked with
 (receipts without a `protocol` field are for `openai-http`).
+
+**Accuracy run (local STT).** Record yourself reading the labelled set on any
+machine with a browser and microphone (about 10 minutes; recordings stay outside
+the checkout, files `0600`):
+
+```sh
+node scripts/speech_accuracy_record.js --set test/fixtures/speech_accuracy/set-v1.json --out ~/pentacle-accuracy
+```
+
+Copy the recordings privately to the server, then score them there with the web
+host's environment (the configured Claude/Codex reasoner decides each intent):
+
+```sh
+node scripts/speech_accuracy_run.js --set test/fixtures/speech_accuracy/set-v1.json \
+  --recordings /private/path/pentacle-accuracy --profile mac-stt
+```
+
+Every key phrase must survive in order (so "fifteen, not five" fails "five,
+not fifteen"), no "do not do it" item may become a task, and at least 95% of
+intents must match. With an `stt: local-only` policy there is no cloud
+comparison; the receipt records `baseline: "none"` and only qualifies
+`local-only`. The result is bound to the reasoning provider and model it was
+measured with: changing either makes local STT unqualified again. Every
+attempt is logged in `accuracy-attempts.jsonl` beside the receipt before
+scoring, and **only the first attempt** for a set and STT model revision can
+qualify: if it fails, local STT stays unused until the model revision changes
+or a new set with new sentences is recorded. If the Mac sleeps, the
+connection drops or the CLI is busy, the run stops without counting those
+items; continue the same attempt with `--resume` (up to 3 times).
 
 **Routing.** The web host checks `GET /health/ready/<stt|tts>` every 5 seconds
 (1 second deadline, no inference). Local is used only while its last check is

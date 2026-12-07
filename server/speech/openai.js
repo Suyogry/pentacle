@@ -127,9 +127,9 @@ class OpenAIResponses {
   }
   // One bounded Responses round. Returns only a `response.completed` result;
   // failed, incomplete or truncated streams throw and can never dispatch.
-  async create({ instructions, input, tools = [], signal, timeoutMs = 10000, maxOutputTokens = 512, owner = '' }) {
+  async create({ instructions, context = '', input, tools = [], signal, timeoutMs = 10000, maxOutputTokens = 512, owner = '' }) {
     const key = credential(this.profile, this.loaded);
-    const body = JSON.stringify({ model: this.config.reasoningModel, instructions, input, tools,
+    const body = JSON.stringify({ model: this.config.reasoningModel, instructions: instructions + context, input, tools,
       tool_choice: tools.length ? 'auto' : 'none', parallel_tool_calls: false, store: false, stream: true,
       max_output_tokens: maxOutputTokens, include: ['reasoning.encrypted_content'],
       // Keyed so the provider cannot link it to a known owner identity.

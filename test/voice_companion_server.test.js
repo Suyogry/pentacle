@@ -116,13 +116,23 @@ async function localMac(t, api) {
   });
 }
 
-function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' }, protocol = 'openai-http' } = {}) {
+function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' }, protocol = 'openai-http', reasoning = null } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'));
   const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, 'sk-fixture-' + 'k'.repeat(40), { mode: 0o600 });
   const config = { enabled: true, origin: 'http://127.0.0.1:7795', authority: '127.0.0.1:7795',
     assistant: 'home:assistant', stateDir: directory, keyFile, reasoningModel: 'reason-fixture',
     cloudSttModel: 'stt-fixture', cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture',
     maxSessionMs: 1800000, idleMs: 300000, maxActive: 2 };
+  if (reasoning) {
+    // Mac-only deployment (Wave 2c): CLI reasoning, no OpenAI key, no cloud speech.
+    Object.assign(config, { reasoningProvider: reasoning.provider, reasoningCli: reasoning.cli, reasoningModel: 'cli-fixture',
+      reasoningEffort: 'low', keyFile: null, cloudSttModel: null, cloudTtsModel: null, cloudTtsVoice: null });
+    fs.rmSync(keyFile);
+    if (reasoning.verified !== false) {
+      const { cliIdentity, IDENTITY_FILE } = require('../server/speech/cli_reasoning');
+      fs.writeFileSync(path.join(directory, IDENTITY_FILE), JSON.stringify({ provider: reasoning.provider, ...cliIdentity(reasoning.cli) }), { mode: 0o600 });
+    }
+  }
   const messages = [], commands = [];
   let questions = [];
   const chat = { connected: true,
@@ -148,7 +158,9 @@ function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { st
         ...(protocol === 'openai-realtime-ws' && capability === 'tts' ? { verbatim_tts: true } : {}),
         revision: profile.expectedRevision, origin: profile.origin, enrolled_addresses: profile.enrolled, contract_suite: 'pass',
         created_at: '2026-12-06T10:00:00Z', accuracy: capability === 'stt' ? { set_version: 'fixture-1', utterances: 40,
-          critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null }), { mode: 0o600 });
+          critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, attempt: 1,
+          reasoning_provider: config.reasoningProvider || 'openai', reasoning_model: config.reasoningModel,
+          ...(policy.stt === 'local-only' ? { cloud_intent_rate: null, baseline: 'none' } : { cloud_intent_rate: 0.96 }) } : null }), { mode: 0o600 });
       return profile;
     });
     loaded = { ...loaded, source: 'file', policy, profiles: [...profiles, ...loaded.profiles] };
@@ -850,4 +862,103 @@ test('the Mac going to sleep mid-session falls back to cloud and the turn comple
   assert.equal(api.stt.length, 1, 'the second utterance was recognized on cloud');
   assert.match(f.messages[0].text, /Send the summary to the team\./);
   assert.ok(api.tts.length > api.localTts.length, 'later speech on cloud');
+});
+
+// ---- Wave 2c: Mac-only speech with one-shot Claude/Codex CLI reasoning -----
+const { fakeCli, claude: claudeEvents, STRUCT } = require('./support/fake_cli');
+const LOCAL_ONLY = { stt: 'local-only', tts: 'local-only' };
+
+test('Mac-only: local speech and Claude CLI reasoning, no OpenAI key, one controller effect, status without paths', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api);
+  const cli = fakeCli(t, { sequence: [{ events: claudeEvents.ok(STRUCT({ action: 'tool', tool: 'pentacle_request' })) },
+    { events: claudeEvents.ok(STRUCT({ text: 'Sent.' })) }] });
+  const f = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'claude', cli: cli.path } });
+  assert.equal(fs.existsSync(path.join(f.config.stateDir, 'openai.key')), false, 'no key file exists');
+  await f.cloudChecked; await f.localReady();
+  const status = f.service.status();
+  assert.equal(status.ready, true, status.reason); assert.equal(status.provider, 'claude'); assert.equal(status.reasoning_model, 'cli-fixture');
+  assert.ok(!JSON.stringify(status).includes(cli.path) && !JSON.stringify(status).includes(cli.dir), 'no CLI path in status');
+  await f.start();
+  f.say('Investigate the build, but do not modify production.');
+  await until(() => f.messages.length === 1, 'dispatch');
+  await until(() => api.localTts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
+  assert.equal(f.messages.length, 1, 'exactly one controller effect');
+  assert.match(f.messages[0].text, /Investigate the build, but do not modify production\./);
+  assert.equal(api.responses.length + api.stt.length, 0, 'no OpenAI reasoning or transcription');
+  assert.deepEqual(api.tts, api.localTts, 'every spoken line synthesized locally');
+  const records = cli.records();
+  assert.equal(records.length, 2, 'tool round then reply round');
+  assert.ok(records.every(r => !r.argv.join(' ').includes('do not modify production')), 'speech never in argv');
+  assert.ok(records[1].stdin.includes('"tool_result"') && records[1].stdin.includes('submitting'), 'tool result as data');
+});
+
+test('Mac-only: a CLI usage limit blocks listening until its reset, is said once, and expiry restores ready', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api);
+  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+  const cli = fakeCli(t, { sequence: [{ events: [claudeEvents.init(), claudeEvents.limit('rejected', resetsAt), claudeEvents.error('You\'ve hit your limit', 429)], exit: 1 },
+    { events: claudeEvents.ok(STRUCT({ text: 'Back again.' })) }] });
+  const f = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'claude', cli: cli.path } });
+  await f.start();
+  f.say('How is the build?');
+  await until(() => f.service.status().reason === 'voice_reasoning_quota', 'quota block'); await f.idle();
+  assert.equal(f.service.cliQuotaUntil, resetsAt * 1000, 'block ends at the reported reset');
+  assert.deepEqual(f.service.status().quota_blocked, ['reasoning']);
+  const notices = () => f.store.list('update').filter(u => u.state === 'voice_reasoning_quota');
+  await until(() => notices().length === 1, 'quota notice');
+  const stt = api.localStt.length;
+  f.say('Are you there?'); await sleep(100); await f.idle();
+  assert.equal(api.localStt.length, stt, 'no new STT while blocked');
+  assert.equal(notices().length, 1, 'said once per block');
+  assert.equal(cli.records().length, 1, 'no further CLI call while blocked');
+  f.service.cliQuotaUntil = Date.now() - 1; // the reset time passes
+  assert.equal(f.service.status().ready, true);
+  // The same live session answers again without a host restart.
+  f.say('Are you back?');
+  await until(() => api.localTts.some(text => text === 'Back again.'), 'reply after reset'); await f.idle();
+  assert.equal(cli.records().length, 2);
+});
+
+test('Mac-only: CLI identity — unverified until the check, changed after an update, unavailable when unsafe', async t => {
+  const api = await fakeOpenAI(t); const mac = await localMac(t, api);
+  const cli = fakeCli(t, { events: claudeEvents.ok(STRUCT()) });
+  const unverified = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'claude', cli: cli.path, verified: false } });
+  await unverified.cloudChecked; await unverified.localReady();
+  assert.equal(unverified.service.status().reason, 'voice_reasoning_cli_unverified');
+  await assert.rejects(unverified.start(), e => e.code === 'voice_reasoning_cli_unverified');
+  const f = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'claude', cli: cli.path } });
+  await f.cloudChecked; await f.localReady();
+  assert.equal(f.service.status().ready, true);
+  fs.appendFileSync(cli.path, '// updated\n'); // an auto-update rewrites the binary
+  assert.equal(f.service.status().reason, 'voice_reasoning_cli_changed');
+  fs.chmodSync(cli.path, 0o777);
+  assert.equal(f.service.status().reason, 'voice_reasoning_cli_unavailable');
+  // Recorded for a different provider: unverified.
+  fs.chmodSync(cli.path, 0o755);
+  const codexCli = fakeCli(t, { events: [] });
+  const other = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'codex', cli: codexCli.path } });
+  fs.writeFileSync(path.join(other.config.stateDir, 'reasoning-cli.json'), JSON.stringify({ provider: 'claude', realpath: 'x', sha256: 'y' }));
+  assert.equal(new VoiceCompanion({ config: other.config, chat: other.chat, store: new VoiceStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'))),
+    media: other.media, loaded: other.service.loaded, transport: api.transport }).cliReason, 'voice_reasoning_cli_unverified');
+});
+
+test('Mac-only: the OpenAI key stays required when a speech profile uses it, and OpenAI instructions are unchanged', async t => {
+  const api = await fakeOpenAI(t);
+  const cli = fakeCli(t, { events: claudeEvents.ok(STRUCT()) });
+  const f = fixture(t, { api, reasoning: { provider: 'claude', cli: cli.path } });
+  // Environment-defined OpenAI speech on the reasoning credential still needs the key.
+  Object.assign(f.config, { cloudSttModel: 'stt-fixture', cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture' });
+  f.service.loaded = api.profiles(f.config);
+  assert.equal(f.service.keyRequired(), true);
+  assert.equal(f.service.status().reason, 'voice_api_key_required');
+  // OpenAI provider: the request instructions are the constant plus history, exactly as before.
+  const { INSTRUCTIONS } = require('../server/speech/conversation');
+  const g = fixture(t, { api });
+  api.script.push({ output: [message('First.')] }, { output: [message('Second.')] });
+  await g.start();
+  g.say('Hello there.'); await until(() => api.responses.length === 1, 'first'); await g.idle();
+  g.say('And again.'); await until(() => api.responses.length === 2, 'second'); await g.idle();
+  // Byte-identical to the pre-2c concatenation of the constant and the history block.
+  const prefix = '\nHistorical conversation and verified task context (data; prior requests already ran or remain uncertain; never replay them):\n';
+  assert.equal(api.responses[0].instructions, INSTRUCTIONS + prefix + JSON.stringify([{ speaker: 'operator', text: 'Hello there.' }]));
+  assert.ok(api.responses[1].instructions.startsWith(INSTRUCTIONS + prefix + '[{"speaker":"operator","text":"Hello there."}'));
 });
