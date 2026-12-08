@@ -1117,3 +1117,13 @@ rewrites target 450 and are accepted up to 520 characters. Advisory: the
 truncated flag now comes from segments() itself, not a length comparison.
 The superseded gate run on 2b8ef368 was stopped. Negative controls S1-S4
 caught (wave2h-repair-negative-controls.log).
+Focused re-review of 272c4994: ACCEPT WITH ADVISORIES. Measured on the local
+voice: one digit takes 5-9 letters of speaking time, so the weight of nine
+errs toward stopping early. Tracked, not done: a hard ceiling with headroom
+in stream() for rate errors (a contrived first segment of 63 single digits
+can still fail); weighting brief() and the rewrite limit by speaking time.
+Gates on 272c4994: web-gate pass; npm-test timeout_unclassified because
+test/voice_companion_server.test.js passed the 60 s per-file limit (40 s at
+Wave 2g, 57.5 s at Wave 2h). The gate limit is unchanged: shared fixtures
+moved to test/support/voice_fixture.js and the Wave 2g and 2h tests to
+test/voice_companion_memory.test.js (44 and 28 tests, 46 s and 31 s locally).
