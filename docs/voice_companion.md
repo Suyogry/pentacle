@@ -389,9 +389,11 @@ quiet until your next turn. Speaking over a reply (barge-in) also cancels its
 synthesis and any reasoning still running for the replaced turn. Speech starts
 only after about 160 ms of clear voice (the strictest WebRTC VAD mode, above a
 minimum level), so noise, clicks and breaths are ignored. While the companion is
-speaking, and for one second after, it takes about 300 ms of clearly louder voice
-to interrupt, so its own voice leaking back into the microphone does not cut it
-off: speak up to interrupt, or use **Stop speaking**. **End
+speaking, it takes about 300 ms of clearly louder voice to interrupt, so its own
+voice leaking back into the microphone does not cut it off: speak up to
+interrupt (a single short word may not be enough), or use **Stop speaking**. For
+one second after it stops, only the louder level applies, so a quick "yes" or
+"no" still counts. **End
 conversation** releases the voice session and microphone, aborts paid requests
 still in flight and invalidates any recognition still in progress. Task cancellation is an explicit request to the
 persistent assistant and needs its real outcome.

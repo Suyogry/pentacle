@@ -68,8 +68,13 @@ class PlaybackTrack(AudioStreamTrack):
         self.last_audio = None  # monotonic time the last real audio frame was sent
 
     def playing(self):
-        """True while audio is queued or its echo may still reach the microphone."""
-        return bool(self.queue) or (self.last_audio is not None and time.monotonic() - self.last_audio < ECHO_TAIL)
+        """"playing" while audio is queued, "tail" while its echo may still reach
+        the microphone, else None."""
+        if self.queue:
+            return "playing"
+        if self.last_audio is not None and time.monotonic() - self.last_audio < ECHO_TAIL:
+            return "tail"
+        return None
 
     async def recv(self):
         if self.clock is None:

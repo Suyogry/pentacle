@@ -12,10 +12,14 @@ VAD_FRAME_BYTES = VAD_RATE * 2 * 20 // 1000  # 640 bytes
 # Calibrated 2026-12-07 against 46 operator recordings (production mic
 # constraints) and synthetic noise, clicks and attenuated speech standing in
 # for echo (see the speech-routing work item). A frame counts as voiced only
-# when the VAD says speech AND it is at least the floor's level. While the
-# worker is playing (or just played) audio, onset needs more and louder speech,
-# so residual echo of the companion's own voice does not interrupt it. The
-# preroll covers the longest onset window so the first word is kept.
+# when the VAD says speech AND it is at least the floor's level. `playing()`
+# reports the worker's playback: None (listening), "tail" (playback ended under
+# a second ago; its echo may still arrive) or "playing". While playing, onset
+# needs more and louder speech so residual echo of the companion's own voice
+# does not interrupt it. In the tail only the louder floor applies, so a quick
+# "No." right after a question still counts. The preroll covers the longest
+# window so the first word is kept; after playback only the onset window is
+# kept, so the companion's own voice is not sent as part of the utterance.
 TUNING = {"preroll_frames": 30, "onset_window": 10, "onset_voiced": 8, "floor_dbfs": -55.0,
           "playing_window": 20, "playing_voiced": 15, "playing_floor_dbfs": -35.0,
           "trailing_frames": 45, "max_frames": 3000, "batch_frames": 5}
@@ -58,16 +62,19 @@ class Endpointer:
         if self.utterance is None:
             self.preroll.append(frame24)
             self.window.append((vad, level))
-            if self.playing():
-                window, need, floor = self.t["playing_window"], self.t["playing_voiced"], self.t["playing_floor_dbfs"]
-            else:
+            state = self.playing()
+            if not state:
                 window, need, floor = self.t["onset_window"], self.t["onset_voiced"], self.t["floor_dbfs"]
+            elif state == "tail":
+                window, need, floor = self.t["onset_window"], self.t["onset_voiced"], self.t["playing_floor_dbfs"]
+            else:
+                window, need, floor = self.t["playing_window"], self.t["playing_voiced"], self.t["playing_floor_dbfs"]
             recent = list(self.window)[-window:]
             if sum(1 for v, db in recent if v and db >= floor) >= need:
                 self.utterance = self.new_id()
                 self.frames, self.silence = 0, 0
                 self.emit("speech_started", utterance_id=self.utterance)
-                for frame in self.preroll:
+                for frame in (list(self.preroll)[-window:] if state else self.preroll):
                     self._capture(frame)
                 self.preroll.clear()
                 self.window.clear()

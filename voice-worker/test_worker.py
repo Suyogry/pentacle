@@ -67,8 +67,19 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(run([1] * 200, voiced16=level(-60)), [])
         self.assertEqual(run([1] * 20 + [0] * 45, voiced16=level(-50))[0][0], "speech_started")
 
+    def test_a_quick_answer_right_after_playback_counts_but_quiet_echo_does_not(self):
+        tail = lambda: "tail"
+        self.assertEqual(run([1] * 10 + [0] * 60, playing=tail)[0][0], "speech_started", "a short loud answer")
+        self.assertEqual(run([1] * 40 + [0] * 60, playing=tail, voiced16=level(-40)), [], "quiet echo in the tail")
+
+    def test_after_playback_the_utterance_omits_older_preroll(self):
+        events = run([0] * 40 + [1] * 15 + [0] * 45, playing=lambda: "playing")
+        self.assertEqual(captured(events, "u0"), 20 + 45, "only the onset window, not 600 ms of the companion's audio")
+        events = run([0] * 40 + [1] * 8 + [0] * 45, playing=lambda: "tail")
+        self.assertEqual(captured(events, "u0"), 10 + 45)
+
     def test_onset_is_stricter_while_the_companion_is_playing(self):
-        playing = lambda: True
+        playing = lambda: "playing"
         self.assertEqual(run([1] * 12 + [0] * 60, playing=playing), [], "12 voiced frames do not interrupt playback")
         self.assertEqual(run([1] * 40 + [0] * 60, playing=playing, voiced16=level(-40)), [],
                          "speech below the playback floor does not interrupt (echo)")
@@ -117,14 +128,14 @@ class PlaybackStateTests(unittest.TestCase):
         import time
         from worker import ECHO_TAIL, PlaybackTrack
         track = PlaybackTrack(object())
-        self.assertFalse(track.playing())
+        self.assertIsNone(track.playing())
         track.queue.append(({}, QUIET))
-        self.assertTrue(track.playing())
+        self.assertEqual(track.playing(), "playing")
         track.queue.clear()
         track.last_audio = time.monotonic()
-        self.assertTrue(track.playing(), "echo of the last frame may still arrive")
+        self.assertEqual(track.playing(), "tail", "echo of the last frame may still arrive")
         track.last_audio = time.monotonic() - ECHO_TAIL - 0.1
-        self.assertFalse(track.playing())
+        self.assertIsNone(track.playing())
 
     def test_sending_a_frame_starts_the_echo_tail(self):
         import asyncio as aio
@@ -139,7 +150,7 @@ class PlaybackStateTests(unittest.TestCase):
         track.queue.append(({"generation": 0, "segment_id": "s", "started": True, "frames": 0}, LOUD))
         aio.run(track.recv())
         self.assertEqual(track.queue, [])
-        self.assertTrue(track.playing(), "the frame just sent may echo back")
+        self.assertEqual(track.playing(), "tail", "the frame just sent may echo back")
 
 
 def run_with(is_speech, frames16):
@@ -213,9 +224,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         from worker import Call
         call = Call(self.service, "c-playing", EnergyVad)
         try:
-            self.assertFalse(call.endpoint.playing())
+            self.assertIsNone(call.endpoint.playing())
             call.track.queue.append(({"generation": 0}, QUIET))
-            self.assertTrue(call.endpoint.playing(), "queued speech makes onset strict")
+            self.assertEqual(call.endpoint.playing(), "playing", "queued speech makes onset strict")
         finally:
             await call.close()
 

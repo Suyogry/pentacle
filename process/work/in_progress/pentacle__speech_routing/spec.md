@@ -876,3 +876,11 @@ supersedes the in-flight snapshot by design). Also fixed: the bridge receipt
 fixture lacked attempt/reasoner fields since Wave 2c, failing two Python
 worker tests that the gates do not run. Evidence: wave2e-calibration.txt,
 wave2e-verify.txt, wave2e-negative-controls.log.
+Wave 2e review (ACCEPT WITH ADVISORIES) repairs: A1, a quick "No." starting
+0-0.6 s after playback was dropped because the tail used the 15-of-20 rule; the
+tail is now its own state (8 of 10 at the -35 dBFS floor), verified at every
+start offset 0-1.2 s and on the operator recordings. A2, after playback only
+the onset window's frames are sent, not the 600 ms preroll of the companion's
+own audio. Tracked, not done: A3 field verification (barge-in and phantom
+utterance rates on real devices), A4 Python worker tests in a gate, A5 a
+minimum voiced-duration check before commit.
