@@ -61,7 +61,7 @@
     let backendConnected = false, ready = false, reason = '', error = '', notice = '';
     let conversationId = null;
     try { const saved = storage?.getItem(STORAGE_KEY); if (UUID.test(saved || '')) conversationId = saved; } catch {}
-    const state = () => ({ phase, ready, reason, error, notice, backendConnected, microphone: active?.stream ? (active.muted ? 'muted' : 'on') : 'off', sessionId: active?.sessionId || null, conversationId, playbackBlocked: active?.playbackBlocked === true });
+    const state = () => ({ phase, ready, reason, error, notice, backendConnected, microphone: active?.stream ? (active.muted ? 'muted' : 'on') : 'off', sessionId: active?.sessionId || null, conversationId, playbackBlocked: active?.playbackBlocked === true, screen: active?.stream ? (active.screen || 'pending') : 'off' });
     const emit = () => { if (!destroyed) onState(state()); };
     const isCurrent = run => !destroyed && active === run && run.epoch === epoch;
     const schedule = (run, fn, ms) => { const handle = timer(() => { run.timers.delete(handle); if (isCurrent(run)) fn(); }, ms); run.timers.add(handle); return handle; };
@@ -73,6 +73,9 @@
       if (run.pendingStop) { run.pendingStop.resolve(); run.pendingStop = null; }
       for (const track of run.stream?.getTracks() || []) { try { track.enabled = false; track.stop(); } catch {} }
       run.stream = null;
+      // The screen may sleep again once the conversation is over.
+      const lock = run.wakeLock; run.wakeLock = null;
+      if (lock) { try { void Promise.resolve(lock.release()).catch(() => {}); } catch {} }
       try { run.channel?.close(); } catch {}
       try { run.pc?.close(); } catch {}
       if (audio.srcObject) { try { audio.pause(); } catch {} audio.srcObject = null; }
@@ -200,6 +203,24 @@
         emit(); schedule(run, () => { void poll(run); }, 2000);
       } catch (caught) { if (isCurrent(run)) await fail(run, caught); }
     }
+    // Keeps the screen awake while a conversation runs: a hidden page ends the
+    // conversation (mobile browsers stop its microphone), so a sleeping screen
+    // would end it. Best effort: an unsupported or refused lock never blocks voice.
+    async function holdScreen(run) {
+      const api = env.navigator?.wakeLock;
+      if (!api?.request) { run.screen = 'unsupported'; emit(); return; }
+      let lock;
+      try { lock = await api.request('screen'); }
+      catch { if (isCurrent(run)) { run.screen = 'unsupported'; emit(); } return; }
+      if (!isCurrent(run) || !run.stream) { try { void Promise.resolve(lock.release()).catch(() => {}); } catch {} return; }
+      run.wakeLock = lock; run.screen = 'awake';
+      lock.addEventListener?.('release', () => {
+        if (run.wakeLock !== lock) return;
+        run.wakeLock = null;
+        if (isCurrent(run)) { run.screen = 'released'; emit(); }
+      });
+      emit();
+    }
     async function start() {
       if (destroyed || active || phase === 'checking' || !ready) return state();
       if (!env.isSecureContext || !env.navigator?.mediaDevices?.getUserMedia || !env.RTCPeerConnection || !env.crypto?.randomUUID) {
@@ -217,6 +238,7 @@
         catch (caught) { throw new VoiceError(caught.name === 'NotAllowedError' || caught.name === 'SecurityError' ? 'microphone_denied' : caught.name === 'NotFoundError' ? 'microphone_missing' : 'network_error'); }
         if (!isCurrent(run)) { for (const track of stream.getTracks()) track.stop(); return state(); }
         run.stream = stream; run.pc = new env.RTCPeerConnection();
+        void holdScreen(run);
         for (const track of stream.getAudioTracks()) {
           run.pc.addTrack(track, stream);
           track.addEventListener?.('ended', () => { if (isCurrent(run)) void fail(run, new VoiceError('microphone_missing')); });
@@ -334,6 +356,12 @@
       find('voice-status').textContent = labels[state.phase] || 'Microphone off';
       root.dataset.phase = state.phase;
       find('mic-status').textContent = state.microphone === 'on' ? 'Microphone on' : state.microphone === 'muted' ? 'Microphone muted' : 'Microphone off';
+      const screen = find('screen-status');
+      if (screen) {
+        screen.textContent = state.screen === 'awake' ? 'Screen stays on during the conversation; you can dim it.'
+          : state.screen === 'unsupported' || state.screen === 'released' ? 'Keep this screen on: locking the phone ends the conversation.' : '';
+        screen.hidden = !screen.textContent;
+      }
       find('backend-status').textContent = state.backendConnected ? 'Home server connected' : 'Home server unavailable';
       find('voice-message').textContent = state.error || state.notice || (state.phase === 'ready' ? 'Talk to your persistent assistant. Tasks can keep running while you chat.' : '');
       const active = ['starting', 'listening', 'speaking', 'interrupted', 'ending'].includes(state.phase);

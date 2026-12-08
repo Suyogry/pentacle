@@ -884,3 +884,17 @@ the onset window's frames are sent, not the 600 ms preroll of the companion's
 own audio. Tracked, not done: A3 field verification (barge-in and phantom
 utterance rates on real devices), A4 Python worker tests in a gate, A5 a
 minimum voiced-duration check before commit.
+
+Field request 2026-12-08: on the phone browser the conversation ended whenever
+the screen turned off (the client ends on visibilitychange hidden, by design;
+mobile browsers also stop a hidden page's microphone). User chose option 1
+(Wave 2f): the browser client holds a Screen Wake Lock while a conversation
+has a microphone, releases it in the run's cleanup (end, failure, destroy) or
+immediately if it arrives after the run ended, and reports `screen`
+(pending/awake/unsupported/released/off) with a page hint. Locked-phone and
+CarPlay operation stay with the native client. Separately, the Mac speech
+service (private, outside this repo) leaked its TTS slot when a disconnect
+cancelled a release in progress (every later TTS request 429 busy while health
+said ready); fixed there with a shielded release, RED/GREEN tests. Tracked:
+Pentacle should not report a route ready while every request is refused busy.
+Evidence: wave2f-negative-controls.log (6/6 caught).

@@ -114,6 +114,14 @@ Pentacle**, or open `/voice/`. Checking setup never records audio or makes a pai
 request. Select **Start conversation** explicitly. The browser requires HTTPS or
 localhost and microphone permission.
 
+Hiding the page (locking the phone, switching apps or tabs) ends the
+conversation: mobile browsers stop a hidden page's microphone, and voice never
+keeps listening out of sight. While a conversation runs, the page asks the
+browser to keep the screen on (Screen Wake Lock: Safari on iOS 16.4 and later,
+Chrome on Android) and releases it when the conversation ends; you can dim the
+screen. If the browser cannot keep it on, the page says so. Talking with the
+phone locked needs the native app.
+
 For native iPhone setup, use the matching Pentacle Mobile voice-companion build.
 Enter this **web host's** HTTPS origin and web-login token in the native voice
 settings, or choose Tailscale identity mode. The native client never receives the

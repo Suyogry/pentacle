@@ -33,7 +33,8 @@ function harness(options = {}) {
   }
   const env = {
     isSecureContext: true, crypto: { randomUUID: () => '33333333-3333-4333-8333-' + String(++serial).padStart(12, '0') },
-    navigator: { mediaDevices: { getUserMedia: async () => { micCalls++; return options.media ? options.media() : stream; } } },
+    navigator: { mediaDevices: { getUserMedia: async () => { micCalls++; return options.media ? options.media() : stream; } },
+      ...(options.wakeLock ? { wakeLock: options.wakeLock } : {}) },
     RTCPeerConnection: Peer, MediaStream: class {},
   };
   const fetch = async (url, init) => {
@@ -383,4 +384,60 @@ test('DOM mounting keeps untrusted transcript and update markup as text; hide tu
     if (previous.navigator) Object.defineProperty(globalThis, 'navigator', previous.navigator); else delete globalThis.navigator;
     globalThis.RTCPeerConnection = previous.pc; globalThis.isSecureContext = previous.secure; globalThis.sessionStorage = previous.storage;
   }
+});
+
+// ---- screen wake lock ---------------------------------------------------------
+function wakeLocks({ refuse = false, gate = null } = {}) {
+  const locks = [];
+  const api = { requests: [], async request(type) {
+    api.requests.push(type);
+    if (gate) await gate;
+    if (refuse) throw Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+    const lock = Object.assign(new Emitter(), { released: 0, async release() { this.released++; } });
+    locks.push(lock); return lock;
+  } };
+  return { api, locks };
+}
+
+test('a conversation keeps the screen awake and releases it when it ends', async () => {
+  const w = wakeLocks(); const h = harness({ wakeLock: w.api });
+  await h.controller.check();
+  assert.deepEqual(w.api.requests, [], 'checking setup never takes the screen');
+  await h.controller.start(); await flush();
+  assert.deepEqual(w.api.requests, ['screen']);
+  assert.equal(h.controller.state().screen, 'awake');
+  await h.controller.end(); await flush();
+  assert.equal(w.locks[0].released, 1);
+  assert.equal(h.controller.state().screen, 'off');
+  h.controller.destroy();
+});
+
+test('a failed conversation also releases the screen', async () => {
+  const w = wakeLocks(); const h = harness({ wakeLock: w.api });
+  await h.controller.check(); await h.controller.start(); await flush();
+  h.pcs[0].channel.dispatch('close'); await flush();
+  assert.equal(w.locks[0].released, 1);
+});
+
+test('without a usable wake lock the conversation still runs and the page asks to keep the screen on', async () => {
+  for (const options of [{}, { wakeLock: wakeLocks({ refuse: true }).api }]) {
+    const h = harness(options);
+    await h.controller.check(); await h.controller.start(); await flush();
+    assert.equal(h.controller.state().microphone, 'on');
+    assert.equal(h.controller.state().screen, 'unsupported');
+    h.controller.destroy();
+  }
+});
+
+test('a lock granted after the conversation ended is released at once; a system release is reported', async () => {
+  const gate = deferred(); const w = wakeLocks({ gate: gate.promise }); const h = harness({ wakeLock: w.api });
+  await h.controller.check(); await h.controller.start(); await flush();
+  await h.controller.end(); gate.resolve(); await flush(); await flush();
+  assert.equal(w.locks[0].released, 1, 'late lock not kept');
+  const w2 = wakeLocks(); const h2 = harness({ wakeLock: w2.api });
+  await h2.controller.check(); await h2.controller.start(); await flush();
+  w2.locks[0].dispatch('release'); await flush();
+  assert.equal(h2.controller.state().screen, 'released');
+  assert.equal(h2.controller.state().microphone, 'on', 'the conversation continues');
+  h2.controller.destroy();
 });
