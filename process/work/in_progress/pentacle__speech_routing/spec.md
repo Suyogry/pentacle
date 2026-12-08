@@ -981,3 +981,19 @@ owner's request id fails; (k) "Yes, all three." through pentacle_request is
 refused with the restate instruction and "For point one, yes, all three." is
 sent. Negative controls by mutation; independent implementation review; npm
 and web gates; privacy scan; live check on the server after the user upgrades.
+
+Wave 2g checkpoint: candidate 5f2d3865 (parent b792bab2). Spec review REJECT
+(B1 bare answers to prose questions refused by the submit guard; B2
+pentacle_decisions replies not owner-scoped) repaired in the revised contract.
+RED on the parent for the Wave 2g tests; 15 mutation controls, 15 caught (M13
+caught after an added non-reply refusal test). Independent implementation
+review ACCEPT WITH ADVISORIES. Note: a bare "yes" stays refused; only the
+guard's instruction changed. Gates on 5f2d3865: npm-test pass, web-gate pass.
+Tracked advisories, not done: tool output capped in characters, not bytes
+(pre-existing); store lists stop at 2,000 rows per kind, so very heavy use can
+hide in-window replies; assistant_name stays data only; one reply copy per
+requesting owner. Changed instructions may shift intent routing relative to
+the accepted STT accuracy run; live check on the server after upgrade.
+Evidence: wave2g-negative-controls.log, gate-2g-*, review-wave2c-impl.md.
+Next: user-authorized push, server upgrade, live check of repeat/rephrase,
+memory after a new Start and the pending-question answer.
