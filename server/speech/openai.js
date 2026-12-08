@@ -130,7 +130,7 @@ class OpenAIResponses {
   async create({ instructions, context = '', input, tools = [], signal, timeoutMs = 10000, maxOutputTokens = 512, owner = '' }) {
     const key = credential(this.profile, this.loaded);
     const body = JSON.stringify({ model: this.config.reasoningModel, instructions: instructions + context, input, tools,
-      tool_choice: tools.length ? 'auto' : 'none', parallel_tool_calls: false, store: false, stream: true,
+      tool_choice: tools.length ? 'auto' : 'none', ...(tools.length ? { parallel_tool_calls: false } : {}), store: false, stream: true,
       max_output_tokens: maxOutputTokens, include: ['reasoning.encrypted_content'],
       // Keyed so the provider cannot link it to a known owner identity.
       safety_identifier: crypto.createHmac('sha256', key).update(String(owner)).digest('hex') });

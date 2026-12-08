@@ -438,6 +438,26 @@ Answers go to the assistant through the normal task path; you can follow up on a
 request from an earlier conversation within 7 days. A bare "yes" or "no" is not
 sent on its own. Say what it answers, for example "for point one, yes".
 
+### Replies rewritten for listening
+
+When the assistant replies to a voice request, the companion first rewrites the
+reply for listening with one extra request to the configured reasoning model. The
+rewrite has no tools and sees only that reply: no history, memory or other replies.
+Clock times and dates become words with their time zone as written ("two oh nine in
+the morning, UTC"; "December eighth"), option labels are spelled as said ("one A"),
+and markdown, IDs and links are dropped. The "Pentacle replied." line stays
+server-written.
+
+The rewrite is spoken only if it has no tool call, no markdown or links, is at most
+1,200 characters and introduces no digit number that is not in the reply. That
+check guards against invented figures only; it does not prove that nothing was
+dropped. Otherwise, or if the request fails, times out (15 s), would exceed the
+session's reasoning budget, would take the last free CLI slot, or reasoning is
+quota-blocked, the reply is spoken as before. A usage-limit error from a rewrite
+blocks reasoning as a turn's would. Replies are spoken in arrival order; Stop or End
+while a rewrite runs drops it. The written reply, the updates list, memory and
+`pentacle_reply` keep the assistant's exact text.
+
 ## Spoken decisions
 
 The companion can list ordinary open operator questions and present one at a

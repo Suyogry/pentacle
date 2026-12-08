@@ -167,7 +167,7 @@ test('a Responses round returns only a completed stream, never a failed or trunc
   assert.deepEqual(result, { id: 'resp_1', output });
   const body = JSON.parse(api.requests[0].body);
   assert.equal(body.store, false); assert.equal(body.stream, true); assert.equal(body.max_output_tokens, 512);
-  assert.equal(body.model, 'reason-fixture'); assert.equal(body.tool_choice, 'none'); assert.equal(body.parallel_tool_calls, false);
+  assert.equal(body.model, 'reason-fixture'); assert.equal(body.tool_choice, 'none'); assert.equal('parallel_tool_calls' in body, false, 'no parallel_tool_calls without tools');
   for (const s of ['failed', 'truncated', 'mismatch']) {
     script = s;
     assert.equal((await failure(responses.create({ instructions: 'x', input: [] }))).kind, 'protocol', s);

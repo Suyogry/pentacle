@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { CliReasoning, cliTrusted, cliIdentity, privateGroup, CODEX_DISABLE } = require('../server/speech/cli_reasoning');
-const { INSTRUCTIONS, converse } = require('../server/speech/conversation');
+const { INSTRUCTIONS, SPOKEN_INSTRUCTIONS, converse } = require('../server/speech/conversation');
 const { fakeCli, claude, codex, STRUCT } = require('./support/fake_cli');
 
 const SPEECH = 'Please run the parser tests and do not deploy, sentinel-speech-7';
@@ -45,6 +45,23 @@ for (const provider of ['claude', 'codex']) {
     assert.equal(r4.output[0].arguments, JSON.stringify({ reply_id: 'reply-9' }));
     const [rec] = lookup.records();
     assert.match(rec.stdin, /- pentacle_reply \(arguments: reply_id\): /);
+  });
+
+  test(`${provider}: a listening rewrite lists no tools, labels the reply as data and refuses a tool answer`, async t => {
+    const reply = fakeCli(t, { events: ok(STRUCT({ text: 'Two oh nine, all clear.' })) });
+    const adapter = new CliReasoning(config(provider, reply.path));
+    const r = await adapter.create({ instructions: SPOKEN_INSTRUCTIONS, input: input('Reply sentinel-reply-4 at 02:09Z') });
+    assert.equal(r.output[0].content[0].text, 'Two oh nine, all clear.');
+    const [rec] = reply.records();
+    assert.match(rec.stdin, /"assistant_reply":"Reply sentinel-reply-4 at 02:09Z"/);
+    assert.doesNotMatch(rec.stdin, /operator_speech|pentacle_request|Tools:/);
+    assert.ok(!rec.argv.join(' ').includes('sentinel-reply-4'));
+    const tool = fakeCli(t, { events: ok(STRUCT({ action: 'tool', tool: 'pentacle_request' })) });
+    const error = await failure(new CliReasoning(config(provider, tool.path)).create({ instructions: SPOKEN_INSTRUCTIONS, input: input('x') }));
+    assert.equal(error.code, 'voice_reasoning_tool_refused');
+    // A rewrite needs a slot left free for operator turns.
+    assert.equal(adapter.spare(), true);
+    adapter.live.add({}); assert.equal(adapter.spare(), false);
   });
 
   test(`${provider}: speech and history go on stdin only; env is allowlisted; cwd is private and removed`, async t => {

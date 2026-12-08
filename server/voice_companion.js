@@ -12,6 +12,7 @@ const { Transport } = require('./speech/transport');
 const { loadProfiles, reasoningProfile } = require('./speech/profiles');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
+const { speakable } = require('./speech/conversation');
 
 const uuid = () => crypto.randomUUID();
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -493,6 +494,24 @@ class VoiceCompanion {
     }
   }
   queueNotice(r, text) { if (!r.closing) r.pipeline?.say(clipped(text, 1600)); }
+  // Wave 2h: speak an assistant reply as a listening rewrite, in arrival
+  // order per session. Dropped if Stop or End happened since it arrived; the
+  // deterministic text is spoken whenever no rewrite is made or accepted.
+  announce(r, line, text) {
+    const epoch = r.playbackEpoch;
+    const job = (r.announcing || Promise.resolve()).then(async () => {
+      let words = null;
+      const p = r.pipeline;
+      if (!r.closing && !r.quiet && r.playbackEpoch === epoch && p && !this.quotaBlocked('reasoning')
+          && (!this.responses.spare || this.responses.spare()) && p.count('responses')) {
+        try { words = await speakable({ responses: this.responses, text, owner: r.record.owner, signal: r.abort.signal }); }
+        catch (error) { if (error?.kind === 'quota') this.blockQuota('reasoning', error.until); }
+      }
+      if (r.closing || r.quiet || r.playbackEpoch !== epoch) return;
+      this.queueNotice(r, line + (words || spoken(text)));
+    });
+    r.announcing = this.track(job.catch(() => {}));
+  }
   onDaemonFrame(frame) {
     const events = Array.isArray(frame.events) ? frame.events : frame.event ? [frame.event] : frame.type === 'chat.event' ? [frame] : [];
     for (const event of events) {
@@ -511,7 +530,7 @@ class VoiceCompanion {
         const line = state === 'outcome_reported' ? 'Pentacle reported a result. ' : state === 'waiting_for_operator'
           ? 'Pentacle has a question for you. ' : 'Pentacle replied. ';
         for (const r of this.live.values()) {
-          if (r.record.conversation_id === request.conversation_id) this.queueNotice(r, line + spoken(event.text));
+          if (r.record.conversation_id === request.conversation_id) this.announce(r, line, event.text);
         }
       }
     }

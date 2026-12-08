@@ -14,7 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { SpeechError } = require('./contract');
-const { INSTRUCTIONS, TOOLS, TOOL_FIELDS } = require('./conversation');
+const { INSTRUCTIONS, SPOKEN_INSTRUCTIONS, TOOLS, TOOL_FIELDS } = require('./conversation');
 
 const STDOUT_LIMIT = 256 * 1024;
 const STDERR_LIMIT = 16 * 1024;
@@ -47,9 +47,17 @@ function schema() {
 }
 
 // The prompt on stdin: public tool list, then labelled data blocks.
-function prompt({ provider, context, input }) {
+function prompt({ provider, context, input, instructions = INSTRUCTIONS }) {
   const lines = [];
-  if (provider === 'codex') lines.push('<instructions>', INSTRUCTIONS, '</instructions>', '');
+  if (provider === 'codex') lines.push('<instructions>', instructions, '</instructions>', '');
+  if (instructions === SPOKEN_INSTRUCTIONS) {
+    // A listening rewrite: no tools, and the input is the assistant's reply as data.
+    const reply = input.filter(item => item.role === 'user')
+      .map(item => Array.isArray(item.content) ? item.content.map(part => part.text || '').join(' ') : String(item.content || '')).join('\n');
+    lines.push('Answer with the structured output only: action "reply", tool "none", your spoken text in "text", other fields empty strings.', '',
+      '<reply>', JSON.stringify({ assistant_reply: reply }), '</reply>');
+    return lines.join('\n') + '\n';
+  }
   lines.push('You can choose at most one tool per answer. Tools:');
   for (const tool of TOOLS) {
     const args = Object.keys(tool.parameters.properties);
@@ -198,7 +206,8 @@ class CliReasoning {
     this.live = new Set(); this.terminating = new Set(); this.closed = false;
   }
   async create({ instructions, context = '', input, signal, timeoutMs = 10000 }) {
-    if (instructions !== INSTRUCTIONS || !Array.isArray(input)) throw incomplete();
+    const rewrite = instructions === SPOKEN_INSTRUCTIONS;
+    if ((instructions !== INSTRUCTIONS && !rewrite) || !Array.isArray(input)) throw incomplete();
     if (signal?.aborted) throw fail('transport', 'voice_speech_cancelled', 409);
     if (this.closed) throw fail('unavailable', 'voice_reasoning_failed');
     if (this.live.size >= this.maxLive || this.live.size + this.terminating.size >= this.maxLive + this.maxTerminating) {
@@ -264,15 +273,23 @@ class CliReasoning {
         if (!settled) {
           if (buffer) line(buffer);
           if (!settled) {
-            try { settle(null, { id: 'cli_' + crypto.randomUUID(), output: reader.finish(code) }); }
+            try {
+              const output = reader.finish(code);
+              if (rewrite && output.some(item => item.type === 'function_call')) throw refused();
+              settle(null, { id: 'cli_' + crypto.randomUUID(), output });
+            }
             catch (error) { settle(error); }
           }
         }
         fs.rmSync(dir, { recursive: true, force: true });
       });
       child.stdin.on('error', () => {});
-      child.stdin.end(prompt({ provider, context, input }));
+      child.stdin.end(prompt({ provider, context, input, instructions }));
     });
+  }
+  // True when starting a run still leaves one slot for an operator turn.
+  spare() {
+    return !this.closed && this.live.size + 1 < this.maxLive && this.live.size + this.terminating.size + 1 < this.maxLive + this.maxTerminating;
   }
   // Kills every live CLI and waits for exit.
   async close() {

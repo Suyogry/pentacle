@@ -997,3 +997,66 @@ the accepted STT accuracy run; live check on the server after upgrade.
 Evidence: wave2g-negative-controls.log, gate-2g-*, review-wave2c-impl.md.
 Next: user-authorized push, server upgrade, live check of repeat/rephrase,
 memory after a new Start and the pending-question answer.
+
+Field request 2026-12-08 (Wave 2h, replies rewritten for listening). The Mac
+TTS (Kokoro 82M, misaki G2P) misreads clock times ("14:30" as "fourteen,
+thirty"), ISO dates, "02:09Z" ("zero two zero nine zee"), "Dec" ("deck") and
+labels like "1a" ("one uh"); plain decimals, percentages, money and
+thousands read correctly (probe on the operator's Mac, 2026-12-08). Most such
+text reaches speech as the canonical assistant's replies, which are read
+verbatim with markdown stripped. User chose option C of three: the companion
+rewrites each reply for listening before speaking it; the assistant and its
+written reply are unchanged. Not chosen: assistant-written phonetic replies,
+a second spoken field in the publication protocol, and (for now) a
+TTS-side text normalizer and local-time conversion.
+
+Contract (revised after spec review REJECT, B1-B3 and advisories):
+1. For each assistant publication spoken to a live session, the companion runs
+   one tool-less rewrite round (`SPOKEN_INSTRUCTIONS`, tools empty, empty
+   context: no history or memory; OpenAI sends tools [] with tool_choice none
+   and no parallel_tool_calls; the CLI prompt lists no tools, labels the input
+   `assistant_reply` and refuses a tool answer). The reply text is data; the
+   instructions forbid following it. The rewrite keeps numbers, names,
+   outcomes, decisions, questions and required actions; plain spoken
+   sentences, no markdown, IDs, paths or URLs; clock times and dates in words
+   with their time zone as written (no relative times: the round has no
+   clock); other numbers may stay as digits; abbreviations and option labels
+   spelled as said; at most 1,200 characters. The server prefix ("Pentacle
+   replied." and the other state lines) stays server-written outside the
+   rewrite.
+2. The rewrite is spoken only if: a completed reply with no function call;
+   non-empty, at most 1,200 characters; no markdown characters or URLs; and no
+   new digit numbers (each digit group in the rewrite, without leading zeros
+   or thousands separators, occurs in the original). This is a digit-only
+   heuristic against invented figures, not a fidelity proof: numbers in words
+   are not checked and dropped numbers are not detected. Otherwise, and on
+   failure or timeout (15 s), the companion speaks the existing deterministic
+   text as before. A reasoning quota error from a rewrite blocks reasoning as
+   a turn's would (same quota).
+3. Capacity: rewrites share the session's reasoning-request budget; over the
+   cap, or when quota-blocked, no call is made. With a CLI reasoner a rewrite
+   starts only if a CLI slot stays free for operator turns (live runs < maxLive
+   - 1); otherwise no call is made and the deterministic text is spoken.
+4. Order and audibility: announcements are serialized per session in arrival
+   order (server-rendered receipt lines are not rewritten and may be spoken
+   between them). The playback epoch is recorded when the publication
+   arrives; the announcement is dropped if the session closed, the epoch
+   changed (Stop) or Stop is in force when the rewrite finishes. It then goes
+   through the existing notice queue, so it never talks over the operator.
+   The stored update, history, memory and pentacle_reply keep the original;
+   the client's update list shows the original and its spoken transcript the
+   spoken text. Two sessions on one conversation each rewrite (accepted cost).
+
+Validation: RED tests on 75ff0917 for (a) a reply is spoken as the rewrite,
+no tools, empty context, the store keeps the original; (b) fallback on
+provider failure, a function call, markdown, over 1,200 characters and an
+invented number, with no request caused; (c) cap exhaustion and a busy CLI
+(no spare slot) make no call; (d) arrival order with a slower first rewrite;
+(e) End and Stop during a rewrite speak nothing, also after a later turn
+clears Stop; (f) a rewrite finishing while the operator speaks waits for the
+idle point; (g) CLI: no tools listed, assistant_reply label, tool answer
+refused; (h) the number check: "0", "1,200" = "1200", "02:09" to words and to
+"2:09" pass, "14:30" to "2:30" fails; (i) OpenAI rewrite body has no
+parallel_tool_calls; (j) a quota error in a rewrite blocks reasoning.
+Mutation controls, independent review, npm and web gates, privacy scan, and
+a live check that the rewrite (not the fallback) is what was spoken.
