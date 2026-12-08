@@ -1127,3 +1127,7 @@ test/voice_companion_server.test.js passed the 60 s per-file limit (40 s at
 Wave 2g, 57.5 s at Wave 2h). The gate limit is unchanged: shared fixtures
 moved to test/support/voice_fixture.js and the Wave 2g and 2h tests to
 test/voice_companion_memory.test.js (44 and 28 tests, 46 s and 31 s locally).
+Gates on 12aa2862 (final Wave 2h candidate): npm-test pass (voice_companion
+server 36 s, memory 25 s), web-gate pass. Next: user-authorized push, server
+upgrade, live listening check (rewrite spoken, long replies end with the
+pointer, no "Speech unavailable").
