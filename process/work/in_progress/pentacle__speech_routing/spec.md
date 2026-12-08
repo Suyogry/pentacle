@@ -1060,3 +1060,23 @@ refused; (h) the number check: "0", "1,200" = "1200", "02:09" to words and to
 parallel_tool_calls; (j) a quota error in a rewrite blocks reasoning.
 Mutation controls, independent review, npm and web gates, privacy scan, and
 a live check that the rewrite (not the fallback) is what was spoken.
+
+Wave 2h checkpoint: candidate b8775373 (parent 75ff0917). Spec review REJECT
+(B1 rewrites could take every CLI slot; B2 Stop not bound to the rewrite; B3
+relative times without a clock) repaired in the revised contract. RED on the
+parent; 15 mutation controls, 14 caught, N12 an equivalent mutant (End is
+also enforced downstream in queueNotice and the closed pipeline).
+Independent implementation review ACCEPT WITH ADVISORIES. Gates on b8775373:
+web-gate pass; npm-test fails only test/run_tests_bounds.test.js, the
+inherited flake that also fails on main 593909f9 and is untouched here.
+Tracked advisories, not done: abort a rewrite dropped by Stop so its CLI slot
+frees early; two operators speaking at once in two sessions during a rewrite
+can still get one busy turn; escape "<" in CLI prompt data blocks (also the
+operator_speech block); the digit check counts digits from IDs in the original.
+Unexplained test-harness hang seen twice in full runs of
+test/voice_companion_server.test.js (once in the Wave 2h quota test, 60 s
+timeout then ~700 s teardown), not reproduced in 8 runs or in the gate; next
+occurrence: dump process.getActiveResourcesInfo() from a t.after watchdog.
+Evidence: wave2h-negative-controls.log, gate-2h-*, review-wave2c-impl.md.
+Next: user-authorized push, server upgrade, live listening check that the
+rewrite (not the fallback) is spoken.
