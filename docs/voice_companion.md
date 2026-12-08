@@ -416,6 +416,28 @@ restarts. A spoken question plays alone: other notices wait until it has been re
 in full. Delivery to the media worker is not
 proof that a person heard a result.
 
+## Memory and side conversation
+
+The companion handles side conversation itself: it repeats, rephrases, simplifies
+and explains the assistant's replies and earlier conversation, and answers general
+questions, without sending a new request. It sends a request only for new work, an
+answer or decision you give, information you want passed on, or facts it does not
+have.
+
+Each turn it receives, as data, this conversation, the assistant's latest replies
+to your voice requests (up to four, from any of your voice conversations) and
+recent lines from your other voice conversations. Memory reaches back 7 days, is
+limited to your own records, is bounded to 16,000 bytes per turn and labels every
+item with its age. It reads a remembered reply in full on request. It does not
+bring up memory unless you ask. Nothing new is stored: memory is read from the
+existing voice journal.
+
+Pending questions include those the assistant asks inside a reply, not only
+registered questions; the companion says what the latest reply asks and when.
+Answers go to the assistant through the normal task path; you can follow up on a
+request from an earlier conversation within 7 days. A bare "yes" or "no" is not
+sent on its own. Say what it answers, for example "for point one, yes".
+
 ## Spoken decisions
 
 The companion can list ordinary open operator questions and present one at a

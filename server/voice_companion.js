@@ -21,6 +21,19 @@ const ACTIVE = new Set(['connecting', 'listening', 'speaking']);
 const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id: q.producer_stream_id,
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
 const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+// Companion memory (Wave 2g): the assistant's replies to voice requests and
+// the operator's own voice conversations, owner-scoped, data only.
+const REPLY_STATES = new Set(['reply_received', 'outcome_reported', 'waiting_for_operator']);
+const MEMORY_MS = 7 * 86400000;
+const HISTORY_BYTES = 16000;
+const when = row => row.created || row.updated;
+function age(ms) {
+  const minutes = Math.floor(ms / 60000), hours = Math.floor(minutes / 60);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return minutes + (minutes === 1 ? ' minute ago' : ' minutes ago');
+  if (hours < 48) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+  return Math.floor(hours / 24) + ' days ago';
+}
 
 class VoiceCompanion {
   constructor({ config, chat, store, media, speech, responses, loaded, transport, env = process.env, now = Date.now, cliTrust = {} }) {
@@ -235,20 +248,51 @@ class VoiceCompanion {
     this.store.put('dialogue', digest([r.record.id, id]), r.record.owner,
       { conversation_id: r.record.conversation_id, speaker: 'voice_companion', text: clipped(text, 8000), playback: 'unconfirmed' });
   }
-  // Bounded home-side history: dialogue, updates and verified task references.
-  // Data only; never replayed as instructions.
+  // Bounded home-side history: this conversation, its updates and verified
+  // task references, plus memory of the operator's other voice conversations
+  // and the assistant's recent replies. Data only; never replayed as instructions.
   history(r) {
-    const owner = r.record.owner, conversation = r.record.conversation_id;
-    const rows = [
-      ...this.store.list('dialogue', owner).filter(row => row.conversation_id === conversation).slice(0, 12).reverse()
-        .map(row => ({ speaker: row.speaker, text: clipped(row.text, 1000) })),
-      ...this.store.list('update', owner).filter(u => u.conversation_id === conversation).slice(0, 8).reverse()
-        .map(u => ({ kind: u.kind, state: u.state, text: clipped(u.text, 500) })),
-      ...this.store.list('request', owner).filter(row => row.conversation_id === conversation && row.message_id).slice(0, 8).reverse()
-        .map(row => ({ kind: 'task', request_id: row.request_id, state: row.state, original_speech: clipped(row.text, 700) })),
-    ];
-    while (rows.length && JSON.stringify(rows).length > 9000) rows.shift();
-    return rows.length ? JSON.stringify(rows) : '';
+    const owner = r.record.owner, conversation = r.record.conversation_id, now = this.now();
+    const dialogue = this.store.list('dialogue', owner);
+    const line = (row, max) => ({ speaker: row.speaker, text: clipped(row.text, max), age: age(now - row.updated) });
+    const memory = { now: new Date(now).toISOString(), assistant_name: this.assistantName(),
+      conversation: dialogue.filter(row => row.conversation_id === conversation).slice(0, 12).reverse().map(row => line(row, 600)),
+      updates: this.store.list('update', owner).filter(u => u.conversation_id === conversation && !REPLY_STATES.has(u.state)).slice(0, 8).reverse()
+        .map(u => ({ kind: u.kind, state: u.state, text: clipped(u.text, 200), age: age(now - when(u)) })),
+      tasks: this.store.list('request', owner).filter(row => row.conversation_id === conversation && row.message_id).slice(0, 8).reverse()
+        .map(row => ({ kind: 'task', request_id: row.request_id, state: row.state, original_speech: clipped(row.text, 300) })),
+      replies: this.replies(owner).slice(0, 4).map(u => this.replyView(u, 700, conversation)),
+      earlier: dialogue.filter(row => row.conversation_id !== conversation && now - row.updated <= MEMORY_MS).slice(0, 12).reverse()
+        .map(row => line(row, 300)) };
+    // Trim oldest first, in order of least use to the current turn.
+    const trims = [() => memory.earlier.shift(), () => memory.replies.length > 1 && memory.replies.pop(),
+      () => memory.conversation.length > 1 && memory.conversation.shift(), () => memory.updates.shift(),
+      () => memory.tasks.shift(), () => memory.replies.pop(), () => memory.conversation.shift()];
+    for (const trim of trims) while (Buffer.byteLength(JSON.stringify(memory)) > HISTORY_BYTES && trim());
+    return JSON.stringify(memory);
+  }
+  assistantName() {
+    const session = this.chat.snapshot({ includeEvents: false }).sessions?.find(s => s.stream_id === this.config.assistant);
+    return clipped(session?.title || session?.session_name, 60) || null;
+  }
+  // The owner's assistant replies within the memory window, newest first.
+  replies(owner) {
+    const now = this.now();
+    return this.store.list('update', owner).filter(u => REPLY_STATES.has(u.state) && now - when(u) <= MEMORY_MS);
+  }
+  replyView(u, max, conversation) {
+    const view = { reply_id: u.id, ...(u.request_id ? { request_id: u.request_id } : {}), at: new Date(when(u)).toISOString(),
+      age: age(this.now() - when(u)), state: u.state };
+    if (conversation !== undefined) view.this_conversation = u.conversation_id === conversation;
+    view.text = clipped(u.text, max);
+    if (conversation !== undefined) view.truncated = u.text.length > max;
+    return view;
+  }
+  reply(owner, id) {
+    const u = this.store.get('update', id, owner);
+    if (!u || !REPLY_STATES.has(u.state)) throw new VoiceError('voice_reply_unavailable', 404);
+    const request = u.request_id && this.store.list('request', owner).find(row => row.request_id === u.request_id);
+    return { ...this.replyView(u, 6000), ...(request ? { request: clipped(request.text, 700) } : {}) };
   }
   // Entry for completed, allowlisted function calls from a current turn.
   // A repeated call_id returns its recorded result, never a second effect.
@@ -267,13 +311,15 @@ class VoiceCompanion {
     if (this.now() - r.lastControl > 20000) throw new VoiceError('voice_control_lease_expired', 403);
     if (name === 'pentacle_request') return this.submit(r, turn);
     if (name === 'pentacle_follow_up') {
+      // Any of the owner's voice requests within the memory window.
       const target = this.store.list('request', r.record.owner).find(request => request.request_id === args.request_id
-        && request.conversation_id === r.record.conversation_id && request.message_id);
+        && request.message_id && this.now() - request.created <= MEMORY_MS);
       if (!target) throw new VoiceError('voice_task_reference_unavailable', 404);
       return this.submit(r, turn, { target });
     }
     if (name === 'pentacle_status') return this.agentStatus();
-    if (name === 'pentacle_decisions') return this.questions();
+    if (name === 'pentacle_decisions') return this.questions(r.record.owner);
+    if (name === 'pentacle_reply') return this.reply(r.record.owner, args.reply_id);
     if (name === 'pentacle_present_decision') return this.presentDecision(r, turn, args.question_id);
     if (name === 'pentacle_answer_decision') return this.answerDecision(r, turn, args.decision_id);
     if (name === 'pentacle_end_conversation') {
@@ -296,7 +342,9 @@ class VoiceCompanion {
   submit(r, turn, { questionId = null, answer = false, target = null } = {}) {
     if (!answer && (/^(?:yes|approve|go ahead|proceed|allow (?:it|that))\b/i.test(turn.text.trim())
         || /^(?:no|deny)[\s.!]*$/i.test(turn.text.trim()))) {
-      return { error: 'voice_decision_requires_bound_answer', instruction: 'Present the exact pending question first, then use the bound answer tool. No action was submitted.' };
+      return { error: 'voice_decision_requires_bound_answer', instruction: 'No action was submitted. If a registered question is pending, '
+        + 'present it first, then use the bound answer tool. Otherwise ask the operator to say the answer again naming what it answers, '
+        + 'for example "for point one, yes".' };
     }
     if (!this.backendStatus().assistant_available) return { error: 'voice_assistant_unavailable' };
     const previous = this.store.get('request', turn.id, r.record.owner);
@@ -361,11 +409,13 @@ class VoiceCompanion {
     const marker = { at: this.now(), active: true }; this.reconciling.set(key, marker);
     this.track(this.reconcile(owner, conversationId).finally(() => { marker.active = false; }));
   }
-  async questions() {
+  async questions(owner) {
     if (!this.backendStatus().backend_connected) throw new VoiceError('voice_backend_disconnected', 503);
     const reply = await this.chat.sendCommand({ type: 'prompt.list', open: true, limit: 20 }, 'prompt.list', { timeoutMs: 5000 });
     return { questions: (reply.questions || []).filter(q => q.state === 'open').map(q => ({ question_id: q.question_id,
-      title: clipped(q.envelope?.title), body: clipped(q.envelope?.body, 6000), options: q.envelope?.options || [] })) };
+      title: clipped(q.envelope?.title), body: clipped(q.envelope?.body, 6000), options: q.envelope?.options || [] })),
+    recent_replies: this.replies(owner).slice(0, 2).map(u => this.replyView(u, 1500)),
+    note: 'questions lists registered questions only. The assistant may also ask the operator something in a reply; check recent_replies.' };
   }
   async presentDecision(r, turn, id) {
     const reply = await this.chat.sendCommand({ type: 'prompt.status', question_id: id }, 'prompt.status', { timeoutMs: 5000 });
@@ -456,7 +506,7 @@ class VoiceCompanion {
         const kind = event.publish_kind || event.raw.publish_kind;
         const state = kind === 'result' ? 'outcome_reported' : kind === 'question' ? 'waiting_for_operator'
           : event.raw.response_state === 'acknowledged' ? 'acknowledged' : 'reply_received';
-        this.store.put('update', key, request.owner, { conversation_id: request.conversation_id,
+        this.store.put('update', key, request.owner, { conversation_id: request.conversation_id, request_id: request.request_id,
           kind: kind || 'reply', state, text: clipped(event.text, 6000), created: this.now() });
         const line = state === 'outcome_reported' ? 'Pentacle reported a result. ' : state === 'waiting_for_operator'
           ? 'Pentacle has a question for you. ' : 'Pentacle replied. ';

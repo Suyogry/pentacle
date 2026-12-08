@@ -29,7 +29,7 @@ const ENV_KEYS = ['HOME', 'PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'USER', 'XDG_CONFI
 const CODEX_DISABLE = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'browser_use_external',
   'computer_use', 'image_generation', 'in_app_browser', 'view_image', 'sleep_tool', 'tool_suggest', 'skill_search'];
 const CODEX_ITEMS = new Set(['agent_message', 'reasoning']);
-const FIELDS = ['action', 'text', 'tool', 'request_id', 'question_id', 'decision_id'];
+const FIELDS = ['action', 'text', 'tool', 'request_id', 'question_id', 'decision_id', 'reply_id'];
 const USAGE_LIMIT = /usage limit|hit your (?:usage )?limit|limit reached|out of (?:credits|usage)/i;
 const AUTH = /not logged in|log ?in again|please (?:run )?\/?login|authenticat|unauthori[sz]ed|invalid (?:api )?key|token (?:has )?expired|\b401\b/i;
 const BUSY = /\b429\b|rate.?limit|overloaded|\b529\b/i;
@@ -43,7 +43,7 @@ function schema() {
   const string = { type: 'string' };
   return { type: 'object', additionalProperties: false, required: FIELDS,
     properties: { action: { type: 'string', enum: ['reply', 'tool'] }, text: string,
-      tool: { type: 'string', enum: ['none', ...names] }, request_id: string, question_id: string, decision_id: string } };
+      tool: { type: 'string', enum: ['none', ...names] }, request_id: string, question_id: string, decision_id: string, reply_id: string } };
 }
 
 // The prompt on stdin: public tool list, then labelled data blocks.

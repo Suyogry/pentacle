@@ -898,3 +898,86 @@ cancelled a release in progress (every later TTS request 429 busy while health
 said ready); fixed there with a shielded release, RED/GREEN tests. Tracked:
 Pentacle should not report a route ready while every request is refused busy.
 Evidence: wave2f-negative-controls.log (6/6 caught).
+
+Field request 2026-12-08 (Wave 2g, companion memory and side conversation).
+Live transcripts: of 12 voice requests, about half were side conversation
+(repeat, rephrase, simplify, explain a reply) sent to the canonical assistant
+and answered in 1-4 minutes. Causes: history clipped each assistant reply to
+500 characters (replies were 450-1,700), history covered only the current
+conversation (every Start began empty), the instructions said only "delegate
+new tasks", and `pentacle_decisions` lists only registered questions, so the
+companion three times said nothing was waiting while the assistant's latest
+reply asked the operator five questions. User decision: memory covers voice
+conversations and the assistant's replies to voice requests only; project
+records are out of scope.
+
+Contract (revised after spec review REJECT, B1/B2 and advisories 3-8):
+1. History (per reasoning round, built server-side from the operator's own
+   records, data only) is one JSON object: `now` (ISO UTC); `assistant_name`
+   (the canonical assistant session's title from the live snapshot, clipped
+   60, or null); `conversation` (this conversation's last 12 dialogue lines of
+   both speakers, oldest first, clipped 600, with `age`); `updates` (this
+   conversation's last 8 non-reply updates, clipped 200, with `age`); `tasks`
+   (this conversation's last 8 requests, original speech clipped 300);
+   `replies` (the latest 4 assistant replies across the owner's conversations
+   within 7 days, newest first, each `reply_id`, `request_id` when recorded,
+   `at`, `age`, `state`, `this_conversation`, text clipped 700 and
+   `truncated`); `earlier` (the last 12 dialogue lines of both speakers from
+   the owner's other conversations within 7 days, oldest first, clipped 300,
+   with `age`). A reply is an update whose state is reply_received,
+   outcome_reported or waiting_for_operator. Bound: 16,000 UTF-8 bytes. Trim,
+   oldest first: `earlier`; `replies` except the newest; `conversation` except
+   the newest line; `updates`; `tasks`; then the newest reply. `age` is "just
+   now", "N minutes ago", "N hours ago" (under 48h) or "N days ago".
+2. New read-only tool `pentacle_reply(reply_id)`: one reply-state update owned
+   by the operator, with its full stored text (up to 6,000), `at`, `age`,
+   `state` and, when recorded, `request_id` and the original request speech
+   (owner-scoped lookup). Any other id, a non-reply update or another owner's
+   record fails `voice_reply_unavailable`. Not a mutation. New reply records
+   store their `request_id`. A publication answering several requests is
+   recorded once per requesting conversation under that request's owner, as
+   today.
+3. `questions(owner)`: `pentacle_decisions` returns `questions` as before plus
+   `recent_replies` (the owner's newest 2 replies within 7 days, text clipped
+   1,500, with `reply_id`, `request_id`, `at`, `age`, `state`) and a note that
+   `questions` lists registered questions only.
+4. `pentacle_follow_up` resolves a `request_id` among the owner's requests from
+   the last 7 days in any of their conversations (was: current conversation
+   only), so an answer to a remembered reply threads to it.
+5. Answers to questions asked in a reply (B1, rule (a)): the existing guard
+   stays. A turn that is only a bare approval or refusal ("yes...", "go ahead",
+   "no") cannot be sent unbound. The guard's result now tells the model: if a
+   registered question is pending, present it; otherwise ask the operator to
+   say the answer again naming what it answers (for example "for point one,
+   yes"). Nothing is submitted. Rule (b), binding answers to a reply, is not
+   adopted: replies are mostly prose without a registered question.
+6. Instructions: handle side conversation locally (repeat, rephrase, simplify,
+   summarize, explain history or a reply, general questions it can answer);
+   state the age of remembered information that may have changed; use
+   pentacle_status for current state; use pentacle_request only for new work,
+   an answer or decision the operator gives, information to pass on, or facts
+   it does not have. Never say nothing is waiting on the operator from an
+   empty question list alone; say what the latest reply asks and when. An
+   answer is not recorded until a receipt says so. Verbatim: "Do not bring up
+   remembered replies or earlier conversations unless the operator asks."
+7. Unchanged limits: one effect per turn; effects forward only the operator's
+   finalized speech, so text in memory or a reply cannot change what is sent;
+   no new storage, retention (30 days) or audio; decisions, biometric and
+   lifecycle rules unchanged.
+
+Validation: RED tests on b792bab2 for (a) a new conversation sees the previous
+conversation and the latest reply with ages; (b) a long reply is whole through
+pentacle_reply and clipped with `truncated` in history; (c) another owner's
+history, reply lookup and pentacle_decisions recent_replies never show the
+first owner's records; (d) pentacle_decisions carries recent_replies when
+questions is empty; (e) pentacle_reply between two pentacle_request calls
+allows exactly one effect; (f) the byte bound and trim order, including tasks
+kept while conversation lines are trimmed and a multibyte decisions plus
+reply round within contextBytes; (g) 7-day window, ages, assistant_name;
+(h) instruction-like text in a reply and assistant_name does not change what a
+pentacle_request dispatches; (i) CLI schema and mapping carry reply_id;
+(j) follow-up to a request from an earlier conversation threads to it, another
+owner's request id fails; (k) "Yes, all three." through pentacle_request is
+refused with the restate instruction and "For point one, yes, all three." is
+sent. Negative controls by mutation; independent implementation review; npm
+and web gates; privacy scan; live check on the server after the user upgrades.

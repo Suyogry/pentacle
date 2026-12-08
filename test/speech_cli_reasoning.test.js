@@ -38,6 +38,13 @@ for (const provider of ['claude', 'codex']) {
     const status = fakeCli(t, { events: ok(STRUCT({ action: 'tool', tool: 'pentacle_status' })) });
     const r3 = await new CliReasoning(config(provider, status.path)).create({ instructions: INSTRUCTIONS, input: input() });
     assert.equal(r3.output[0].arguments, '{}');
+    // Wave 2g: the read-only reply lookup carries only its reply_id.
+    const lookup = fakeCli(t, { events: ok(STRUCT({ action: 'tool', tool: 'pentacle_reply', reply_id: 'reply-9', request_id: 'r' })) });
+    const r4 = await new CliReasoning(config(provider, lookup.path)).create({ instructions: INSTRUCTIONS, input: input() });
+    assert.equal(r4.output[0].name, 'pentacle_reply');
+    assert.equal(r4.output[0].arguments, JSON.stringify({ reply_id: 'reply-9' }));
+    const [rec] = lookup.records();
+    assert.match(rec.stdin, /- pentacle_reply \(arguments: reply_id\): /);
   });
 
   test(`${provider}: speech and history go on stdin only; env is allowlisted; cwd is private and removed`, async t => {

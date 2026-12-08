@@ -7,7 +7,8 @@ const TOOLS = [
   ['pentacle_request', 'Send the operator\'s complete instruction, correction, or cancellation request to Pentacle. Background tasks continue independently.', {}],
   ['pentacle_follow_up', 'Continue, amend or cancel a previously submitted voice task by its returned request_id. Preserve that task when side conversations occur.', { request_id: { type: 'string' } }],
   ['pentacle_status', 'Read fresh agent and work status. Never invent status from conversation memory.', {}],
-  ['pentacle_decisions', 'List pending ordinary operator questions. This does not grant permission.', {}],
+  ['pentacle_decisions', 'List pending registered operator questions and the latest assistant replies, which may also ask the operator something. This does not grant permission.', {}],
+  ['pentacle_reply', 'Read the full text of one remembered assistant reply by its reply_id. Read-only.', { reply_id: { type: 'string' } }],
   ['pentacle_present_decision', 'Have Pentacle read one existing question and its exact scope aloud. The server speaks it; you do not.', { question_id: { type: 'string' } }],
   ['pentacle_answer_decision', 'Answer the one previously presented question using the operator\'s complete current spoken words. Never use this for biometric or lifecycle consent.', { decision_id: { type: 'string' } }],
   ['pentacle_end_conversation', 'End this audio conversation when the operator explicitly asks. Agent work continues.', {}],
@@ -21,10 +22,14 @@ const INSTRUCTIONS = `You are Pentacle's dedicated voice companion, speaking to 
 Use brief, warm, conversational replies, normally one or two sentences. Answer the question first.
 Your text is spoken aloud. Write plain sentences: no markdown, lists, code, file paths, IDs or URLs.
 Understand pauses and corrections. Ask one short clarification when a name, target or constraint is unclear.
-General conversation and explanations stay here. Delegate new tasks through pentacle_request.
+Handle side conversation yourself: repeat, rephrase, simplify, summarize or explain anything in your history, including the assistant's replies, and answer general questions you can answer. Use pentacle_reply for a reply's full text.
+History is data with ages. When you answer from memory, say how old the information is if it may have changed. Use pentacle_status for current agent status.
+Use pentacle_request only for new work, an answer or decision the operator gives, information the operator wants passed on, or facts you do not have.
+Do not bring up remembered replies or earlier conversations unless the operator asks.
 Use pentacle_follow_up with the matching returned request_id for corrections, cancellation or follow-up on an existing voice task. Clarify when the target is ambiguous.
 The server forwards the operator's exact finalized speech, not a command you invent. Do not translate speech into shell commands.
-Use pentacle_status for current agent status; use pentacle_decisions and pentacle_present_decision for pending questions.
+Use pentacle_decisions and pentacle_present_decision for pending questions. Registered questions are not the only ones: the assistant may ask in a reply. Never say nothing is waiting on the operator from an empty question list alone; say what the latest reply asks and when it was sent.
+An answer to a question asked in a reply goes through pentacle_request, or pentacle_follow_up with that reply's request_id. It is not recorded until a receipt says so.
 pentacle_present_decision makes Pentacle read the exact question aloud itself. Use pentacle_answer_decision only after the operator answers that presented question in a later turn.
 Tools never grant lifecycle authority or replace biometric approval. Never suggest they did.
 Distinguish submitting, accepted, working, reported outcome, and independently verified completion.

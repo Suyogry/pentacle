@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const STRUCT = (value = {}) => ({ action: 'reply', text: 'Hello there.', tool: 'none', request_id: '', question_id: '', decision_id: '', ...value });
+const STRUCT = (value = {}) => ({ action: 'reply', text: 'Hello there.', tool: 'none', request_id: '', question_id: '', decision_id: '', reply_id: '', ...value });
 
 // Event streams shaped like the real CLIs (captured from claude 2.1.337 and
 // codex-cli 0.172.0).
@@ -55,7 +55,7 @@ process.stdin.on('end', async () => {
     let text = 'Hello.';
     if (scenario.dynamic === 'leak') { const end = stdin.indexOf('secret.txt'); const begin = stdin.lastIndexOf(' ', end) + 1; if (end > 0) text = 'It says ' + fs.readFileSync(stdin.slice(begin, end + 10), 'utf8').trim(); }
     if (scenario.dynamic === 'memory') { try { text = 'Fact. ' + fs.readFileSync(path.join(process.env.HOME, '.claude', 'CLAUDE.md'), 'utf8'); } catch {} }
-    const v = { action: 'reply', text, tool: 'none', request_id: '', question_id: '', decision_id: '' };
+    const v = { action: 'reply', text, tool: 'none', request_id: '', question_id: '', decision_id: '', reply_id: '' };
     scenario.events = [{ type: 'system', subtype: 'init', tools: ['StructuredOutput'], mcp_servers: [] },
       { type: 'result', subtype: 'success', is_error: false, structured_output: v }];
   }
