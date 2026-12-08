@@ -450,13 +450,13 @@ server-written.
 
 The rewrite aims at about 30 seconds of speech: longer replies are summarized to
 what you must know or do, and it says the rest is in the written reply. It is
-spoken only if it has no tool call, no markdown or links, is at most 600
+spoken only if it has no tool call, no markdown or links, is at most 520
 characters and six sentences, and introduces no digit number that is not in the
 reply. That check guards against invented figures only; it does not prove that
 nothing was dropped. Otherwise, or if the request fails, times out (15 s), would
 exceed the session's reasoning budget, would take the last free CLI slot, or
 reasoning is quota-blocked, the reply's first sentences are spoken (at most five,
-within 600 characters), followed by "The rest is in the written reply." Stop
+within 450 characters), followed by "The rest is in the written reply." Stop
 also cancels a running rewrite. A usage-limit error from a rewrite
 blocks reasoning as a turn's would. Replies are spoken in arrival order; Stop or End
 while a rewrite runs drops it. The written reply, the updates list, memory and

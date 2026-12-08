@@ -23,10 +23,10 @@ const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id:
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
 const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 // The deterministic spoken form of a long reply: at most five whole sentences
-// within 600 characters (under 40 seconds of speech and within the speaker's
-// eight segments with the prefix and the pointer), then a pointer to the
-// written reply.
-const BRIEF = 600, BRIEF_SENTENCES = 5;
+// within 450 characters, then a pointer to the written reply. With the prefix
+// and the pointer that is about 520 characters (about 34 s of speech) and at
+// most seven of the speaker's eight segments.
+const BRIEF = 450, BRIEF_SENTENCES = 5;
 function brief(text) {
   const all = spoken(text);
   const parts = all.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g)?.map(s => s.trim()).filter(Boolean) || [];

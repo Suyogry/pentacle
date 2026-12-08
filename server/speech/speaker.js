@@ -12,7 +12,10 @@ const FRAME = 960;
 const normalizeReadback = text => text.normalize('NFC').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
 
 // Splits completed text into at most 8 sentence segments of <=400 chars and
-// <=1600 chars in total. Overlong sentences split at a word boundary.
+// <=1600 chars in total. Overlong sentences split at a word boundary. Text
+// past the limits is dropped and the result is marked `truncated`.
+// Speaking weight: a digit takes about as long to say as nine letters.
+const weight = text => text.length + 8 * (text.match(/\d/g) || []).length;
 function segments(text, limits = LIMITS) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return [];
@@ -26,7 +29,7 @@ function segments(text, limits = LIMITS) {
         piece = piece.slice(0, cut > 0 ? cut : limits.segmentChars);
       }
       sentence = sentence.slice(piece.length).trim();
-      if (out.length >= limits.segments || total + piece.length > limits.totalChars) return out;
+      if (out.length >= limits.segments || total + piece.length > limits.totalChars) { out.truncated = true; return out; }
       out.push(piece); total += piece.length;
     }
   }
@@ -113,14 +116,14 @@ class Speaker {
     this.active = { id, started: false };
     const budget = { until: this.now() + this.limits.replyMs, audio: 0, attempts: 0 };
     // Text past the segment limits is not spoken: report it as truncated.
-    let last = null, chars = 0, truncated = parts.join(' ').length < String(text).replace(/\s+/g, ' ').trim().length;
+    let last = null, chars = 0, truncated = !!parts.truncated;
     const cap = BYTES_PER_SECOND * MAX_TTS_SECONDS;
     try {
       for (const part of parts) {
         if (!this.current(generation, signal, guard)) return { state: 'interrupted' };
         // End between sentences when the next one, at this reply's measured
-        // rate plus 15%, would pass the reply audio cap.
-        if (chars && budget.audio + budget.audio / chars * part.length * 1.15 > cap) { truncated = true; break; }
+        // rate per speaking weight plus 15%, would pass the reply audio cap.
+        if (chars && budget.audio + budget.audio / chars * weight(part) * 1.15 > cap) { truncated = true; break; }
         if (++budget.attempts > this.limits.ttsAttempts || !this.count('tts')) throw new SpeechError('protocol', 'voice_speech_limit');
         let segmentId = crypto.randomUUID();
         last = this.drained(segmentId, generation);
@@ -137,7 +140,7 @@ class Speaker {
           sent = await this.stream(part, segmentId, generation, signal, guard, budget, id);
         }
         if (sent === null) return { state: 'interrupted' };
-        chars += part.length;
+        chars += weight(part);
       }
       const finished = await this.finished(last, budget.audio);
       if (finished === 'timeout') throw new SpeechError('transport', 'voice_playback_timeout');

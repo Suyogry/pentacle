@@ -1318,15 +1318,26 @@ test('Wave 2h: a long reply falls back to its first sentences within 600 charact
   publish(long);
   await until(() => heard(api).includes('The rest is in the written reply.'), 'pointer'); await f.idle();
   const spokenText = heard(api).slice(heard(api).indexOf('Pentacle replied.'));
-  assert.ok(spokenText.length <= 'Pentacle replied. '.length + 600 + ' The rest is in the written reply.'.length, spokenText.length);
+  assert.ok(spokenText.length <= 'Pentacle replied. '.length + 450 + ' The rest is in the written reply.'.length, spokenText.length);
   assert.equal(spokenText, 'Pentacle replied. ' + [0, 1, 2, 3, 4].map(i => `Point ${i} is waiting on you.`).join(' ') + ' The rest is in the written reply.');
   assert.equal(f.store.list('update').find(u => u.state === 'reply_received').text, long);
 });
 
-test('Wave 2h: a rewrite over 600 characters is not used', async t => {
+test('Wave 2h: five long sentences still leave room for the pointer within the speech limit', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
-  api.script.push({ output: [message('Short point. '.repeat(50))] });
+  api.script.push({ status: 500 });
+  const long = Array.from({ length: 6 }, (_, i) => `Item ${'abcdef'[i]} needs your answer about the staging page wording and the release notes before review continues.`).join(' ');
+  publish(long);
+  await until(() => heard(api).includes('The rest is in the written reply.'), 'pointer'); await f.idle();
+  const content = heard(api).slice(heard(api).indexOf('Pentacle replied.') + 'Pentacle replied. '.length).replace(' The rest is in the written reply.', '');
+  assert.ok(content.length <= 450, 'content ' + content.length);
+});
+
+test('Wave 2h: a rewrite over 520 characters is not used', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  api.script.push({ output: [message('word '.repeat(110).trim() + '.')] });
   publish('Root cause: expired certificate.');
   await until(() => heard(api).includes('Pentacle replied. Root cause: expired certificate.'), 'fallback'); await f.idle();
 });

@@ -48,8 +48,9 @@ Keep every fact the operator needs: numbers, names, outcomes, decisions, questio
 Write plain spoken sentences: no markdown, lists, symbols, code, file paths, IDs, hashes or URLs. If you leave details out, say they are in the written reply.
 Write clock times and dates in words, with the time zone as written: "oh two oh nine" becomes "two oh nine in the morning, UTC"; "8 Dec" becomes "December eighth". Do not convert to relative times. Other numbers may stay as digits.
 Spell abbreviations and option labels the way they are said, for example "one A" for 1a.
-At most five sentences and 500 characters, about 30 seconds of speech. For a longer reply, keep what the operator must know or do, and say the rest is in the written reply.`;
-const SPOKEN_LIMIT = 600, SPOKEN_SENTENCES = 6;
+At most five sentences and 450 characters, about 30 seconds of speech. For a longer reply, keep what the operator must know or do, and say the rest is in the written reply.`;
+// With the server prefix the accepted maximum stays under 40 s of speech.
+const SPOKEN_LIMIT = 520, SPOKEN_SENTENCES = 6;
 const sentences = text => text.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g)?.map(s => s.trim()).filter(Boolean) || [];
 // Digit groups without thousands separators or leading zeros. A comma group
 // also counts its parts, so "3,4" may be spoken as "3 and 4".

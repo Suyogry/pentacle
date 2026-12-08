@@ -10,7 +10,10 @@ const RATE = 15.5; // characters per second, measured for the local voice
 function fixture() {
   const played = [], clears = [];
   let speaker;
-  const tts = { async *synthesize(text) { played.push(text); const bytes = Math.round(text.length / RATE * BYTES_PER_SECOND / 2) * 2;
+  // Digits take far longer to say than to write: each counts as 9 characters.
+  const tts = { async *synthesize(text) { played.push(text);
+    const spokenChars = text.length + 8 * (text.match(/\d/g) || []).length;
+    const bytes = Math.round(spokenChars / RATE * BYTES_PER_SECOND / 2) * 2;
     for (let sent = 0; sent < bytes; sent += 48000) yield Buffer.alloc(Math.min(48000, bytes - sent)); } };
   const link = { closed: () => false, clear: g => clears.push(g),
     async play(segmentId, generation, pcm, final) {
@@ -49,4 +52,19 @@ test('text past the eight-segment limit is reported as truncated, not dropped si
   const result = await f.speaker.reply({ id: 'r3', text });
   assert.equal(result.state, 'played'); assert.equal(result.truncated, true);
   assert.equal(f.played.length, 8);
+});
+
+test('a number-heavy sentence after prose ends cleanly instead of crossing the cap mid-sentence', async () => {
+  const f = fixture();
+  const prose = Array.from({ length: 5 }, (_, i) => sentence(i)).join(' ');
+  const text = prose + ' Totals were 98231, 77412, 65098, 43120, 99871 and 12345 across the six regions.';
+  const result = await f.speaker.reply({ id: 'r4', text });
+  assert.equal(result.state, 'played'); assert.equal(result.truncated, true);
+  assert.deepEqual(f.clears, []);
+});
+
+test('leading punctuation the sentence splitter skips is not reported as truncation', async () => {
+  const f = fixture();
+  const result = await f.speaker.reply({ id: 'r5', text: '... Done. All clear.' });
+  assert.equal(result.state, 'played'); assert.equal(result.truncated, undefined);
 });

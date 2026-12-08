@@ -1107,3 +1107,13 @@ report. Repairs:
    joined with the session abort), freeing its CLI slot.
 5. Advisory 2: the CLI prompt escapes "<" in every data block (history,
    operator speech, tool calls and results, assistant reply).
+Focused review of 2b8ef368: REJECT, two blockers, repaired. B1: the 15%
+margin assumed uniform speaking rate; a digit-heavy sentence after prose
+still crossed the cap mid-sentence. The projection now uses a speaking
+weight (each digit counts as nine characters). B2: a full 600-character brief
+or rewrite plus the server prefix and pointer ran past 40 s, dropping the
+pointer. Brief content is now at most 450 characters and five sentences;
+rewrites target 450 and are accepted up to 520 characters. Advisory: the
+truncated flag now comes from segments() itself, not a length comparison.
+The superseded gate run on 2b8ef368 was stopped. Negative controls S1-S4
+caught (wave2h-repair-negative-controls.log).
