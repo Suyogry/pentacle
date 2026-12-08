@@ -25,12 +25,21 @@ class EnergyVad:
         return any(frame)
 
 
-def run(pattern, tuning=None):
+def level(db):
+    """A constant 16 kHz VAD frame at roughly `db` dBFS."""
+    value = int(32768 * 10 ** (db / 20))
+    return value.to_bytes(2, "little", signed=True) * (VAD_FRAME_BYTES // 2)
+
+
+VOICED16 = level(-20)  # well above every floor
+
+
+def run(pattern, tuning=None, playing=None, voiced16=VOICED16):
     events = []
     endpoint = Endpointer(lambda frame: any(frame), lambda kind, **f: events.append((kind, f)), tuning,
-                          new_id=iter(f"u{i}" for i in range(100)).__next__)
+                          new_id=iter(f"u{i}" for i in range(100)).__next__, playing=playing)
     for voiced in pattern:
-        endpoint.push(LOUD if voiced else QUIET, (b"\x01\x00" if voiced else b"\0\0") * (VAD_FRAME_BYTES // 2))
+        endpoint.push(LOUD if voiced else QUIET, voiced16 if voiced else b"\0" * VAD_FRAME_BYTES)
     return events
 
 
@@ -42,20 +51,35 @@ class EndpointTests(unittest.TestCase):
     def test_silence_and_short_blips_create_no_utterance(self):
         self.assertEqual(run([0] * 200), [])
         self.assertEqual(run([1, 1, 0, 0, 0, 1, 0, 0, 0, 0] * 20), [])
+        self.assertEqual(run(([1] * 7 + [0] * 3) * 20), [], "7 voiced of 10 is a blip, not speech")
 
-    def test_onset_needs_three_of_five_and_includes_bounded_preroll(self):
-        events = run([0] * 30 + [1, 0, 1, 0, 1] + [1] * 20 + [0] * 45)
+    def test_onset_needs_eight_of_ten_and_includes_bounded_preroll(self):
+        events = run([0] * 40 + [1, 1, 0, 1, 1, 1, 0, 1, 1, 1] + [1] * 20 + [0] * 45)
         kinds = [k for k, _ in events]
         self.assertEqual(kinds[0], "speech_started")
         self.assertEqual(kinds[-1], "speech_stopped")
         self.assertEqual(events[-1][1], {"utterance_id": "u0", "reason": "silence"})
-        # 15 preroll frames (300 ms, including the onset window) + 20 voiced + 45 trailing.
-        self.assertEqual(captured(events, "u0"), 15 + 20 + 45)
+        # 30 preroll frames (600 ms, including the onset window) + 20 voiced + 45 trailing.
+        self.assertEqual(captured(events, "u0"), 30 + 20 + 45)
+
+    def test_quiet_frames_never_start_speech(self):
+        # The VAD may call low-level noise speech; below the floor it never counts.
+        self.assertEqual(run([1] * 200, voiced16=level(-60)), [])
+        self.assertEqual(run([1] * 20 + [0] * 45, voiced16=level(-50))[0][0], "speech_started")
+
+    def test_onset_is_stricter_while_the_companion_is_playing(self):
+        playing = lambda: True
+        self.assertEqual(run([1] * 12 + [0] * 60, playing=playing), [], "12 voiced frames do not interrupt playback")
+        self.assertEqual(run([1] * 40 + [0] * 60, playing=playing, voiced16=level(-40)), [],
+                         "speech below the playback floor does not interrupt (echo)")
+        self.assertEqual(run([1] * 15 + [0] * 60, playing=playing)[0][0], "speech_started")
+        self.assertEqual(run([1] * 40 + [0] * 60, voiced16=level(-40))[0][0], "speech_started",
+                         "the same level starts speech when nothing is playing")
 
     def test_trailing_silence_threshold_and_mid_utterance_pause(self):
-        events = run([1] * 5 + [0] * 44 + [1] * 5 + [0] * 44)
+        events = run([1] * 8 + [0] * 44 + [1] * 5 + [0] * 44)
         self.assertNotIn("speech_stopped", [k for k, _ in events])
-        events = run([1] * 5 + [0] * 45)
+        events = run([1] * 8 + [0] * 45)
         self.assertEqual([k for k, _ in events][-1], "speech_stopped")
 
     def test_maximum_utterance_is_reported_not_split(self):
@@ -66,19 +90,56 @@ class EndpointTests(unittest.TestCase):
 
     def test_reset_drops_capture_without_audio(self):
         events = []
-        endpoint = Endpointer(lambda frame: any(frame), lambda kind, **f: events.append(kind))
-        for _ in range(4):
-            endpoint.push(LOUD, b"\x01\x00" * (VAD_FRAME_BYTES // 2))
+        endpoint = Endpointer(lambda frame: any(frame), lambda kind, **f: events.append(kind), {"batch_frames": 100})
+        for _ in range(9):
+            endpoint.push(LOUD, VOICED16)
         endpoint.reset()
         self.assertEqual(events, ["speech_started"])
         with self.assertRaises(ValueError):
             endpoint.push(LOUD[:10], b"")
 
-    def test_real_webrtc_vad_classifies_silence_as_non_speech(self):
+    def test_real_webrtc_vad_classifies_silence_and_noise_as_non_speech(self):
+        import random
         import webrtcvad
-        vad = webrtcvad.Vad(1)
-        events = run_with(lambda f: vad.is_speech(f, 16000), [b"\0" * VAD_FRAME_BYTES] * 100)
-        self.assertEqual(events, [])
+        from worker import VAD_MODE
+        vad = webrtcvad.Vad(VAD_MODE)  # the worker's mode
+        self.assertEqual(run_with(lambda f: vad.is_speech(f, 16000), [b"\0" * VAD_FRAME_BYTES] * 100), [])
+        rng = random.Random(7)
+        for db in (-60, -50, -40):
+            scale = 32768 * 10 ** (db / 20)
+            noise = [b"".join(max(-32768, min(32767, int(rng.gauss(0, 1) * scale))).to_bytes(2, "little", signed=True)
+                              for _ in range(VAD_FRAME_BYTES // 2)) for _ in range(150)]
+            self.assertEqual(run_with(lambda f: vad.is_speech(f, 16000), noise), [], f"white noise at {db} dBFS")
+
+
+class PlaybackStateTests(unittest.TestCase):
+    def test_playing_covers_queued_audio_and_the_echo_tail(self):
+        import time
+        from worker import ECHO_TAIL, PlaybackTrack
+        track = PlaybackTrack(object())
+        self.assertFalse(track.playing())
+        track.queue.append(({}, QUIET))
+        self.assertTrue(track.playing())
+        track.queue.clear()
+        track.last_audio = time.monotonic()
+        self.assertTrue(track.playing(), "echo of the last frame may still arrive")
+        track.last_audio = time.monotonic() - ECHO_TAIL - 0.1
+        self.assertFalse(track.playing())
+
+    def test_sending_a_frame_starts_the_echo_tail(self):
+        import asyncio as aio
+        from worker import PlaybackTrack
+
+        class Call:
+            generation = 0
+            def emit(self, *a, **k): pass
+            def progress(self): pass
+            def finished(self, *a): pass
+        track = PlaybackTrack(Call())
+        track.queue.append(({"generation": 0, "segment_id": "s", "started": True, "frames": 0}, LOUD))
+        aio.run(track.recv())
+        self.assertEqual(track.queue, [])
+        self.assertTrue(track.playing(), "the frame just sent may echo back")
 
 
 def run_with(is_speech, frames16):
@@ -101,7 +162,9 @@ class ScriptedMic(MediaStreamTrack):
         await asyncio.sleep(0.02)
         samples = 960
         frame = AudioFrame(format="s16", layout="mono", samples=samples)
-        frame.planes[0].update((b"\x00\x30" if self.pts < self.loud_frames * samples else b"\0\0") * samples)
+        # A 1 kHz square tone: a constant (DC) level would not survive the Opus codec.
+        tone = (b"\x00\x30" * 24 + b"\x00\xd0" * 24) * (samples // 48)
+        frame.planes[0].update(tone if self.pts < self.loud_frames * samples else b"\0\0" * samples)
         frame.sample_rate, frame.time_base, frame.pts = 48000, Fraction(1, 48000), self.pts
         self.pts += samples
         return frame
@@ -145,6 +208,16 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.service.calls[identity].control)
         async with self.http.get(self.base + "/v1/health") as response:
             self.assertEqual(await response.json(), {"protocol": 2, "ready": True, "role": "media", "endpointing": "webrtcvad"})
+
+    async def test_call_endpoint_follows_its_own_playback(self):
+        from worker import Call
+        call = Call(self.service, "c-playing", EnergyVad)
+        try:
+            self.assertFalse(call.endpoint.playing())
+            call.track.queue.append(({"generation": 0}, QUIET))
+            self.assertTrue(call.endpoint.playing(), "queued speech makes onset strict")
+        finally:
+            await call.close()
 
     async def test_two_calls_limit_and_unknown_fields(self):
         await self.reserve()

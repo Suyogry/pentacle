@@ -386,7 +386,12 @@ receipt never authorizes resubmission. `accepted`, `acknowledged`,
 in-flight speech, including a reply that is still being prepared, and keeps
 accepted work running; that reply stays available as text and queued notices stay
 quiet until your next turn. Speaking over a reply (barge-in) also cancels its
-synthesis and any reasoning still running for the replaced turn. **End
+synthesis and any reasoning still running for the replaced turn. Speech starts
+only after about 160 ms of clear voice (the strictest WebRTC VAD mode, above a
+minimum level), so noise, clicks and breaths are ignored. While the companion is
+speaking, and for one second after, it takes about 300 ms of clearly louder voice
+to interrupt, so its own voice leaking back into the microphone does not cut it
+off: speak up to interrupt, or use **Stop speaking**. **End
 conversation** releases the voice session and microphone, aborts paid requests
 still in flight and invalidates any recognition still in progress. Task cancellation is an explicit request to the
 persistent assistant and needs its real outcome.

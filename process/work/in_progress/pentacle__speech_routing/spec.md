@@ -859,3 +859,20 @@ minimums, attempt 1, the reasoner binding and zero false dispatches are never
 waived. The status display is unchanged (acceptance is visible in the receipt
 and the attempts log). Docs state that requests are passed to the assistant as
 transcribed. Negative controls: wave2d-negative-controls.log.
+
+Field defect 2026-12-08 (first live conversations, Mac STT/TTS, Claude reasoning):
+replies were cut off and the log held 16 utterances the operator never said
+("Thank you." x11 and other invented sentences). Cause: worker onset fired on
+3 of 5 frames at webrtcvad mode 1 with no level floor, so noise or echo started
+"speech"; each onset barged in on playback and the STT invented text for the
+non-speech audio. Fix (Wave 2e, worker only): VAD mode 3; a frame counts only
+at >= -55 dBFS; onset needs 8 of 10 frames, and while audio is queued or was
+sent within the last 1 s, 15 of 20 frames at >= -35 dBFS; preroll 30 frames.
+Calibration on the 46 operator recordings (all detected, none split, listening
+and playing) and synthetic noise (-70..-35 dBFS), clicks and attenuated speech
+as echo (no onsets). Deferring barge-in until a transcript exists was
+considered and not done: it would change the turn-authority model (an onset
+supersedes the in-flight snapshot by design). Also fixed: the bridge receipt
+fixture lacked attempt/reasoner fields since Wave 2c, failing two Python
+worker tests that the gates do not run. Evidence: wave2e-calibration.txt,
+wave2e-verify.txt, wave2e-negative-controls.log.

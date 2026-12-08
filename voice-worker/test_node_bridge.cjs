@@ -65,7 +65,8 @@ async function main() {
         ...(protocol === 'openai-realtime-ws' && capability === 'tts' ? { verbatim_tts: true } : {}),
         revision: profile.expectedRevision, origin: profile.origin, enrolled_addresses: profile.enrolled, contract_suite: 'pass',
         created_at: new Date().toISOString(), accuracy: capability === 'stt' ? { set_version: 'bridge-1', utterances: 40,
-          critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96 } : null }), { mode: 0o600 });
+          critical_cases: 20, critical_preserved: true, false_dispatch: 0, intent_rate: 0.97, cloud_intent_rate: 0.96,
+          attempt: 1, reasoning_provider: 'openai', reasoning_model: 'reason-fixture' } : null }), { mode: 0o600 });
       return profile;
     });
     loaded = { ...loaded, source: 'file', policy: { stt: 'local-first', tts: 'local-first' }, profiles: [...profiles, ...loaded.profiles] };

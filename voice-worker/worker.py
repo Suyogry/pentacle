@@ -27,6 +27,8 @@ PASSIVE = {"session.updated", "input_audio_buffer.speech_started",
            "response.output_text.done", "output_audio_buffer.started",
            "output_audio_buffer.stopped", "output_audio_buffer.cleared", "error"}
 PLAYBACK_FRAMES = 150      # 3 s hard ceiling; Node keeps <= 2 s outstanding
+ECHO_TAIL = 1.0            # s after the last played frame that onset stays strict
+VAD_MODE = 3               # webrtcvad's strictest mode: noise is not speech
 INPUT_BACKLOG = RATE * 2   # 1 s of unsent captured audio is terminal
 MAX_PLAY_CHUNK = 9600      # 200 ms per play message
 
@@ -63,6 +65,11 @@ class PlaybackTrack(AudioStreamTrack):
         self.queue = []
         self.clock = None
         self.pts = 0
+        self.last_audio = None  # monotonic time the last real audio frame was sent
+
+    def playing(self):
+        """True while audio is queued or its echo may still reach the microphone."""
+        return bool(self.queue) or (self.last_audio is not None and time.monotonic() - self.last_audio < ECHO_TAIL)
 
     async def recv(self):
         if self.clock is None:
@@ -88,6 +95,7 @@ class PlaybackTrack(AudioStreamTrack):
             if segment["frames"] % 10 == 0:
                 self.call.progress()
             data = chunk
+            self.last_audio = time.monotonic()
             break
         frame = AudioFrame(format="s16", layout="mono", samples=FRAME_BYTES // 2)
         frame.planes[0].update(data)
@@ -123,7 +131,8 @@ class Call:
         self.received = 0  # audio bytes accepted for the current generation
         self.track = PlaybackTrack(self)
         vad = vad_factory()
-        self.endpoint = Endpointer(lambda frame: vad.is_speech(frame, VAD_RATE), self.endpoint_event)
+        self.endpoint = Endpointer(lambda frame: vad.is_speech(frame, VAD_RATE), self.endpoint_event,
+                                   playing=self.track.playing)
         self.spawn(self.expire_setup())
 
     def progress(self):
@@ -430,7 +439,7 @@ def main():
     port = int(os.environ.get("PENTACLE_SPEECH_PORT", "7798"))
     token = credential(os.environ["PENTACLE_SPEECH_TOKEN_FILE"])
     wire_host = ("[" + host + "]" if ":" in host else host) + ":" + str(port)
-    service = Service(token, wire_host, lambda: webrtcvad.Vad(1))
+    service = Service(token, wire_host, lambda: webrtcvad.Vad(VAD_MODE))
     web.run_app(service.app(), host=host, port=port, access_log=None, print=None)
 
 
