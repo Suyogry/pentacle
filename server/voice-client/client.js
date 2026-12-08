@@ -128,7 +128,13 @@
         reason = ready ? '' : boundedText(value.reason, 100) || 'disabled';
         phase = ready ? 'ready' : 'setup'; error = ready ? '' : REASONS[reason] || 'Voice is not ready. Check the home server’s voice configuration and assistant connection.';
         // Information, not an extra approval: disclosed before output starts.
-        if (ready && value.speaking?.ai_generated === true) notice = 'Replies use an AI-generated voice. Your speech and replies are processed by the configured cloud provider.';
+        // Speech runs where status says it does; the conversation text always
+        // goes to the configured assistant model.
+        if (ready && value.speaking?.ai_generated === true) {
+          const local = value.listening?.route === 'local' && value.speaking?.route === 'local';
+          notice = local ? 'Replies use an AI-generated voice. Your speech is recognized and spoken by your own speech service; the conversation text is processed by the configured assistant model.'
+            : 'Replies use an AI-generated voice. Your speech and replies are processed by the configured cloud provider.';
+        }
       } catch (caught) {
         if (destroyed || epoch !== currentEpoch || active) return state();
         phase = 'error'; ready = false; reason = caught.code; error = caught.message;
@@ -238,7 +244,7 @@
         catch (caught) { throw new VoiceError(caught.name === 'NotAllowedError' || caught.name === 'SecurityError' ? 'microphone_denied' : caught.name === 'NotFoundError' ? 'microphone_missing' : 'network_error'); }
         if (!isCurrent(run)) { for (const track of stream.getTracks()) track.stop(); return state(); }
         run.stream = stream; run.pc = new env.RTCPeerConnection();
-        void holdScreen(run);
+        void holdScreen(run).catch(() => {});
         for (const track of stream.getAudioTracks()) {
           run.pc.addTrack(track, stream);
           track.addEventListener?.('ended', () => { if (isCurrent(run)) void fail(run, new VoiceError('microphone_missing')); });

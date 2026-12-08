@@ -54,6 +54,21 @@ function responseCreated(h, playbackEpoch) {
   h.pcs[0].channel.dispatch('message', { data: JSON.stringify({ type: 'response.created', response: { metadata: { voice_playback_epoch: playbackEpoch } } }) });
 }
 
+test('with local speech the disclosure says so instead of naming a cloud speech provider', async () => {
+  const h = harness();
+  h.routes.set('/api/voice/v1/status', async () => response({ protocol: 1, enabled: true, ready: true, backend_connected: true,
+    assistant_available: true, listening: { route: 'local' }, speaking: { route: 'local', ai_generated: true } }));
+  await h.controller.check();
+  assert.match(h.controller.state().notice, /AI-generated voice/);
+  assert.match(h.controller.state().notice, /your own speech service/);
+  assert.doesNotMatch(h.controller.state().notice, /cloud provider/);
+  h.routes.set('/api/voice/v1/status', async () => response({ protocol: 1, enabled: true, ready: true, backend_connected: true,
+    assistant_available: true, listening: { route: 'cloud' }, speaking: { route: 'local', ai_generated: true } }));
+  await h.controller.check();
+  assert.match(h.controller.state().notice, /cloud provider/, 'any cloud route keeps the cloud disclosure');
+  h.controller.destroy();
+});
+
 test('checking setup never opens a microphone or creates a provider session', async () => {
   const h = harness();
   await h.controller.check();
