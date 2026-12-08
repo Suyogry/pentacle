@@ -1308,3 +1308,51 @@ test('Wave 2h: a quota error in a rewrite blocks reasoning like a turn would', a
   await until(() => /Quota reply/.test(heard(api)), 'fallback spoken'); await f.idle();
   assert.ok(f.service.status().quota_blocked.includes('reasoning'));
 });
+
+// Wave 2h repairs: long replies fit the spoken limit; Stop aborts a rewrite.
+test('Wave 2h: a long reply falls back to its first sentences within 600 characters, then a pointer to the written reply', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  api.script.push({ status: 500 });
+  const long = Array.from({ length: 30 }, (_, i) => `Point ${i} is waiting on you.`).join(' ');
+  publish(long);
+  await until(() => heard(api).includes('The rest is in the written reply.'), 'pointer'); await f.idle();
+  const spokenText = heard(api).slice(heard(api).indexOf('Pentacle replied.'));
+  assert.ok(spokenText.length <= 'Pentacle replied. '.length + 600 + ' The rest is in the written reply.'.length, spokenText.length);
+  assert.equal(spokenText, 'Pentacle replied. ' + [0, 1, 2, 3, 4].map(i => `Point ${i} is waiting on you.`).join(' ') + ' The rest is in the written reply.');
+  assert.equal(f.store.list('update').find(u => u.state === 'reply_received').text, long);
+});
+
+test('Wave 2h: a rewrite over 600 characters is not used', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  api.script.push({ output: [message('Short point. '.repeat(50))] });
+  publish('Root cause: expired certificate.');
+  await until(() => heard(api).includes('Pentacle replied. Root cause: expired certificate.'), 'fallback'); await f.idle();
+});
+
+test('Wave 2h: speech that reaches the audio limit ends cleanly with a truncation note, not a speech failure', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  api.script.push({ output: [message('First long part of the answer. Second long part of the answer. Third long part of the answer.')] });
+  api.ttsPlan.push({ chunks: 300 }, { chunks: 300 }, { chunks: 300 });
+  await f.start();
+  f.say('Tell me everything.');
+  await until(() => f.store.list('update').some(u => u.kind === 'speech'), 'speech update', 8000); await f.idle();
+  const speech = f.store.list('update').filter(u => u.kind === 'speech').map(u => u.state);
+  assert.deepEqual(speech, ['speech_truncated']);
+  assert.ok(heard(api).includes('First long part of the answer.'));
+  assert.ok(!heard(api).includes('Third long part'));
+});
+
+test('Wave 2h: Stop aborts a running rewrite instead of waiting for it', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { session, publish } = await asked(f, api);
+  api.script.push({ delay: 3000, output: [message('Slow reply, spoken.')] });
+  publish('Slow reply.');
+  await until(() => api.responses.some(isRewrite), 'rewrite started');
+  const started = Date.now();
+  f.service.stopSpeaking(session.session_id, 'owner');
+  await f.idle();
+  assert.ok(Date.now() - started < 1500, 'rewrite aborted, took ' + (Date.now() - started) + ' ms');
+  assert.ok(!/Slow reply/.test(heard(api)));
+});

@@ -240,6 +240,7 @@ class VoicePipeline {
     this.client({ type: 'response.created', response: { id, metadata: { voice_turn: id, voice_playback_epoch: String(this.r.playbackEpoch) } } });
     const result = await this.speaker.reply({ id, text, guard });
     if (result.state === 'failed') this.companion.update(this.r, 'speech', 'Speech unavailable; read the reply.', 'speech_unavailable');
+    else if (result.truncated) this.companion.update(this.r, 'speech', 'Spoken in part: the speech time limit was reached. The rest is on screen.', 'speech_truncated');
     this.flush();
     return result;
   }

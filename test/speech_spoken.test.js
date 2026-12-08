@@ -20,6 +20,8 @@ test('the shape check: tools, markdown, URLs, empty and over-long text fall back
   assert.equal(spokenRewrite('x', out('**x**')), null);
   assert.equal(spokenRewrite('x', out('See https://example.com')), null);
   assert.equal(spokenRewrite('x', out('   ')), null);
-  assert.equal(spokenRewrite('x', out('a'.repeat(1201))), null);
-  assert.equal(spokenRewrite('x', out('a'.repeat(1200))), 'a'.repeat(1200));
+  assert.equal(spokenRewrite('x', out('a'.repeat(601))), null);
+  assert.equal(spokenRewrite('x', out('a'.repeat(600))), 'a'.repeat(600));
+  assert.equal(spokenRewrite('x', out('One. Two. Three. Four. Five. Six.')), 'One. Two. Three. Four. Five. Six.');
+  assert.equal(spokenRewrite('x', out('One. Two. Three. Four. Five. Six. Seven.')), null, 'over six sentences');
 });

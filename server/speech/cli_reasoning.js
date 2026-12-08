@@ -46,7 +46,9 @@ function schema() {
       tool: { type: 'string', enum: ['none', ...names] }, request_id: string, question_id: string, decision_id: string, reply_id: string } };
 }
 
-// The prompt on stdin: public tool list, then labelled data blocks.
+// The prompt on stdin: public tool list, then labelled data blocks. Data
+// escapes "<" so it can never close or open a block tag.
+const data = value => (typeof value === 'string' ? value : JSON.stringify(value)).replace(/</g, '\\u003c');
 function prompt({ provider, context, input, instructions = INSTRUCTIONS }) {
   const lines = [];
   if (provider === 'codex') lines.push('<instructions>', instructions, '</instructions>', '');
@@ -55,7 +57,7 @@ function prompt({ provider, context, input, instructions = INSTRUCTIONS }) {
     const reply = input.filter(item => item.role === 'user')
       .map(item => Array.isArray(item.content) ? item.content.map(part => part.text || '').join(' ') : String(item.content || '')).join('\n');
     lines.push('Answer with the structured output only: action "reply", tool "none", your spoken text in "text", other fields empty strings.', '',
-      '<reply>', JSON.stringify({ assistant_reply: reply }), '</reply>');
+      '<reply>', data({ assistant_reply: reply }), '</reply>');
     return lines.join('\n') + '\n';
   }
   lines.push('You can choose at most one tool per answer. Tools:');
@@ -65,16 +67,16 @@ function prompt({ provider, context, input, instructions = INSTRUCTIONS }) {
   }
   lines.push('', 'Answer with the structured output only: action "reply" with your spoken text and tool "none", '
     + 'or action "tool" with the tool name and its arguments. Unused argument fields are empty strings.', '');
-  if (context) lines.push('<history>', context.trim(), '</history>', '');
+  if (context) lines.push('<history>', data(context.trim()), '</history>', '');
   lines.push('<turn>');
   for (const item of input) {
     if (item.role === 'user') {
       const text = Array.isArray(item.content) ? item.content.map(part => part.text || '').join(' ') : String(item.content || '');
-      lines.push(JSON.stringify({ operator_speech: text }));
+      lines.push(data({ operator_speech: text }));
     } else if (item.type === 'function_call') {
-      lines.push(JSON.stringify({ your_tool_call: { name: item.name, arguments: item.arguments } }));
+      lines.push(data({ your_tool_call: { name: item.name, arguments: item.arguments } }));
     } else if (item.type === 'function_call_output') {
-      lines.push(JSON.stringify({ tool_result: item.output }));
+      lines.push(data({ tool_result: item.output }));
     }
     // Messages and reasoning items from earlier rounds are not rendered.
   }

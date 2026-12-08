@@ -22,6 +22,23 @@ const ACTIVE = new Set(['connecting', 'listening', 'speaking']);
 const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id: q.producer_stream_id,
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
 const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+// The deterministic spoken form of a long reply: at most five whole sentences
+// within 600 characters (under 40 seconds of speech and within the speaker's
+// eight segments with the prefix and the pointer), then a pointer to the
+// written reply.
+const BRIEF = 600, BRIEF_SENTENCES = 5;
+function brief(text) {
+  const all = spoken(text);
+  const parts = all.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g)?.map(s => s.trim()).filter(Boolean) || [];
+  if (all.length <= BRIEF && parts.length <= BRIEF_SENTENCES) return all;
+  let out = '', count = 0;
+  for (const sentence of parts) {
+    if (count >= BRIEF_SENTENCES || (out ? out.length + 1 : 0) + sentence.length > BRIEF) break;
+    out += (out ? ' ' : '') + sentence; count++;
+  }
+  if (!out) out = all.slice(0, all.lastIndexOf(' ', BRIEF) > 0 ? all.lastIndexOf(' ', BRIEF) : BRIEF);
+  return out + ' The rest is in the written reply.';
+}
 // Companion memory (Wave 2g): the assistant's replies to voice requests and
 // the operator's own voice conversations, owner-scoped, data only.
 const REPLY_STATES = new Set(['reply_received', 'outcome_reported', 'waiting_for_operator']);
@@ -504,11 +521,14 @@ class VoiceCompanion {
       const p = r.pipeline;
       if (!r.closing && !r.quiet && r.playbackEpoch === epoch && p && !this.quotaBlocked('reasoning')
           && (!this.responses.spare || this.responses.spare()) && p.count('responses')) {
-        try { words = await speakable({ responses: this.responses, text, owner: r.record.owner, signal: r.abort.signal }); }
+        // Stop aborts the rewrite so its reasoning slot frees at once.
+        const stop = r.rewriting = new AbortController();
+        try { words = await speakable({ responses: this.responses, text, owner: r.record.owner, signal: AbortSignal.any([r.abort.signal, stop.signal]) }); }
         catch (error) { if (error?.kind === 'quota') this.blockQuota('reasoning', error.until); }
+        finally { if (r.rewriting === stop) r.rewriting = null; }
       }
       if (r.closing || r.quiet || r.playbackEpoch !== epoch) return;
-      this.queueNotice(r, line + (words || spoken(text)));
+      this.queueNotice(r, line + (words || brief(text)));
     });
     r.announcing = this.track(job.catch(() => {}));
   }
@@ -538,6 +558,7 @@ class VoiceCompanion {
   stopSpeaking(id, owner) {
     const r = this.live.get(id); if (!r || r.record.owner !== owner) throw new VoiceError('voice_session_unavailable', 404);
     r.playbackEpoch++;
+    r.rewriting?.abort();
     r.pipeline?.stop();
     return { state: 'speech_stopped', work_continues: true, playback_epoch: r.playbackEpoch };
   }

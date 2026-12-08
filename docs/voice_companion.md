@@ -448,12 +448,16 @@ the morning, UTC"; "December eighth"), option labels are spelled as said ("one A
 and markdown, IDs and links are dropped. The "Pentacle replied." line stays
 server-written.
 
-The rewrite is spoken only if it has no tool call, no markdown or links, is at most
-1,200 characters and introduces no digit number that is not in the reply. That
-check guards against invented figures only; it does not prove that nothing was
-dropped. Otherwise, or if the request fails, times out (15 s), would exceed the
-session's reasoning budget, would take the last free CLI slot, or reasoning is
-quota-blocked, the reply is spoken as before. A usage-limit error from a rewrite
+The rewrite aims at about 30 seconds of speech: longer replies are summarized to
+what you must know or do, and it says the rest is in the written reply. It is
+spoken only if it has no tool call, no markdown or links, is at most 600
+characters and six sentences, and introduces no digit number that is not in the
+reply. That check guards against invented figures only; it does not prove that
+nothing was dropped. Otherwise, or if the request fails, times out (15 s), would
+exceed the session's reasoning budget, would take the last free CLI slot, or
+reasoning is quota-blocked, the reply's first sentences are spoken (at most five,
+within 600 characters), followed by "The rest is in the written reply." Stop
+also cancels a running rewrite. A usage-limit error from a rewrite
 blocks reasoning as a turn's would. Replies are spoken in arrival order; Stop or End
 while a rewrite runs drops it. The written reply, the updates list, memory and
 `pentacle_reply` keep the assistant's exact text.
@@ -495,7 +499,11 @@ voice is not biometric authentication.
   absolute and five-minute idle limits. Per session at most 120 transcriptions,
   120 spoken segments, 120 reasoning requests and 120 turns. Utterances are at
   most 60 seconds; a group at most four utterances and 60 seconds of audio.
-- Replies are spoken as at most 8 sentence segments (1,600 characters). Speech
+- Replies are spoken as at most 8 sentence segments (1,600 characters) and 40
+  seconds of audio. Speech ends between sentences before the audio limit;
+  anything not spoken is reported as "Spoken in part" with the full text on
+  screen. The companion keeps its own replies to about 30 seconds and reads long
+  text in parts, offering to continue. Speech
   requests have first-byte (3 s cloud, 1.5 s local), stall (2 s), attempt (45 s) and reply (60 s)
   deadlines. At most 2 seconds of audio is queued ahead of playback.
 - Raw audio stays in memory and is discarded after recognition, failure or End.

@@ -1080,3 +1080,30 @@ occurrence: dump process.getActiveResourcesInfo() from a t.after watchdog.
 Evidence: wave2h-negative-controls.log, gate-2h-*, review-wave2c-impl.md.
 Next: user-authorized push, server upgrade, live listening check that the
 rewrite (not the fallback) is spoken.
+
+Wave 2h repairs (field report 2026-12-08: long spoken replies "suddenly break
+and stop"; user also asked to fix review advisories 1 and 2). Cause,
+reproduced RED: the speaker caps one reply at 40 s of audio (MAX_TTS_SECONDS)
+and the local voice speaks about 15.5 characters per second (measured), so
+any reply over about 620 characters failed mid-sentence: audio cleared and
+"Speech unavailable" recorded. Assistant replies (450-1,700 characters) were
+read verbatim; the 1,200-character rewrite limit would also overrun. A second
+silent stop: segments() drops text past 8 sentence segments without a
+report. Repairs:
+1. The speaker ends between sentences when the next segment, at the reply's
+   measured audio rate plus 15%, would pass the cap, and returns
+   `{ state: played, truncated: true }`; text dropped by the segment limits
+   is also reported as truncated. The pipeline records
+   "Spoken in part ... The rest is on screen." (speech_truncated) instead of
+   a failure. The cap itself is unchanged; a single over-cap segment still
+   fails.
+2. The rewrite targets five sentences and 500 characters (about 30 s) and is
+   accepted up to 600 characters and six sentences. The deterministic
+   fallback speaks at most five whole sentences within 600 characters, then
+   "The rest is in the written reply."
+3. Companion instructions: keep spoken replies to about 30 seconds and read
+   long text in parts, offering to continue.
+4. Advisory 1: Stop aborts a running rewrite (per-rewrite AbortController
+   joined with the session abort), freeing its CLI slot.
+5. Advisory 2: the CLI prompt escapes "<" in every data block (history,
+   operator speech, tool calls and results, assistant reply).

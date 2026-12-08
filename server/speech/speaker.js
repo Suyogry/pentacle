@@ -112,10 +112,15 @@ class Speaker {
     let generation = this.generation; const signal = this.controller.signal;
     this.active = { id, started: false };
     const budget = { until: this.now() + this.limits.replyMs, audio: 0, attempts: 0 };
-    let last = null;
+    // Text past the segment limits is not spoken: report it as truncated.
+    let last = null, chars = 0, truncated = parts.join(' ').length < String(text).replace(/\s+/g, ' ').trim().length;
+    const cap = BYTES_PER_SECOND * MAX_TTS_SECONDS;
     try {
       for (const part of parts) {
         if (!this.current(generation, signal, guard)) return { state: 'interrupted' };
+        // End between sentences when the next one, at this reply's measured
+        // rate plus 15%, would pass the reply audio cap.
+        if (chars && budget.audio + budget.audio / chars * part.length * 1.15 > cap) { truncated = true; break; }
         if (++budget.attempts > this.limits.ttsAttempts || !this.count('tts')) throw new SpeechError('protocol', 'voice_speech_limit');
         let segmentId = crypto.randomUUID();
         last = this.drained(segmentId, generation);
@@ -132,13 +137,14 @@ class Speaker {
           sent = await this.stream(part, segmentId, generation, signal, guard, budget, id);
         }
         if (sent === null) return { state: 'interrupted' };
+        chars += part.length;
       }
       const finished = await this.finished(last, budget.audio);
       if (finished === 'timeout') throw new SpeechError('transport', 'voice_playback_timeout');
       if (!finished || !this.current(generation, signal, guard)) return { state: 'interrupted' };
       this.active = null;
       this.notify('output_audio_buffer.stopped', { response_id: id });
-      return { state: 'played' };
+      return truncated ? { state: 'played', truncated: true } : { state: 'played' };
     } catch (error) {
       if (!this.current(generation, signal, () => true)) return { state: 'interrupted' };
       this.interrupt();
