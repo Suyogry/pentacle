@@ -462,6 +462,36 @@ blocks reasoning as a turn's would. Replies are spoken in arrival order; Stop or
 while a rewrite runs drops it. The written reply, the updates list, memory and
 `pentacle_reply` keep the assistant's exact text.
 
+### The assistant's activity
+
+Ask "what is the assistant doing?", "why is it stuck?", "what did it change?" or
+"what failed?", and the companion reads the assistant's recent activity with the
+read-only `pentacle_activity` tool. It never brings activity up on its own.
+
+The tool reads the backend seat bound to the assistant (`assistant.binding`) and
+fetches up to three pages of 64 of that seat's events from the daemon, covering
+at most the last 24 hours. It uses an ordinary daemon command, so the web UI's
+event cache and the publication handler are untouched. Concurrent asks share
+one read. The companion receives, oldest first, each with its time and age:
+
+- inputs to the assistant (notices are marked as notices) and messages from
+  other agents;
+- the assistant's own text, including short progress notes;
+- each step: the tool, a plain description when the tool gives one, the command
+  for shell steps, and whether it worked. A failed step includes the start of
+  its error. Codex seats do not record failures, so their steps show as finished.
+
+Output of steps that worked, and reasoning, are never included. The seat's
+current phase and status card come from the live session list. Secrets are
+masked before anything reaches the model: known key formats, tokens in headers
+and URLs, values named like keys, tokens, secrets or passwords, and long
+random-looking strings (which also hides commit hashes). Paths and command
+names are kept and may be spoken if you ask for them. The result stays within
+10,000 bytes, dropping the oldest items first. Activity is the same for every
+authenticated operator, as in the web UI. Without a bound seat, or when the
+daemon cannot return the first page, the tool answers that activity is
+unavailable.
+
 ## Spoken decisions
 
 The companion can list ordinary open operator questions and present one at a

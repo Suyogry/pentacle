@@ -13,6 +13,7 @@ const { loadProfiles, reasoningProfile } = require('./speech/profiles');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
 const { speakable } = require('./speech/conversation');
+const { readActivity } = require('./voice_activity');
 
 const uuid = () => crypto.randomUUID();
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -338,6 +339,12 @@ class VoiceCompanion {
     if (name === 'pentacle_status') return this.agentStatus();
     if (name === 'pentacle_decisions') return this.questions(r.record.owner);
     if (name === 'pentacle_reply') return this.reply(r.record.owner, args.reply_id);
+    if (name === 'pentacle_activity') {
+      // One read in flight at a time: concurrent asks share its result.
+      this.activityRead ||= readActivity({ chat: this.chat, assistant: this.config.assistant, now: this.now(),
+        assistantName: this.assistantName() }).finally(() => { this.activityRead = null; });
+      return this.activityRead;
+    }
     if (name === 'pentacle_present_decision') return this.presentDecision(r, turn, args.question_id);
     if (name === 'pentacle_answer_decision') return this.answerDecision(r, turn, args.decision_id);
     if (name === 'pentacle_end_conversation') {
