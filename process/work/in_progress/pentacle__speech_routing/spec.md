@@ -1232,3 +1232,20 @@ an action causes none; the tool is listed (OpenAI and CLI) and is not a
 mutation. Mutation controls, independent review, npm and web gates, privacy
 scan (fixtures use synthetic paths), and a live check that the companion
 answers "what is the assistant doing" from the seat.
+
+Wave 2i checkpoint: candidate e8470633 (parent 84f61757). Spec review REJECT
+(B1 no command on Bash steps; B2 undefined opaque-run mask), repaired; re-review
+ACCEPT WITH ADVISORIES (prefixed hex, CamelCase paths, curl -u and
+Authorization schemes, 8 s overall read, stale in_progress hint), all taken.
+RED on the parent (module absent); 25 mutation controls, 25 caught
+(wave2i-negative-controls.log). Implementation review ACCEPT WITH ADVISORIES
+(review-wave2i-impl.md). Gates on e8470633: npm-test pass (voice_activity
+1.2 s, voice_companion_server 37 s, memory 25 s), web-gate pass (gate-2i-*).
+Tracked, not done: random tokens with fewer than four letter-digit
+alternations are not masked unless a named or prefix rule catches them;
+`-u x:y` also hides non-secret values (docker user ids) and digit-acronym
+segments such as OAuth2Http2Base64Utf8Handler are hidden; `Authorization:`
+without a scheme word relies on the opaque rule; the binding call uses its
+own 5 s timeout outside the 8 s read clock. Next: push with Wave 2h, server
+upgrade (web restart only), live check that "what is the assistant doing"
+is answered from the seat.
