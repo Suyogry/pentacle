@@ -12,7 +12,7 @@ const { Transport } = require('./speech/transport');
 const { loadProfiles, reasoningProfile } = require('./speech/profiles');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
-const { speakable, passages } = require('./speech/conversation');
+const { summarize, spokenFallback, asks } = require('./speech/conversation');
 const { readActivity } = require('./voice_activity');
 
 const uuid = () => crypto.randomUUID();
@@ -22,9 +22,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ACTIVE = new Set(['connecting', 'listening', 'speaking']);
 const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id: q.producer_stream_id,
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
-// Replies are stored and read up to REPLY_CHARS; markdown is stripped for speech.
-const REPLY_CHARS = 24000;
-const spoken = text => String(text).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+// Replies are stored and summarized up to REPLY_CHARS. pentacle_reply returns
+// at most REPLY_VIEW characters and REPLY_VIEW_BYTES of UTF-8.
+const REPLY_CHARS = 24000, REPLY_VIEW = 10000, REPLY_VIEW_BYTES = 16 * 1024;
 // Companion memory (Wave 2g): the assistant's replies to voice requests and
 // the operator's own voice conversations, owner-scoped, data only.
 const REPLY_STATES = new Set(['reply_received', 'outcome_reported', 'waiting_for_operator']);
@@ -288,6 +288,7 @@ class VoiceCompanion {
     const view = { reply_id: u.id, ...(u.request_id ? { request_id: u.request_id } : {}), at: new Date(when(u)).toISOString(),
       age: age(this.now() - when(u)), state: u.state };
     if (conversation !== undefined) view.this_conversation = u.conversation_id === conversation;
+    if (u.spoken) view.spoken_summary = u.spoken;
     view.text = clipped(u.text, max);
     if (conversation !== undefined) view.truncated = u.text.length > max;
     return view;
@@ -296,7 +297,12 @@ class VoiceCompanion {
     const u = this.store.get('update', id, owner);
     if (!u || !REPLY_STATES.has(u.state)) throw new VoiceError('voice_reply_unavailable', 404);
     const request = u.request_id && this.store.list('request', owner).find(row => row.request_id === u.request_id);
-    return { ...this.replyView(u, 6000), ...(request ? { request: clipped(request.text, 700) } : {}) };
+    const view = this.replyView(u, REPLY_VIEW);
+    if (Buffer.byteLength(view.text) > REPLY_VIEW_BYTES) {
+      view.text = Buffer.from(view.text).subarray(0, REPLY_VIEW_BYTES).toString('utf8').replace(/\uFFFD+$/, '');
+    }
+    Object.assign(view, { truncated: view.text.length < u.text.length || !!u.stored_truncated, total_chars: u.text.length });
+    return { ...view, ...(request ? { request: clipped(request.text, 700) } : {}) };
   }
   // Entry for completed, allowlisted function calls from a current turn.
   // A repeated call_id returns its recorded result, never a second effect.
@@ -504,38 +510,35 @@ class VoiceCompanion {
     }
   }
   queueNotice(r, text) { if (!r.closing) r.pipeline?.say(clipped(text, 1600)); }
-  // Waves 2h and 2j: speak an assistant reply completely, rewritten for
-  // listening part by part, in arrival order per session. Rewrites run ahead
-  // of playback; each part falls back to its text as written. Parts are
-  // dropped after Stop, End or stop-reading.
-  announce(r, line, text) {
+  // Waves 2h and 2k: speak a short summary of an assistant reply, then the
+  // reply's own ask to the operator, in arrival order per session. Without a
+  // summary the fallback is spoken. Dropped after Stop, End or stop-reading.
+  announce(r, line, text, key, waiting) {
     const epoch = r.playbackEpoch, reading = r.readingEpoch;
     const dropped = () => r.closing || r.quiet || r.playbackEpoch !== epoch || r.readingEpoch !== reading;
     const job = (r.announcing || Promise.resolve()).then(async () => {
-      const parts = passages(spoken(text));
-      for (let index = 0; index < parts.length; index++) {
-        // Rewrite the next part only once the previous one has started playing.
-        if (index) await r.pipeline?.room();
-        if (dropped()) return;
-        let words = null;
-        const p = r.pipeline;
-        if (p && !this.quotaBlocked('reasoning') && (!this.responses.spare || this.responses.spare()) && p.count('rewrites')) {
-          // Stop aborts the rewrite so its reasoning slot frees at once.
-          const stop = r.rewriting = new AbortController();
-          try { words = await speakable({ responses: this.responses, text: parts[index], owner: r.record.owner, signal: AbortSignal.any([r.abort.signal, stop.signal]) }); }
-          catch (error) { if (error?.kind === 'quota') this.blockQuota('reasoning', error.until); }
-          finally { if (r.rewriting === stop) r.rewriting = null; }
-        }
-        if (dropped()) return;
-        if (!r.closing) r.pipeline?.read((index ? '' : line) + (words || parts[index]));
+      if (dropped()) return;
+      let words = null;
+      const p = r.pipeline;
+      if (p && !this.quotaBlocked('reasoning') && (!this.responses.spare || this.responses.spare()) && p.count('summaries')) {
+        // Stop aborts the summary so its reasoning slot frees at once.
+        const stop = r.summarizing = new AbortController();
+        try { words = await summarize({ responses: this.responses, text, owner: r.record.owner, signal: AbortSignal.any([r.abort.signal, stop.signal]) }); }
+        catch (error) { if (error?.kind === 'quota') this.blockQuota('reasoning', error.until); }
+        finally { if (r.summarizing === stop) r.summarizing = null; }
       }
+      if (dropped()) return;
+      const said = words ? [words, asks(text, waiting)].filter(Boolean).join(' ') : spokenFallback(text, waiting);
+      const u = this.store.get('update', key);
+      if (u && !u.spoken) this.store.put('update', key, u.owner, { ...u, spoken: said });
+      r.pipeline?.read(line + said);
     });
     r.announcing = this.track(job.catch(() => {}));
   }
   // Clears what is still to be read; the current turn's own answer is spoken.
   stopReading(r) {
     r.readingEpoch++;
-    r.rewriting?.abort();
+    r.summarizing?.abort();
     r.pipeline?.clearReading();
     return { state: 'reading_stopped', work_continues: true };
   }
@@ -553,12 +556,14 @@ class VoiceCompanion {
         const state = kind === 'result' ? 'outcome_reported' : kind === 'question' ? 'waiting_for_operator'
           : event.raw.response_state === 'acknowledged' ? 'acknowledged' : 'reply_received';
         this.store.put('update', key, request.owner, { conversation_id: request.conversation_id, request_id: request.request_id,
-          kind: kind || 'reply', state, text: clipped(event.text, REPLY_CHARS), created: this.now() });
+          kind: kind || 'reply', state, text: clipped(event.text, REPLY_CHARS),
+          stored_truncated: typeof event.text === 'string' && event.text.length > REPLY_CHARS, created: this.now() });
         const line = state === 'outcome_reported' ? 'Pentacle reported a result. ' : state === 'waiting_for_operator'
           ? 'Pentacle has a question for you. ' : 'Pentacle replied. ';
         for (const r of this.live.values()) {
-          if (r.record.conversation_id === request.conversation_id) this.announce(r, line, clipped(event.text, REPLY_CHARS)
-            + (typeof event.text === 'string' && event.text.length > REPLY_CHARS ? ' The rest of this reply is on screen.' : ''));
+          if (r.record.conversation_id === request.conversation_id) {
+            this.announce(r, line, clipped(event.text, REPLY_CHARS), key, state === 'waiting_for_operator');
+          }
         }
       }
     }
@@ -566,7 +571,7 @@ class VoiceCompanion {
   stopSpeaking(id, owner) {
     const r = this.live.get(id); if (!r || r.record.owner !== owner) throw new VoiceError('voice_session_unavailable', 404);
     r.playbackEpoch++;
-    r.rewriting?.abort();
+    r.summarizing?.abort();
     r.pipeline?.stop();
     return { state: 'speech_stopped', work_continues: true, playback_epoch: r.playbackEpoch };
   }

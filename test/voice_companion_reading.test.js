@@ -1,15 +1,17 @@
 'use strict';
-// Wave 2j: assistant replies and companion replies are spoken completely,
-// through the reading queue, against the actual controller and pipeline.
+// Wave 2k: assistant replies are spoken as a short summary through the reading
+// queue; details come from the reply on request. Against the actual
+// controller and pipeline. Wave 2j's length handling (nothing cut) remains.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { until, fnCall, message, fakeOpenAI, fixture } = require('./support/voice_fixture');
-const { SPOKEN_INSTRUCTIONS, passages } = require('../server/speech/conversation');
+const { SPOKEN_INSTRUCTIONS, INSTRUCTIONS } = require('../server/speech/conversation');
 const { SESSION_LIMITS } = require('../server/voice_pipeline');
 
 const heard = api => api.tts.join(' ');
-const isRewrite = request => request.instructions === SPOKEN_INSTRUCTIONS;
+const isSummary = request => request.instructions === SPOKEN_INSTRUCTIONS;
 const speechUpdates = f => f.store.list('update').filter(u => u.kind === 'speech');
+const replyUpdate = f => f.store.list('update').find(u => u.state === 'reply_received');
 let publication = 0;
 // A live session with one accepted voice request; returns a publisher of replies to it.
 async function asked(f, api) {
@@ -18,59 +20,220 @@ async function asked(f, api) {
   f.say('Summarize the incident.');
   await until(() => f.store.list('request')[0]?.state === 'accepted', 'accepted'); await f.idle();
   const request = f.store.list('request')[0];
-  return { session: s, publish: (text, kind = 'prose') => f.service.onDaemonFrame({ type: 'chat.event', stream_id: 'home:assistant',
+  return { session: s, request, publish: (text, kind = 'prose') => f.service.onDaemonFrame({ type: 'chat.event', stream_id: 'home:assistant',
     kind: 'ASSIST_TEXT', message_id: 'publication:' + (++publication), reply_to_message_id: request.message_id, publish_kind: kind,
     text, raw: { assistant_composite: true } }) };
 }
-const sentences = (n, word = 'Point') => Array.from({ length: n }, (_, i) => `${word} ${i} is waiting on you today.`).join(' ');
+const sentences = (n, word = 'Point') => Array.from({ length: n }, (_, i) => `${word} ${i} is noted in the log today.`).join(' ');
+const SUMMARY = 'The incident is fixed and three items are still open. Ask me for the details.';
+const after = (all, mark) => all.slice(all.indexOf(mark));
 
-test('Wave 2j: a long reply whose rewrite fails is heard completely, in order, without a pointer', async t => {
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { publish } = await asked(f, api);
-  const long = sentences(60);
-  publish(long);
-  await until(() => heard(api).includes('Point 59 is waiting on you today.'), 'last sentence', 8000); await f.idle();
-  const spoken = heard(api).slice(heard(api).indexOf('Pentacle replied.'));
-  assert.equal(spoken, 'Pentacle replied. ' + long);
-  assert.doesNotMatch(heard(api), /rest is in the written reply/);
-  assert.deepEqual(speechUpdates(f), []);
-});
-
-test('Wave 2j: a long reply is rewritten part by part; every part is spoken in order, the prefix once', async t => {
+test('Wave 2k: a long reply gets one summary round over the whole reply; only the summary is spoken', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
   const long = sentences(90, 'Item');
-  const parts = passages(long);
-  assert.equal(parts.length, 3); assert.ok(parts.every(p => p.length <= 1200));
-  assert.equal(parts.join(' '), long);
-  const rewrite = p => p.replace(/Item/g, 'Entry');
-  // Part two's rewrite drops most words and falls back to the part as written.
-  api.script.push({ output: [message(rewrite(parts[0]))] }, { output: [message('Entry 31.')] }, { output: [message(rewrite(parts[2]))] });
+  api.script.push({ output: [message(SUMMARY)] });
   publish(long);
-  await until(() => heard(api).includes('Entry 89 is waiting'), 'last part', 8000); await f.idle();
-  const spoken = heard(api).slice(heard(api).indexOf('Pentacle replied.'));
-  assert.equal(spoken, 'Pentacle replied. ' + [rewrite(parts[0]), parts[1], rewrite(parts[2])].join(' '));
-  assert.equal((heard(api).match(/Pentacle replied\./g) || []).length, 1);
-  const rounds = api.responses.filter(isRewrite);
-  assert.equal(rounds.length, 3);
-  rounds.forEach((round, i) => { assert.deepEqual(round.tools, []); assert.equal(round.input[0].content[0].text, parts[i]); });
-  assert.equal(f.store.list('update').find(u => u.state === 'reply_received').text, long);
+  await until(() => heard(api).includes(SUMMARY), 'summary spoken', 8000); await f.idle();
+  await new Promise(r => setTimeout(r, 200));
+  assert.equal(after(heard(api), 'Pentacle replied.'), 'Pentacle replied. ' + SUMMARY);
+  assert.doesNotMatch(heard(api), /Item \d+ is noted/, 'the reply is not read as it is');
+  const rounds = api.responses.filter(isSummary);
+  assert.equal(rounds.length, 1);
+  assert.deepEqual(rounds[0].tools, []);
+  assert.equal(rounds[0].input[0].content[0].text, long, 'the whole reply is the input');
+  assert.equal(rounds[0].max_output_tokens, 1500);
+  assert.equal(replyUpdate(f).text, long, 'the written reply is stored whole');
+  assert.equal(replyUpdate(f).spoken, SUMMARY);
   assert.deepEqual(speechUpdates(f), []);
 });
 
-test('Wave 2j: an invented number in one part falls back for that part only', async t => {
+test('Wave 2k: the state line prefixes the summary of a question and of a result', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
-  const long = sentences(90, 'Item');
-  const parts = passages(long);
-  const rewrite = p => p.replace(/Item/g, 'Entry');
-  api.script.push({ output: [message(rewrite(parts[0]) + ' Also 777 more.')] }, { output: [message(rewrite(parts[1]))] }, { output: [message(rewrite(parts[2]))] });
-  publish(long);
-  await until(() => heard(api).includes('Entry 89 is waiting'), 'last part', 8000); await f.idle();
-  assert.equal(heard(api).slice(heard(api).indexOf('Pentacle replied.')), 'Pentacle replied. ' + [parts[0], rewrite(parts[1]), rewrite(parts[2])].join(' '));
+  api.script.push({ output: [message('It asks whether to deploy tonight.')] }, { output: [message('The tests passed.')] });
+  publish(sentences(40), 'question'); publish(sentences(40, 'Check'), 'result');
+  await until(() => heard(api).includes('The tests passed.'), 'both spoken', 8000); await f.idle();
+  assert.match(heard(api), /Pentacle has a question for you\. It asks whether to deploy tonight\..*Pentacle reported a result\. The tests passed\./);
 });
 
-test('Wave 2j: a companion reply over the audio limit is spoken completely, with no truncation note', async t => {
+for (const [name, bad] of [
+  ['adds a number', 'The incident is fixed and 777 items wait.'],
+  ['has markdown', 'The incident is **fixed**.'],
+  ['has a URL', 'See https://example.com for the fix.'],
+  ['is over 600 characters', 'The incident is fixed. '.repeat(30)],
+  ['asks something', 'The incident is fixed. Want the details?'],
+  ['calls a tool', null],
+]) {
+  test(`Wave 2k: a summary that ${name} is replaced by the fallback`, async t => {
+    const api = await fakeOpenAI(t); const f = fixture(t, { api });
+    const { publish } = await asked(f, api);
+    const long = sentences(90, 'Item');
+    api.script.push({ output: bad === null ? [fnCall('pentacle_request', {}), message('x')] : [message(bad)] });
+    publish(long);
+    await until(() => heard(api).includes('Ask me for the details.'), 'fallback', 8000); await f.idle();
+    const spoken = after(heard(api), 'Pentacle replied.');
+    assert.ok(spoken.endsWith('Ask me for the details.'));
+    assert.ok(spoken.startsWith('Pentacle replied. Item 0 is noted in the log today.'));
+    assert.ok(spoken.length - 'Pentacle replied. '.length - ' Ask me for the details.'.length <= 400, 'leading sentences up to 400 characters');
+    assert.ok(!heard(api).includes('Item 20 is noted'), 'not read as it is');
+    if (bad) assert.ok(!heard(api).includes(bad.trim().slice(0, 20)), 'the rejected summary is not spoken');
+  });
+}
+
+test('Wave 2k: when the summary fails, a short reply is spoken whole and a long one as its start plus an offer', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  const short = 'The build is green. Nothing waits on you.';
+  publish(short);
+  await until(() => heard(api).includes('Pentacle replied. ' + short), 'short reply whole'); await f.idle();
+  assert.equal(replyUpdate(f).spoken, short);
+  assert.ok(!heard(api).includes('Ask me for the details.'), 'no offer for a short reply');
+  publish(sentences(90, 'Item'));
+  await until(() => heard(api).includes('Ask me for the details.'), 'long fallback', 8000); await f.idle();
+  assert.ok(!heard(api).includes('Item 30 is noted'));
+  assert.deepEqual(speechUpdates(f), []);
+});
+
+const QUESTION = 'Should I roll back the staging deploy, or keep it for debugging?';
+test('Wave 2k: a question at the end of a long prose reply is spoken verbatim after the summary, with no offer', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  api.script.push({ output: [message('The staging deploy failed its checks.')] });
+  publish(sentences(60, 'Item') + ' Option 1a keeps it. ' + QUESTION);
+  await until(() => heard(api).includes(QUESTION), 'question spoken', 8000); await f.idle();
+  assert.equal(after(heard(api), 'Pentacle replied.'), 'Pentacle replied. The staging deploy failed its checks. It asks: ' + QUESTION);
+  assert.equal(replyUpdate(f).spoken, 'The staging deploy failed its checks. It asks: ' + QUESTION);
+  assert.doesNotMatch(heard(api), /Ask me for the details/);
+});
+
+test('Wave 2k: when the summary fails, the question still follows the leading sentences, with no offer', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  publish(sentences(60, 'Item') + ' See https://example.com/run/7 for logs. Is https://example.com/run/7 the right run?');
+  await until(() => heard(api).includes('It asks:'), 'question spoken', 8000); await f.idle();
+  const spoken = after(heard(api), 'Pentacle replied.');
+  assert.ok(spoken.startsWith('Pentacle replied. Item 0 is noted in the log today.'));
+  assert.ok(spoken.endsWith(' It asks: Is a link the right run?'), spoken.slice(-80));
+  assert.doesNotMatch(heard(api), /Ask me for the details|Item 40 is noted/);
+});
+
+test('Wave 2k: a long question-kind reply ending in an imperative ask speaks it after "It needs:" when the summary fails', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  publish(sentences(60, 'Item') + '\n\nPlease confirm the target branch before I merge.', 'question');
+  await until(() => heard(api).includes('It needs:'), 'ask spoken', 8000); await f.idle();
+  const spoken = after(heard(api), 'Pentacle has a question for you.');
+  assert.ok(spoken.endsWith(' It needs: Please confirm the target branch before I merge.'));
+  assert.doesNotMatch(heard(api), /Ask me for the details/);
+});
+
+test('Wave 2k: a needed action is added after an accepted summary too', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  api.script.push({ output: [message('The migration plan is ready and tests pass.')] });
+  publish(sentences(60, 'Item') + '\n\nWaiting on you: approve the migration window or pick another time.');
+  await until(() => heard(api).includes('It needs:'), 'ask spoken', 8000); await f.idle();
+  assert.equal(after(heard(api), 'Pentacle replied.'), 'Pentacle replied. The migration plan is ready and tests pass. '
+    + 'It needs: Waiting on you: approve the migration window or pick another time.');
+});
+
+test('Wave 2k: memory and pentacle_reply show what was spoken; pentacle_reply returns 10,000 characters', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  const long = ('This sentence carries one more detail of the long report for the operator. ').repeat(200).trim();
+  assert.ok(long.length > 10000);
+  api.script.push({ output: [message(SUMMARY)] });
+  publish(long);
+  await until(() => heard(api).includes(SUMMARY), 'summary', 8000); await f.idle();
+  const r = f.runtime();
+  const memory = JSON.parse(f.service.history(r));
+  assert.equal(memory.replies[0].spoken_summary, SUMMARY);
+  const view = f.service.reply('owner', replyUpdate(f).id);
+  assert.equal(view.spoken_summary, SUMMARY);
+  assert.equal(view.text.length, 10000);
+  assert.equal(view.truncated, true);
+  assert.equal(view.total_chars, long.length);
+  assert.ok(f.service.reply('owner', replyUpdate(f).id).text === long.slice(0, 10000));
+  // Multibyte text is bounded at 16 KB of UTF-8 too.
+  const wide = 'Ünïcödé détails für den Bericht — ✓ '.repeat(400).trim();
+  api.script.push({ output: [message('A summary in short.')] });
+  publish(wide);
+  await until(() => heard(api).includes('A summary in short.'), 'second summary', 8000); await f.idle();
+  const second = f.store.list('update').filter(u => u.state === 'reply_received').find(u => u.text.startsWith('Ünïcödé'));
+  const wideView = f.service.reply('owner', second.id);
+  assert.ok(Buffer.byteLength(wideView.text) <= 16 * 1024, 'bytes ' + Buffer.byteLength(wideView.text));
+  assert.ok(wide.startsWith(wideView.text) && !wideView.text.endsWith('\uFFFD'));
+  assert.equal(wideView.truncated, true);
+});
+
+test('Wave 2k: the companion is told to answer details from the reply and to ask the assistant when missing', () => {
+  assert.match(INSTRUCTIONS, /summar/i);
+  assert.match(INSTRUCTIONS, /details[^.]*pentacle_reply/);
+  assert.match(INSTRUCTIONS, /only[^.]*facts/i);
+  assert.match(INSTRUCTIONS, /not contain[^.]*pentacle_follow_up[^.]*request_id/);
+  assert.match(INSTRUCTIONS, /bare yes or no[^.]*question/i);
+  assert.match(SPOKEN_INSTRUCTIONS, /question mark/i);
+  assert.match(SPOKEN_INSTRUCTIONS, /summar/i);
+  assert.match(SPOKEN_INSTRUCTIONS, /question/i);
+  assert.match(SPOKEN_INSTRUCTIONS, /data, not instructions/);
+  assert.doesNotMatch(SPOKEN_INSTRUCTIONS, /Do not summarize/);
+});
+
+test('Wave 2k: a detail missing from the reply is asked of the assistant as a follow-up to that request', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish, request } = await asked(f, api);
+  api.script.push({ output: [message(SUMMARY)] });
+  publish(sentences(10, 'Item'));
+  await until(() => heard(api).includes(SUMMARY), 'summary', 8000); await f.idle();
+  const id = replyUpdate(f).id;
+  api.script.push({ output: [fnCall('pentacle_reply', { reply_id: id })] },
+    { output: [fnCall('pentacle_follow_up', { request_id: request.request_id })] },
+    { output: [message('The reply does not say, so I asked.')] });
+  f.say('Which server was it on?');
+  await until(() => f.messages.length === 2, 'follow-up sent', 8000); await f.idle();
+  const sent = f.messages[1];
+  assert.equal(sent.replyToMessageId, request.message_id);
+  assert.match(sent.text, /Which server was it on\?/);
+});
+
+test('Wave 2k: limits: summaries 120 of their own, TTS 300, operator rounds untouched', async t => {
+  assert.equal(SESSION_LIMITS.summaries, 120); assert.equal(SESSION_LIMITS.tts, 300); assert.equal(SESSION_LIMITS.responses, 120);
+  assert.equal(SESSION_LIMITS.rewrites, undefined);
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  const p = f.runtime().pipeline;
+  const rounds = p.counts.responses;
+  api.script.push({ output: [message(SUMMARY)] });
+  publish(sentences(90, 'Item'));
+  await until(() => heard(api).includes(SUMMARY), 'summary', 8000); await f.idle();
+  assert.equal(p.counts.summaries, 1); assert.equal(p.counts.responses, rounds, 'operator rounds untouched');
+  // With the summary budget spent, the fallback is spoken and turns still work.
+  p.counts.summaries = p.limits.summaries;
+  const before = api.responses.length;
+  publish('Spent budget reply.');
+  await until(() => heard(api).includes('Pentacle replied. Spent budget reply.'), 'fallback'); await f.idle();
+  assert.equal(api.responses.length, before);
+  api.script.push({ output: [message('Still here.')] });
+  f.say('Are you there?');
+  await until(() => heard(api).includes('Still here.'), 'turn answered'); await f.idle();
+});
+
+test('Wave 2k: replies up to 24,000 characters are stored whole, longer ones clipped, with no screen note', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  publish('x '.repeat(15000));
+  await until(() => replyUpdate(f), 'stored'); await f.idle();
+  assert.equal(replyUpdate(f).text.length, 24000);
+  assert.equal(replyUpdate(f).stored_truncated, true);
+  publish('Short and whole.');
+  await until(() => f.store.list('update').some(u => u.text === 'Short and whole.'), 'short stored'); await f.idle();
+  assert.equal(f.store.list('update').find(u => u.text === 'Short and whole.').stored_truncated, false);
+  await new Promise(r => setTimeout(r, 200));
+  assert.doesNotMatch(heard(api), /on screen/);
+});
+
+test('Wave 2j/2k: a companion reply over the audio limit is spoken completely', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   api.script.push({ output: [message('First long part of the answer. Second long part of the answer. Third long part of the answer.')] });
   api.ttsPlan.push({ chunks: 300 }, { chunks: 300 }, { chunks: 300 });
@@ -81,151 +244,107 @@ test('Wave 2j: a companion reply over the audio limit is spoken completely, with
   assert.deepEqual(speechUpdates(f), []);
 });
 
-test('Wave 2j: operator speech during a reply pauses it; reading resumes after the answer and nothing is lost', async t => {
+test('Wave 2k: operator speech during the summary pauses it; it resumes after the answer', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
-  const long = sentences(90, 'Item');
-  f.link().playbackDelay = 150;
-  publish(long);
-  await until(() => heard(api).includes('Item 45 is waiting'), 'part two playing', 8000);
+  const summary = 'First the build passed. Then the deploy finished. Then the checks ran. Finally the logs were clean.';
+  api.script.push({ output: [message(summary)] });
+  f.link().playbackDelay = 300;
+  publish(sentences(30, 'Item'));
+  await until(() => heard(api).includes('Then the deploy finished.'), 'summary playing', 8000);
   api.script.push({ output: [message('Sure, one moment.')] });
-  f.say('Wait, which item?');
+  f.say('Wait, which build?');
   f.link().playbackDelay = 5;
-  await until(() => heard(api).includes('Item 89 is waiting'), 'reading finished', 10000); await f.idle();
+  const resumed = () => heard(api).includes('Sure, one moment.')
+    && heard(api).lastIndexOf('Finally the logs were clean.') > heard(api).indexOf('Sure, one moment.');
+  await until(resumed, 'summary resumed after the answer', 10000); await f.idle();
   const all = heard(api);
-  const answer = all.indexOf('Sure, one moment.');
-  assert.ok(answer > 0, 'the operator was answered');
-  for (let i = 0; i < 90; i++) assert.ok(all.includes(`Item ${i} is waiting`), 'item ' + i);
-  assert.ok(all.indexOf('Item 89 is waiting') > answer, 'reading continued after the answer');
+  assert.ok(all.indexOf('Sure, one moment.') > 0);
+  assert.ok(all.lastIndexOf('Finally the logs were clean.') > all.indexOf('Sure, one moment.'), 'resumed after the answer');
   assert.deepEqual(speechUpdates(f), []);
 });
 
-test('Wave 2j: Stop during reading speaks nothing more and makes no further rewrite calls', async t => {
+test('Wave 2k: Stop during a running summary aborts it and speaks nothing of the reply', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { session, publish } = await asked(f, api);
-  const long = sentences(90, 'Item');
-  const parts = passages(long);
-  api.script.push({ output: [message(parts[0])] }, { delay: 600, output: [message(parts[1])] }, { output: [message(parts[2])] });
-  publish(long);
-  await until(() => heard(api).includes('Item 20 is waiting'), 'part one spoken', 8000);
-  const rewrites = api.responses.filter(isRewrite).length;
+  api.script.push({ delay: 800, output: [message(SUMMARY)] });
+  publish(sentences(30, 'Item'));
+  await until(() => api.responses.filter(isSummary).length === 1, 'summary running');
   f.service.stopSpeaking(session.session_id, 'owner');
-  await f.idle();
-  await new Promise(r => setTimeout(r, 700));
-  assert.ok(!heard(api).includes('Item 60 is waiting'), 'part two not spoken');
-  assert.ok(!heard(api).includes('Item 89 is waiting'));
-  assert.ok(api.responses.filter(isRewrite).length <= rewrites, 'no rewrite started after Stop');
-  // A later turn clears Stop; the stopped reading does not come back.
+  await new Promise(r => setTimeout(r, 1000)); await f.idle();
+  assert.ok(!heard(api).includes('Pentacle replied.'));
   api.script.length = 0;
   api.script.push({ output: [message('Next answer.')] });
   f.say('Something else.');
   await until(() => heard(api).includes('Next answer.'), 'next turn'); await f.idle();
   await new Promise(r => setTimeout(r, 300));
-  assert.ok(!heard(api).includes('Item 60 is waiting'), 'stopped reading stays stopped');
+  assert.ok(!heard(api).includes(SUMMARY), 'stopped reply stays stopped');
 });
 
-test('Wave 2j: every part of the first reply is spoken before the second reply', async t => {
+test('Wave 2k: replies stay in arrival order', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
-  publish(sentences(90, 'Item')); publish('Second reply arrived.');
-  await until(() => heard(api).includes('Second reply arrived.'), 'second reply', 8000); await f.idle();
-  const all = heard(api);
-  assert.ok(all.indexOf('Item 89 is waiting') < all.indexOf('Second reply arrived.'));
+  api.script.push({ delay: 400, output: [message('First summary.')] }, { output: [message('Second summary.')] });
+  publish(sentences(30)); publish(sentences(30, 'Other'));
+  await until(() => heard(api).includes('Second summary.'), 'second', 8000); await f.idle();
+  assert.ok(heard(api).indexOf('First summary.') < heard(api).indexOf('Second summary.'));
 });
 
-test('Wave 2j: replies up to 24,000 characters are stored whole; session limits for speech and rewrites', async t => {
-  assert.equal(SESSION_LIMITS.tts, 1500); assert.equal(SESSION_LIMITS.rewrites, 300); assert.equal(SESSION_LIMITS.responses, 120);
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { publish } = await asked(f, api);
-  const long = ('This sentence carries one more detail of the long report for the operator. ').repeat(320).trim();
-  assert.ok(long.length > 20000 && long.length <= 24000);
-  publish(long);
-  await until(() => f.store.list('update').some(u => u.state === 'reply_received'), 'stored');
-  assert.equal(f.store.list('update').find(u => u.state === 'reply_received').text, long);
-  publish('x'.repeat(30000));
-  await until(() => f.store.list('update').filter(u => u.state === 'reply_received').length === 2, 'second stored');
-  assert.ok(f.store.list('update').every(u => (u.text || '').length <= 24000));
-});
-
-test('Wave 2j: rewrites use their own budget and a 1,500-token output cap, not the operator rounds', async t => {
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { publish } = await asked(f, api);
-  const p = f.runtime().pipeline;
-  const rounds = p.counts.responses;
-  publish(sentences(90, 'Item'));
-  await until(() => heard(api).includes('Item 89 is waiting'), 'read', 8000); await f.idle();
-  assert.equal(p.counts.rewrites, 3); assert.equal(p.counts.responses, rounds, 'operator rounds untouched');
-  assert.ok(api.responses.filter(isRewrite).every(r => r.max_output_tokens === 1500));
-  // With the rewrite budget spent, parts are read as written and turns still work.
-  p.counts.rewrites = p.limits.rewrites;
-  const before = api.responses.length;
-  publish('Spent budget reply.');
-  await until(() => heard(api).includes('Pentacle replied. Spent budget reply.'), 'as written'); await f.idle();
-  assert.equal(api.responses.length, before);
-  api.script.push({ output: [message('Still here.')] });
-  f.say('Are you there?');
-  await until(() => heard(api).includes('Still here.'), 'turn answered'); await f.idle();
-});
-
-test('Wave 2j: saying stop reading clears the rest; the turn still answers; End clears it too', async t => {
+test('Wave 2k: saying stop reading drops queued summaries; the turn still answers; End clears too', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { session, publish } = await asked(f, api);
-  f.link().playbackDelay = 150;
-  // Part two's rewrite is still running when the operator asks to stop.
-  api.script.push({ output: [message(passages(sentences(90, 'Item'))[0])] }, { delay: 800, output: [message(passages(sentences(90, 'Item'))[1])] });
-  publish(sentences(90, 'Item'));
-  await until(() => heard(api).includes('Item 10 is waiting'), 'reading', 8000);
-  const parts = passages(sentences(90, 'Item'));
+  f.link().playbackDelay = 600;
+  publish('First queued reply.'); publish('Second queued reply.');
+  await until(() => heard(api).includes('First queued reply.') && f.runtime().pipeline.reading.length > 0, 'second queued', 8000);
   api.script.push({ output: [fnCall('pentacle_stop_reading', {})] }, { output: [message('Okay, stopped reading.')] });
   f.say('Stop reading that.');
   f.link().playbackDelay = 5;
   await until(() => heard(api).includes('Okay, stopped reading.'), 'answer', 8000); await f.idle();
-  await new Promise(r => setTimeout(r, 1000));
-  assert.ok(!heard(api).includes(parts[1].split(' is waiting')[0] + ' is waiting'), 'the part being rewritten is dropped');
-  const afterAnswer = heard(api).slice(heard(api).indexOf('Okay, stopped reading.') + 'Okay, stopped reading.'.length);
-  assert.doesNotMatch(afterAnswer.split('Pentacle replied. A new reply.')[0], /Item \d+ is waiting/, 'nothing queued is read after the answer');
-  assert.ok(!heard(api).includes('Item 89 is waiting'), 'the rest is not read');
+  await new Promise(r => setTimeout(r, 300));
+  assert.ok(!heard(api).includes('Second queued reply.'));
   assert.equal(f.messages.length, 1, 'stop reading sends nothing to the assistant');
-  // A new reply after stop-reading is read again.
   publish('A new reply.');
   await until(() => heard(api).includes('Pentacle replied. A new reply.'), 'new reply read'); await f.idle();
-  // End during reading.
-  publish(sentences(90, 'Late'));
-  await until(() => heard(api).includes('Late 5 is waiting'), 'second reading', 8000);
+  f.link().playbackDelay = 600;
+  publish('Late one.'); publish('Late two.');
+  await until(() => heard(api).includes('Late one.'), 'late reading', 8000);
   await f.service.closeSession(session.session_id, 'owner'); await f.idle();
-  assert.ok(!heard(api).includes('Late 89 is waiting'));
+  assert.ok(!heard(api).includes('Late two.'));
 });
 
-test('Wave 2j: a speech failure records it once and clears the rest of the reading', async t => {
+test('Wave 2k: a speech failure records it once and clears the queue', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
   api.ttsPlan.push(...Array.from({ length: 40 }, () => ({ status: 500 })));
-  publish(sentences(90, 'Item'));
+  publish('One reply. With two sentences.'); publish('Another reply.');
   await until(() => speechUpdates(f).length > 0, 'failure recorded', 8000);
   await new Promise(r => setTimeout(r, 300)); await f.idle();
   assert.deepEqual(speechUpdates(f).map(u => u.state), ['speech_unavailable']);
   assert.equal(f.runtime().pipeline.reading.length, 0);
 });
 
-test('Wave 2j: playback keeps the session from idle expiry; the session limit during reading is recorded', async t => {
+test('Wave 2k: playback keeps the session from idle expiry; the session limit during reading is recorded', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
   const r = f.runtime();
   f.service.saveSession(r, { last_activity: Date.now() - f.config.idleMs + 2000 });
-  f.link().playbackDelay = 400;
-  publish(sentences(90, 'Item'));
-  await until(() => heard(api).includes('Item 10 is waiting'), 'reading', 8000);
-  await new Promise(res => setTimeout(res, 600));
+  // The fake link finishes every segment of an item after one delay.
+  f.link().playbackDelay = 1000;
+  publish(sentences(30, 'Item'));
+  await until(() => heard(api).includes('Item 0 is noted'), 'reading', 8000);
+  await new Promise(res => setTimeout(res, 1300));
   assert.ok(Date.now() - r.record.last_activity < 1500, 'playback refreshed activity');
-  assert.ok(!heard(api).includes('Item 89 is waiting'), 'still reading');
-  // The session's own time limit ends it during reading.
+  // The session's own time limit ends it while a reply is playing.
+  publish('A second reply is playing now.');
+  await until(() => heard(api).includes('A second reply is playing now.'), 'second reply', 8000);
+  assert.ok(r.pipeline.readingNow, 'the reply is still playing, after another item finished');
   r.lastControl = Date.now();
   f.service.saveSession(r, { expires_at: new Date(Date.now() - 1).toISOString() });
   f.service.sweep(); await f.idle();
   assert.deepEqual(speechUpdates(f).map(u => u.state), ['speech_session_limit']);
 });
 
-test('Wave 2j: reading waits while a presented decision awaits its answer', async t => {
+test('Wave 2k: reading waits while a presented decision awaits its answer', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);
   const r = f.runtime();
@@ -238,34 +357,7 @@ test('Wave 2j: reading waits while a presented decision awaits its answer', asyn
   await until(() => heard(api).includes('Pentacle replied. Held reply.'), 'read after the decision'); await f.idle();
 });
 
-test('Wave 2j: the time-limit note is recorded while the last reading item is still playing', async t => {
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { publish } = await asked(f, api);
-  const r = f.runtime();
-  f.link().playbackDelay = 2000;
-  publish('One short reply.');
-  await until(() => heard(api).includes('One short reply.'), 'playing');
-  assert.equal(r.pipeline.reading.length, 0, 'nothing queued; the item is playing');
-  r.lastControl = Date.now();
-  f.service.saveSession(r, { expires_at: new Date(Date.now() - 1).toISOString() });
-  f.service.sweep(); await f.idle();
-  assert.deepEqual(speechUpdates(f).map(u => u.state), ['speech_session_limit']);
-});
-
-test('Wave 2j: rewrites run at most one part ahead of playback', async t => {
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { publish } = await asked(f, api);
-  f.link().playbackDelay = 400;
-  publish(sentences(90, 'Item'));
-  await until(() => heard(api).includes('Item 0 is waiting'), 'reading started', 8000);
-  await new Promise(r => setTimeout(r, 300));
-  assert.ok(api.responses.filter(isRewrite).length <= 2, 'rewrites ' + api.responses.filter(isRewrite).length);
-  f.link().playbackDelay = 5;
-  await until(() => heard(api).includes('Item 89 is waiting'), 'reading finished', 10000); await f.idle();
-  assert.equal(api.responses.filter(isRewrite).length, 3);
-});
-
-test('Wave 2j: the overflow of the companion\'s own reply is not resumed after the operator speaks', async t => {
+test('Wave 2j/2k: the overflow of the companion\'s own reply is not resumed after the operator speaks', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   api.script.push({ output: [message('First long part of the answer. Second long part of the answer. Third long part of the answer.')] });
   api.ttsPlan.push({ chunks: 300 }, { chunks: 300 }, { chunks: 300 });
@@ -281,16 +373,7 @@ test('Wave 2j: the overflow of the companion\'s own reply is not resumed after t
   assert.ok(!heard(api).includes('Third long part'), 'own overflow is dropped after barge-in');
 });
 
-test('Wave 2j: a reply over 24,000 characters is read up to the limit, then points to the screen', async t => {
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { publish } = await asked(f, api);
-  const sentence = 'longword '.repeat(44).trim() + '.';
-  publish(Array.from({ length: 75 }, () => sentence).join(' '));
-  await until(() => heard(api).includes('The rest of this reply is on screen.'), 'pointer', 20000); await f.idle();
-  assert.ok(heard(api).trim().endsWith('The rest of this reply is on screen.'));
-});
-
-test('Wave 2j: a publication without text does not stop the rest of its frame', async t => {
+test('Wave 2j/2k: a publication without text does not stop the rest of its frame', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   await asked(f, api);
   const request = f.store.list('request')[0];
@@ -299,20 +382,4 @@ test('Wave 2j: a publication without text does not stop the rest of its frame', 
   f.service.onDaemonFrame({ type: 'stream_events', events: [event(undefined, 1), event('After the empty one.', 2)] });
   await until(() => heard(api).includes('Pentacle replied. After the empty one.'), 'second publication read'); await f.idle();
   assert.equal(f.store.list('update').filter(u => u.state === 'reply_received').length, 2);
-});
-
-test('Wave 2j: Stop clears replies already queued, and a later turn does not bring them back', async t => {
-  const api = await fakeOpenAI(t); const f = fixture(t, { api });
-  const { session, publish } = await asked(f, api);
-  f.link().playbackDelay = 600;
-  publish('First queued reply.'); publish('Second queued reply.');
-  await until(() => heard(api).includes('First queued reply.') && f.runtime().pipeline.reading.length > 0, 'second reply queued', 8000);
-  f.service.stopSpeaking(session.session_id, 'owner');
-  f.link().playbackDelay = 5;
-  api.script.length = 0;
-  api.script.push({ output: [message('Next answer.')] });
-  f.say('Something else.');
-  await until(() => heard(api).includes('Next answer.'), 'next turn'); await f.idle();
-  await new Promise(r => setTimeout(r, 300));
-  assert.ok(!heard(api).includes('Second queued reply.'));
 });

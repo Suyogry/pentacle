@@ -428,7 +428,7 @@ Each turn it receives, as data, this conversation, the assistant's latest replie
 to your voice requests (up to four, from any of your voice conversations) and
 recent lines from your other voice conversations. Memory reaches back 7 days, is
 limited to your own records, is bounded to 16,000 bytes per turn and labels every
-item with its age. It reads a remembered reply in full on request. It does not
+item with its age. It reads a remembered reply on request. It does not
 bring up memory unless you ask. Nothing new is stored: memory is read from the
 existing voice journal.
 
@@ -438,54 +438,81 @@ Answers go to the assistant through the normal task path; you can follow up on a
 request from an earlier conversation within 7 days. A bare "yes" or "no" is not
 sent on its own. Say what it answers, for example "for point one, yes".
 
-### Replies rewritten for listening and read completely
+### Replies summarized, details on request
 
-Every assistant reply to a voice request is spoken completely, however long it is.
-Nothing is summarized and nothing is cut off for length.
+An assistant reply to a voice request is not read out as written. The companion
+speaks a short conversational summary: usually two or three sentences, the
+outcome first, then any decision or action the reply needs from you. Ask for the
+details when you want them.
 
-The companion splits the reply (markdown removed) into parts of at most 1,200
-characters at sentence boundaries and rewrites each part for listening with one
-extra request to the configured reasoning model. A rewrite has no tools and sees
-only its part: no history, memory or other replies. It keeps every sentence and
-detail in order and changes only how things are written: clock times and dates
-become words with their time zone as written ("two oh nine in the morning, UTC";
-"December eighth"), option labels are spelled as said ("one A"), markdown is
-dropped, and links, hashes and long IDs become a short phrase such as "a link".
-The next part is rewritten once the previous one starts playing, so at most one
-rewritten part waits ahead. The "Pentacle replied."
-line is spoken before the first part only.
+The summary comes from one extra request to the configured reasoning model. That
+request has no tools and sees only the reply (up to 24,000 characters, markdown
+removed): no history, memory or other replies. It uses only facts stated in the
+reply. Clock times and dates become words with their time zone as written ("two
+oh nine in the morning, UTC"; "December eighth"), and option labels are spelled as
+said ("one A"). Links, hashes, paths and long IDs are left out.
 
-A rewrite is used only if it has no tool call, no markdown or links, is at most
-2,000 characters, keeps at least 70% of the part's words, and introduces no digit
-number that is not in the part. These checks guard against invented figures and
-dropped content; they are not a proof of fidelity. Otherwise, or if the request
-fails, times out (15 s), would take the last free CLI slot, reasoning is
-quota-blocked, or the session's 300 rewrites are used up, that part is spoken as
-written. Rewrites do not use the 120 reasoning requests kept for your turns. A
-usage-limit error from a rewrite blocks reasoning as a turn's would.
+Questions and requests to you are never left to the summary. The server finds them
+in the reply itself and speaks them word for word after the summary:
+- "It asks:" followed by the reply's closing questions, with any option list that
+  follows them.
+- "It needs:" followed by an explicit request such as "Please confirm the target
+  branch".
+
+The server looks at the end of the reply (its last three paragraphs, code blocks
+excluded). A question the reply answers itself in the next sentence does not
+count, and neither do courtesy endings such as "Let me know if you have any
+questions."
+
+A summary is used only if:
+- it has no tool call, markdown, links or question marks;
+- it is at most 600 characters;
+- it introduces no digit number that is not in the reply.
+
+These checks guard against invented figures; they are not a proof of fidelity.
+
+If a summary can't be used, a short reply (up to 500 characters) is spoken
+whole. A longer reply is spoken as its opening sentences (up to 400 characters),
+then the request to you, or "Ask me for the details." when it asks nothing. A
+summary can't be used when:
+- the request fails or times out (20 s);
+- it would take the last free CLI slot;
+- reasoning is quota-blocked;
+- the session's 120 summaries are used up.
+
+Summaries do not use the 120 reasoning requests kept for your turns. A
+usage-limit error from a summary blocks reasoning just as one from a turn does.
+"Pentacle replied." (or "Pentacle has a question for you.", "Pentacle reported a
+result.") is spoken first.
+
+To hear more, ask: "give me the details", "what were the test results?". The
+companion reads the stored reply and answers only from what it says. If the reply
+does not say, the companion tells you so and asks the assistant as a follow-up to
+that request; the answer arrives as a new reply and is summarized the same way. It
+never guesses. A bare "yes" or "no" right after a reply that asked you something
+is not a request for details; the companion asks what it answers.
 
 Speech plays in items of up to about 40 seconds. When an item reaches that limit,
 speech ends between sentences and the rest continues as the next item, so long
 text, including the companion's own replies, is never dropped. Replies play in
-arrival order: every part of one reply before the next reply. Short server notices
-may play between items, and reading waits while a spoken question awaits your
-answer.
+arrival order. Short server notices may play between items. Reading waits while a
+spoken question awaits your answer.
 
-If you speak during an assistant reply, it pauses. After the companion answers you, reading
+If you speak during a summary, it pauses. After the companion answers you, it
 resumes from the sentence that had not finished playing. The companion's own
-answers are not resumed when you speak over them. Say "stop reading" (the
-`pentacle_stop_reading` tool) to clear everything still to be read. The Stop button and End also
-clear it and cancel running rewrites. If speech fails, "Speech unavailable; read
-the reply." is recorded once and the rest of the reading is dropped. Playback
-counts as activity, so a long reading does not hit the five-minute idle limit.
-The 30-minute session limit still applies: if it ends the session during reading,
-"The voice session reached its time limit before the reply was finished. The rest
-is on screen." is recorded.
+answers are not resumed when you speak over them.
 
-Replies are stored and read up to 24,000 characters (about 26 minutes of speech);
-a longer reply ends with "The rest of this reply is on screen." The
-written reply, the updates list and memory keep that text; `pentacle_reply`
-returns at most 6,000 characters of it.
+To clear what is still to be read, say "stop reading" (the `pentacle_stop_reading`
+tool); the Stop button and End also clear it and cancel a running summary. If
+speech fails, "Speech unavailable; read the reply." is recorded once and the rest
+is dropped. Playback counts as activity. If the 30-minute session limit ends the
+session while a reply is being read, "The voice session reached its time limit
+before the reply was finished. The rest is on screen." is recorded.
+
+The written reply, the updates list and memory keep the stored text (up to 24,000
+characters; a longer reply is marked `stored_truncated`). What was spoken is kept
+as `spoken_summary`. `pentacle_reply` returns at most 10,000 characters and 16 KB
+of it, with `truncated` and `total_chars`.
 
 ### The assistant's activity
 
@@ -552,8 +579,8 @@ voice is not biometric authentication.
   closes.
 - At most two active sessions per host and six starts per minute; 30-minute
   absolute and five-minute idle limits (playback counts as activity). Per session
-  at most 120 transcriptions, 1,500 spoken segments, 120 reasoning requests, 300
-  listening rewrites and 120 turns. Utterances are at
+  at most 120 transcriptions, 300 spoken segments, 120 reasoning requests, 120
+  reply summaries and 120 turns. Utterances are at
   most 60 seconds; a group at most four utterances and 60 seconds of audio.
 - Each spoken item is at most 8 sentence segments (1,600 characters) and 40
   seconds of audio. Speech ends between sentences before the audio limit and the

@@ -1,8 +1,8 @@
 'use strict';
-// Waves 2h and 2j: the checks on listening rewrites and the reply parts.
+// Waves 2h and 2k: the checks on spoken summaries and the fallback.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spokenRewrite } = require('../server/speech/conversation');
+const { spokenSummary: spokenRewrite, spokenFallback, asks } = require('../server/speech/conversation');
 const out = text => [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }];
 
 test('the number check: separators and leading zeros are not new numbers; changed digits are', () => {
@@ -20,29 +20,64 @@ test('the shape check: tools, markdown, URLs, empty and over-long text fall back
   assert.equal(spokenRewrite('x', out('**x**')), null);
   assert.equal(spokenRewrite('x', out('See https://example.com')), null);
   assert.equal(spokenRewrite('x', out('   ')), null);
-  assert.equal(spokenRewrite('x', out('a'.repeat(2001))), null);
-  assert.equal(spokenRewrite('x', out('a'.repeat(2000))), 'a'.repeat(2000));
+  assert.equal(spokenRewrite('x', out('a'.repeat(601))), null);
+  assert.equal(spokenRewrite('x', out('a'.repeat(600))), 'a'.repeat(600));
   const seven = 'One. Two. Three. Four. Five. Six. Seven.';
   assert.equal(spokenRewrite(seven, out(seven)), seven, 'no sentence limit');
 });
 
-test('the completeness check: a rewrite keeps at least 70% of the words', () => {
-  const original = 'one two three four five six seven eight nine ten';
-  assert.equal(spokenRewrite(original, out('one two three four five six seven')), 'one two three four five six seven');
-  assert.equal(spokenRewrite(original, out('one two three four five six')), null);
-  assert.equal(spokenRewrite('**one** two', out('one two')), 'one two', 'markdown is not counted as words');
-  const links = 'See https://a.example/x, https://b.example/y and https://c.example/z for the full details today.';
-  assert.equal(spokenRewrite(links, out('See the three links for the full details today.')), 'See the three links for the full details today.');
+test('a summary may not ask anything: questions are added by the server', () => {
+  assert.equal(spokenRewrite('Ship it?', out('It asks whether to ship?')), null);
 });
 
-test('passages split at sentences within 1,200 characters and lose nothing', () => {
-  const { passages } = require('../server/speech/conversation');
-  const text = Array.from({ length: 100 }, (_, i) => `Sentence ${i} has a few words.`).join(' ');
-  const parts = passages(text);
-  assert.ok(parts.length >= 3 && parts.every(p => p.length <= 1200 && /\.$/.test(p)));
-  assert.equal(parts.join(' '), text);
-  const huge = 'word '.repeat(600).trim();
-  const split = passages(huge);
-  assert.ok(split.every(p => p.length <= 1200)); assert.equal(split.join(' '), huge);
-  assert.deepEqual(passages('Short.'), ['Short.']);
+test('asks: questions from the last paragraph, verbatim and bounded; else a needed action', () => {
+  assert.equal(asks('Done. **Ship 1a?** Or 1b? Why? "Really?"'), 'It asks: Or 1b? Why? "Really?"');
+  assert.equal(asks('Ship it? See https://x.example/a.'), '', 'a question answered by the next sentence is not an ask');
+  assert.equal(asks('Is https://x.example/a right?'), 'It asks: Is a link right?');
+  assert.equal(asks('No questions here.'), '');
+  assert.equal(asks('Why did it fail? The cache was stale.\n\nIt is fixed now.'), '', 'a rhetorical question earlier is not an ask');
+  assert.equal(asks('Run this:\n\n```sql\nselect * from t where id = ?\n```'), '', 'code is not an ask');
+  assert.equal(asks('Plan below.\n\nWaiting on you: approve the migration window or pick another time.'),
+    'It needs: Waiting on you: approve the migration window or pick another time.');
+  assert.equal(asks('All set.\n\nPlease confirm the target branch before I merge.'), 'It needs: Please confirm the target branch before I merge.');
+  assert.equal(asks('The plan is ready.', true), 'It needs: The plan is ready.', 'a question-kind reply needs its last sentence');
+  assert.equal(asks('The plan is ready.'), '');
+  const longQ = Array.from({ length: 3 }, (_, i) => 'Should I keep option ' + i + ' ' + 'and more words '.repeat(20) + '?');
+  const said = asks(longQ.join(' '));
+  assert.ok(said.length - 'It asks: '.length <= 600 && said.endsWith(longQ[2]), 'bounded, last whole');
+  assert.equal(asks('Which should I do?\n\n1a. Roll back.\n1b. Keep it.', true), 'It asks: Which should I do? Options: 1a. Roll back. 1b. Keep it.');
+  assert.equal(asks('Context first.\nWhich should I do?\n- 1a. Roll back.\n- 1b. Keep it.'), 'It asks: Which should I do? Options: 1a. Roll back. 1b. Keep it.');
+  assert.equal(asks('Should I roll back?\n\nLet me know.'), 'It asks: Should I roll back?', 'a sign-off does not hide the question');
+  assert.equal(asks('All done.\n\nLet me know if you have any questions.'), '', 'a courtesy ending is not an ask');
+  assert.equal(asks('Ready.\n\nLet me know which branch to merge.'), 'It needs: Let me know which branch to merge.');
+  const longNeed = asks('Please confirm ' + 'this long thing '.repeat(40) + 'now.');
+  assert.ok(longNeed.length - 'It needs: '.length <= 300 && !longNeed.endsWith(' '));
+});
+
+test('a summary may be much shorter than the reply', () => {
+  const original = 'one two three four five six seven eight nine ten. '.repeat(50);
+  assert.equal(spokenRewrite(original, out('It lists the numbers to ten.')), 'It lists the numbers to ten.');
+});
+
+test('the fallback: a short reply whole, a long one as leading sentences up to 400 characters and an offer', () => {
+  assert.equal(spokenFallback('**Done.** All clear.'), 'Done. All clear.');
+  const five = 'a'.repeat(499) + '.';
+  assert.equal(spokenFallback(five), five);
+  const long = Array.from({ length: 40 }, (_, i) => `Sentence ${i} has a few words.`).join(' ');
+  const said = spokenFallback(long);
+  assert.ok(said.endsWith(' Ask me for the details.'));
+  const lead = said.slice(0, -' Ask me for the details.'.length);
+  assert.ok(lead.length <= 400 && long.startsWith(lead) && /\.$/.test(lead));
+  assert.ok(lead.length > 350, 'fills up to the limit');
+  const run = 'word '.repeat(200).trim();
+  const cut = spokenFallback(run).slice(0, -' Ask me for the details.'.length);
+  assert.ok(cut.length <= 400 && run.startsWith(cut) && !cut.endsWith(' '), 'one long sentence is cut at a word');
+  assert.equal(spokenFallback(''), '');
+  const asking = long + ' Should I keep option 1a?';
+  const withQ = spokenFallback(asking);
+  const needing = spokenFallback(long, true);
+  assert.ok(needing.endsWith(' It needs: Sentence 39 has a few words.') && !needing.includes('Ask me for the details'));
+  assert.ok(withQ.endsWith(' It asks: Should I keep option 1a?') && !withQ.includes('Ask me for the details'));
+  assert.equal(spokenFallback('Short. Keep it?'), 'Short. Keep it?', 'a short reply is spoken whole');
+  assert.ok(spokenFallback(long + '\n\nLet me know if you have any questions.').endsWith(' Ask me for the details.'));
 });

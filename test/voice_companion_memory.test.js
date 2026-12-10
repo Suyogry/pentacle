@@ -46,7 +46,7 @@ test('Wave 2g: a new conversation remembers the previous one, with ages, and rea
   const h = historyOf(first);
   assert.equal(h.replies.length, 1);
   assert.deepEqual({ ...h.replies[0], at: 'x' }, { reply_id: replyId, request_id: request.request_id, at: 'x', age: 'just now', state: 'reply_received',
-    this_conversation: false, text: long.slice(0, 700), truncated: true });
+    this_conversation: false, spoken_summary: 'First point to remember. '.repeat(16).trim() + ' Ask me for the details.', text: long.slice(0, 700), truncated: true });
   assert.ok(h.earlier.some(line => line.speaker === 'operator' && line.text === 'Summarize the incident.' && line.age === 'just now'));
   assert.deepEqual(h.conversation.map(line => line.text), ['Can you repeat what it said?']);
   assert.ok(Date.parse(h.now) > 0);
@@ -85,7 +85,7 @@ test('Wave 2g: an empty question list comes with the latest replies, so question
   const [out] = toolOutputs(second);
   assert.deepEqual(out.questions, []);
   assert.equal(out.recent_replies.length, 1);
-  assert.deepEqual({ ...out.recent_replies[0], at: 'x' }, { reply_id: replyId, request_id: request.request_id, at: 'x', age: 'just now', state: 'reply_received', text: asks });
+  assert.deepEqual({ ...out.recent_replies[0], at: 'x' }, { reply_id: replyId, request_id: request.request_id, at: 'x', age: 'just now', state: 'reply_received', spoken_summary: asks, text: asks });
   assert.match(out.note, /registered questions only/);
 });
 
@@ -271,7 +271,7 @@ test('Wave 2h: leading zeros and separators are not invented numbers; an exhaust
   api.script.push({ output: [message('Done at 2:09, about 1500 characters.')] });
   publish('Done at 02:09Z, about 1,500 characters.');
   await until(() => heard(api).includes('Pentacle replied. Done at 2:09, about 1500 characters.'), 'accepted rewrite'); await f.idle();
-  const p = f.runtime().pipeline; p.counts.rewrites = p.limits.rewrites;
+  const p = f.runtime().pipeline; p.counts.summaries = p.limits.summaries;
   const before = api.responses.length;
   publish('Second: all clear.');
   await until(() => heard(api).includes('Pentacle replied. Second: all clear.'), 'fallback'); await f.idle();

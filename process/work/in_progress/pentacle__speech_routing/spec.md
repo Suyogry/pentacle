@@ -1360,3 +1360,124 @@ split at a different word; a rewrite slower than the playing part leaves a
 short pause; the 30-minute session limit can still end a very long reading.
 Next: push with the user's go-ahead, server upgrade (web restart only), live
 check with a long reply (heard completely, pauses and resumes, "stop reading").
+
+Field request 2026-12-10 (Wave 2k, summarize, then details on request). The
+operator reversed Wave 2j: "don't [read the assistant's] message as it is,
+summarise for conversational companion and when asked for details then give
+the details based on the facts in [the] reply if not available then ask [the
+assistant]". Retires from Wave 2j: the complete part-by-part rewrite
+(`passages`, the 1,200-character parts, the 70% word check, rewrites running
+one part ahead, `room()`), and the "The rest of this reply is on screen" note
+past 24,000 characters. Keeps: the speaker's `rest` (nothing is cut for
+length), the reading queue, resume after interruption, `pentacle_stop_reading`,
+Stop and End clearing, playback as activity and the session-limit note.
+
+Contract (revised after spec review REJECT, B1 questions lost, B2 an offer
+making "yes" ambiguous; advisories 1, 2, 4, 5, 7 taken):
+1. Spoken summary: each assistant reply addressed to a voice request gets one
+   tool-less summary round (the same `SPOKEN_INSTRUCTIONS` constant, so the
+   CLI's tool-less mode still recognizes it). Input: the stored reply (up to
+   24,000 characters, markdown stripped) as data. Instructions: a short
+   conversational summary, normally two or three sentences and at most about
+   30 seconds (500 characters): the outcome or main point first; only facts
+   stated in the reply, nothing added; times and dates in words with their
+   zone, labels as said; no markdown, URLs, hashes, paths or long IDs; include
+   any decision or action the reply needs from the operator as a statement,
+   briefly, with no question mark (the server adds the reply's own words for
+   it, so it may be heard twice; the verbatim text is authoritative). When the reply asks the operator nothing
+   and has details left out, it may end with the plain sentence "Ask me for
+   the details." A short reply is said plainly, not padded.
+2. Asks to the operator are never left to the model (revised after
+   re-review REJECT B3; after two rejections the design was reassessed: every
+   ask is taken deterministically from the end of the reply). The server reads
+   the raw stored reply (re-review #2 advisories 1-3): fenced code removed and
+   paragraphs found on the raw text before any whitespace is collapsed; then
+   the last three paragraphs, line by line, URLs replaced by "a link" and
+   markdown stripped. Searching from the end:
+   - Questions: sentences ending in "?" (closing quotes or brackets allowed)
+     that are not answered by the next sentence of the same paragraph (a
+     rhetorical "Why did it fail? The cache was stale." is not an ask). The
+     last such question and up to two before it in its paragraph, at most 600
+     characters in total, the last one always whole.
+   - Otherwise a needed action: the last explicit ask sentence (waiting on
+     you, please confirm/approve/choose/pick/decide/reply/answer/review, let
+     me know which/whether, need your, your decision/approval/call/go-ahead);
+     courtesy endings ("Let me know.", "Let me know if you have any
+     questions.", "if you have any questions") are not asks. When the reply is
+     a question (`waiting_for_operator`) and has neither, its last prose
+     sentence. At most 300 characters, cut at a word.
+   - Options: list lines (bullets, "1.", "1a.", "a)") that follow the ask
+     until the end of the reply, when nothing but list lines follows, are
+     spoken after it as "Options:" within the 600-character bound.
+   The spoken text is the summary (or fallback lead), then "It asks:" with the
+   questions or "It needs:" with the action, verbatim, and then no details
+   offer. This covers prose replies under "Pentacle replied." and keeps
+   option labels as written.
+3. A summary is used only if: completed, no function call, non-empty, at most
+   600 characters, no markdown characters, URLs or "?", and no new digit
+   numbers. Otherwise (failure, 20 s timeout, no spare CLI slot, quota block,
+   or the session's summary budget spent) the fallback is used: the reply's
+   text (markdown stripped) when it is at most 500 characters and asks
+   nothing; else its leading whole sentences up to 400 characters (a first
+   sentence over 400 is cut at a word boundary), then the ask (item 2) if
+   any, else "Ask me for the details." The state line ("Pentacle
+   replied.", "Pentacle has a question for you.", "Pentacle reported a
+   result.") prefixes it. A short reply that asks something is spoken whole.
+4. The spoken text is one reading-queue item: spoken in arrival order,
+   resumed from the interrupted sentence after operator speech, cleared by
+   `pentacle_stop_reading`, Stop and End, and held while a presented decision
+   is read. It is stored on the reply's update as `spoken`; memory and
+   `pentacle_reply` show it as `spoken_summary` so the companion knows what
+   the operator heard.
+5. Details on request (conversation instructions): replies are spoken as
+   summaries. When the operator asks for details, more, or a specific fact
+   about a reply, the companion reads it with `pentacle_reply` and answers
+   only from the facts in it, briefly, offering to continue for long
+   material. If the reply does not contain the answer, the companion says so
+   and asks the assistant with `pentacle_follow_up` and that reply's
+   request_id (the operator's own words are sent, as for any follow-up); the
+   answer arrives as a new reply and is summarized the same way. It never
+   guesses a missing fact. A bare yes or no after a reply that asked a
+   question is not taken as a request for details; the companion asks what
+   it answers. `pentacle_reply` returns up to 10,000 characters and at most
+   16 KB of UTF-8, with `truncated` and `total_chars`; a fact past that point
+   counts as not available (tracked: no offset reading).
+6. Budgets: summaries have their own session counter (`summaries`, 120)
+   and do not consume the operator's 120 reasoning rounds; output cap 1,500
+   tokens (reasoning models count reasoning tokens); timeout 20 s. TTS per
+   session: 300 (one request per sentence).
+7. Unchanged: replies stored up to 24,000 characters, now with
+   `stored_truncated` when the reply was longer; the written reply, updates
+   and memory keep the stored text; a TTS failure records "Speech
+   unavailable; read the reply." once and clears the queue.
+
+Validation: RED tests on 1fa310ba for (a) a 3,000-character reply produces
+exactly one summary request whose input is the whole reply, and only the
+summary (with its state line) is spoken; (b) a summary that adds a number, has
+markdown, a URL or "?", exceeds 600 characters or calls a tool is replaced by
+the fallback; a failed or unavailable summary speaks the fallback: a short
+reply whole, a long one as leading sentences plus "Ask me for the details.";
+a long prose reply ending in a question speaks that question verbatim after
+"It asks:", with the summary and with the fallback, and no details offer; a
+long question-kind reply ending in an imperative ask, with the summary
+failing, speaks it after "It needs:"; a rhetorical question in an earlier
+paragraph and a "?" inside fenced code are not spoken as asks; questions are
+bounded to 600 characters keeping the last whole; a question followed by an
+option list speaks the options; a question followed by "Let me know." is
+still the ask; a courtesy ending is not an ask;
+a first sentence over 400 characters is cut at a word; (c) the update stores
+`spoken` and `stored_truncated`, and memory and `pentacle_reply` show
+`spoken_summary`; `pentacle_reply` returns 10,000 characters, and at most
+16 KB for multibyte text, with `truncated` and `total_chars`; (d) the
+instructions carry the details rule (pentacle_reply, facts only,
+pentacle_follow_up when missing, bare yes or no clarified) and the summary
+instructions forbid questions and offers when the reply asks something; a
+follow-up for a missing detail is threaded to the request; (e) interruption
+resumes the summary, stop-reading, Stop and End drop it and abort a running
+summary; two replies stay in order; (f) limits: summaries 120, TTS 300,
+summary output cap 1,500 tokens, operator rounds untouched; the CLI adapter
+accepts the summary instructions. Mutation controls, independent review, npm
+and web gates, privacy scan, and a live check (a long reply is summarized;
+"give me the details" answers from the reply; a question the reply cannot
+answer is sent to the assistant; the fallback rate of CLI summaries on long
+replies is noted).

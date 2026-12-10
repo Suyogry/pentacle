@@ -10,7 +10,7 @@ const { Speaker } = require('./speech/speaker');
 const { converse } = require('./speech/conversation');
 const { MAX_STT_BYTES, SpeechError } = require('./speech/contract');
 
-const SESSION_LIMITS = { stt: 120, tts: 1500, responses: 120, groups: 120, rewrites: 300 };
+const SESSION_LIMITS = { stt: 120, tts: 300, responses: 120, groups: 120, summaries: 120 };
 const REPEAT = 'I could not reliably hear that. Please say it again. No task was submitted.';
 const QUOTA = 'Cloud speech quota is exhausted. Please continue on your phone or laptop.';
 const CLI_QUOTA = 'Your Claude or Codex usage limit was reached. Please continue on your phone or laptop.';
@@ -23,7 +23,7 @@ class VoicePipeline {
     this.r = runtime; this.companion = companion; this.link = link;
     this.speech = speech; this.responses = responses; this.now = now;
     this.limits = { ...SESSION_LIMITS, ...limits };
-    this.counts = { stt: 0, tts: 0, responses: 0, groups: 0, rewrites: 0 };
+    this.counts = { stt: 0, tts: 0, responses: 0, groups: 0, summaries: 0 };
     this.turns = new TurnGroups({ now });
     this.speaker = new Speaker({ tts: speech, link, now, count: kind => this.count(kind),
       notify: (type, fields) => this.client({ type, ...fields }) });
@@ -35,8 +35,7 @@ class VoicePipeline {
     this.lifetime = new AbortController();
     this.notices = [];
     this.reading = [];        // { text, resume } still to be spoken, in order
-    this.readingNow = false;  // a reading item is being spoken
-    this.roomWaiters = [];    // rewrites waiting until the queue is empty
+    this.readingNow = false;  // the id of the reading item being spoken, or false
     this.timer = null; this.closed = false;
   }
   listeningBlocked() { return this.companion.quotaBlocked('stt') || this.companion.quotaBlocked('reasoning'); }
@@ -44,7 +43,7 @@ class VoicePipeline {
     // A quota-blocked cloud profile makes no new paid request.
     if (['stt', 'responses'].includes(kind) && this.listeningBlocked()) return false;
     if (kind === 'tts' && this.companion.quotaBlocked('tts')) return false;
-    if (kind === 'rewrites' && this.companion.quotaBlocked('reasoning')) return false;
+    if (kind === 'summaries' && this.companion.quotaBlocked('reasoning')) return false;
     if (this.counts[kind] >= this.limits[kind]) return false;
     this.counts[kind]++; return true;
   }
@@ -251,8 +250,8 @@ class VoicePipeline {
     const result = await this.speaker.reply({ id, text, guard });
     if (result.state === 'failed') {
       this.companion.update(this.r, 'speech', 'Speech unavailable; read the reply.', 'speech_unavailable');
-      // The rest of the reading, including parts still being rewritten, is dropped.
-      if (reading || this.reading.length) { this.r.readingEpoch++; this.r.rewriting?.abort(); this.clearReading(); }
+      // The rest of the reading, including a summary still being written, is dropped.
+      if (reading || this.reading.length) { this.r.readingEpoch++; this.r.summarizing?.abort(); this.clearReading(); }
     } else if (result.rest && !this.closed && !this.r.quiet && this.r.readingEpoch === epoch
         && (result.state === 'played' || reading)) this.reading.unshift({ text: result.rest, resume: reading });
     this.flush();
@@ -264,16 +263,7 @@ class VoicePipeline {
     this.reading.push({ text, resume: true });
     this.flush();
   }
-  // Resolves once nothing is waiting to be read (or reading was cleared), so
-  // at most one rewritten part waits ahead of playback.
-  room() {
-    if (!this.reading.length || this.closed) return Promise.resolve();
-    return new Promise(resolve => this.roomWaiters.push(resolve));
-  }
-  clearReading() {
-    this.reading = [];
-    for (const resolve of this.roomWaiters.splice(0)) resolve();
-  }
+  clearReading() { this.reading = []; }
   // Server-rendered lines (receipts, failures). Queued while the operator is
   // speaking, a group is pending, or output is active; dropped after Stop.
   say(text) {
@@ -295,10 +285,11 @@ class VoicePipeline {
     const d = this.r.decision;
     if (d?.state === 'presenting' && !d.readback_interrupted && d.expires_at > this.now()) return;
     const { text, resume } = this.reading.shift();
-    if (!this.reading.length) for (const wake of this.roomWaiters.splice(0)) wake();
     this.client({ type: 'response.output_text.done', response_id: id, item_id: id, text });
-    this.readingNow = true;
-    this.companion.track(this.speak(id, text, undefined, { reading: resume }).finally(() => { this.readingNow = false; }));
+    // speak() starts the next item before it settles, so only the item that
+    // set readingNow may clear it.
+    const item = this.readingNow = id;
+    this.companion.track(this.speak(id, text, undefined, { reading: resume }).finally(() => { if (this.readingNow === item) this.readingNow = false; }));
   }
   // ---- spoken decisions -------------------------------------------------
   async readback(decisionId, regenerate = true) {
