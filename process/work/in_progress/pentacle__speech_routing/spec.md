@@ -1485,3 +1485,40 @@ and web gates, privacy scan, and a live check (a long reply is summarized;
 "give me the details" answers from the reply; a question the reply cannot
 answer is sent to the assistant; the fallback rate of CLI summaries on long
 replies is noted).
+
+Wave 2k checkpoint: final candidate bc8ec24a (81d3c5b0 implementation;
+repairs 698e24c4, 0ea9a559, 75ae274a; bc8ec24a test; parent 1fa310ba).
+- Spec review: REJECT (B1 questions lost in the fallback and summary, B2 an
+  offer making "yes" ambiguous). Re-review: REJECT (B3 requests without "?").
+  After the second rejection the design was reassessed: asks are taken
+  deterministically from the reply. Re-review #2: ACCEPT WITH ADVISORIES
+  (questions before option lists or sign-offs, courtesy endings, raw-text
+  paragraphs, a possibly repeated ask), all taken.
+- Implementation review: REJECT three times on ask extraction (a question
+  followed by a remark, the same before a trailing paragraph, "It is ..."
+  taken as an answer). Each was fixed with tests that fail on the previous
+  commit. Final rule: a question is dropped only when the next sentence starts
+  like an answer; the extraction errs toward speaking a possible question.
+  The narrow fix was then accepted. Advisories, not done: `needs your`
+  over-matches stated needs (pinned in a test); `spoken` is stored from the
+  first session of a shared conversation.
+- Found while testing: a Wave 2j bug where readingNow was cleared while the
+  next item played, so the session-limit note was missed. Fixed with a
+  per-item token and covered by a test.
+- Test-oracle fixes: filler text that was itself an ask; a fixture summary
+  with "?"; a number already in the reply; parallel fake playback.
+- Mutation controls in a separate worktree on 75ae274a: 30 mutants, 29
+  caught. K12 (no byte bound) survived; its fixture was strengthened to
+  three-byte text in bc8ec24a and the mutant is then caught: 30 of 30
+  (wave2k-negative-controls.log). An earlier partial run on 81d3c5b0 had two
+  invalid mutants (K4 parse error, K5 no-op); both were corrected.
+- Gates on bc8ec24a: npm-test pass (reading 26 s, memory 22 s, server 37 s),
+  web-gate pass (gate-2k-final-*).
+- Tracked, not done: no offset reading in pentacle_reply past 10,000
+  characters; the CLI summary fallback rate on long replies is to be measured
+  live.
+
+Next: push with the user's go-ahead, server upgrade (web restart only), and a
+live check: a long reply is summarized; a question in it is spoken verbatim;
+"give me the details" answers from the reply; a fact it lacks is asked of the
+assistant.
