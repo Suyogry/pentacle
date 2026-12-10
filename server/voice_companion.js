@@ -558,7 +558,7 @@ class VoiceCompanion {
           ? 'Pentacle has a question for you. ' : 'Pentacle replied. ';
         for (const r of this.live.values()) {
           if (r.record.conversation_id === request.conversation_id) this.announce(r, line, clipped(event.text, REPLY_CHARS)
-            + (event.text.length > REPLY_CHARS ? ' The rest of this reply is on screen.' : ''));
+            + (typeof event.text === 'string' && event.text.length > REPLY_CHARS ? ' The rest of this reply is on screen.' : ''));
         }
       }
     }

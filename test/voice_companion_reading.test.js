@@ -287,3 +287,14 @@ test('Wave 2j: a reply over 24,000 characters is read up to the limit, then poin
   await until(() => heard(api).includes('The rest of this reply is on screen.'), 'pointer', 20000); await f.idle();
   assert.ok(heard(api).trim().endsWith('The rest of this reply is on screen.'));
 });
+
+test('Wave 2j: a publication without text does not stop the rest of its frame', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  await asked(f, api);
+  const request = f.store.list('request')[0];
+  const event = (text, n) => ({ stream_id: 'home:assistant', kind: 'ASSIST_TEXT', message_id: 'publication:empty-' + n,
+    reply_to_message_id: request.message_id, publish_kind: 'prose', text, raw: { assistant_composite: true } });
+  f.service.onDaemonFrame({ type: 'stream_events', events: [event(undefined, 1), event('After the empty one.', 2)] });
+  await until(() => heard(api).includes('Pentacle replied. After the empty one.'), 'second publication read'); await f.idle();
+  assert.equal(f.store.list('update').filter(u => u.state === 'reply_received').length, 2);
+});
