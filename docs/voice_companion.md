@@ -460,9 +460,10 @@ in the reply itself and speaks them word for word after the summary:
   branch".
 
 The server looks at the end of the reply (its last three paragraphs, code blocks
-excluded). A question the reply answers itself in the next sentence does not
-count, and neither do courtesy endings such as "Let me know if you have any
-questions."
+excluded). A question the reply answers itself in the next sentence ("Why did it
+fail? Because...") does not count, and neither do courtesy endings such as "Let me
+know if you have any questions." or "Thanks!". When in doubt, a possible question
+is spoken rather than dropped.
 
 A summary is used only if:
 - it has no tool call, markdown, links or question marks;

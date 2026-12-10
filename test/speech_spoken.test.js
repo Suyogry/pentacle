@@ -41,7 +41,14 @@ test('asks: questions from the last paragraph, verbatim and bounded; else a need
   assert.equal(asks('Done.\n\nThe build needs your SSH key on the runner.'), 'It needs: The build needs your SSH key on the runner.', 'a stated need is an ask');
   assert.equal(asks('Is https://x.example/a right?'), 'It asks: Is a link right?');
   assert.equal(asks('No questions here.'), '');
-  assert.equal(asks('Why did it fail? The cache was stale.\n\nIt is fixed now.'), '', 'a rhetorical question earlier is not an ask');
+  assert.equal(asks('Why did it fail? The cache was stale.\n\nIt is fixed now.'), 'It asks: Why did it fail?', 'a possible question is spoken rather than lost');
+  const body = 'Deploy finished and checks passed. '.repeat(10);
+  for (const waiting of [false, true]) {
+    assert.equal(asks(body + '\n\nWhich one, 1a or 1b? I recommend 1a.\n\nLet me know.', waiting), 'It asks: Which one, 1a or 1b?');
+    assert.equal(asks(body + '\n\nWhich one, 1a or 1b? I recommend 1a.\n\nThanks!', waiting), 'It asks: Which one, 1a or 1b?');
+    assert.equal(asks(body + '\n\nWhich one, 1a or 1b? I recommend 1a.\n\n- 1a: roll back\n- 1b: keep', waiting), 'It asks: Which one, 1a or 1b? Options: 1a: roll back 1b: keep');
+  }
+  assert.equal(asks('All done.\n\nThanks!', true), 'It needs: All done.', 'a thank-you is never the needed action');
   assert.equal(asks('Run this:\n\n```sql\nselect * from t where id = ?\n```'), '', 'code is not an ask');
   assert.equal(asks('Plan below.\n\nWaiting on you: approve the migration window or pick another time.'),
     'It needs: Waiting on you: approve the migration window or pick another time.');

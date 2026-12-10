@@ -74,7 +74,7 @@ const QUESTION = /\?["')\]]*$/;
 const LIST = /^\s*(?:[-*+•]|\d+[a-z]?[.)]|[a-z][.)])\s+\S/i;
 const ASK = /\b(?:waiting on you|please (?:confirm|approve|choose|pick|decide|reply|answer|review)|let me know (?:which|whether|what|if (?:i|we) should)|needs? your|your (?:decision|approval|call|go-ahead))\b/i;
 const ANSWER = /^(?:because|since|due to|it (?:was|is|turned out)|that(?:'s| is| was) because|the (?:reason|cause|answer|problem|issue|short answer) (?:is|was)|turns out|answer:)/i;
-const COURTESY = /^(?:please\s+)?let me know[.!]?$|\bif you (?:have|need) (?:any )?(?:questions|concerns|anything)\b|\blet me know if (?:you|anything)\b/i;
+const COURTESY = /^(?:please\s+)?let me know[.!]?$|^(?:many )?(?:thanks|thank you|cheers)\b[^.!?]*[.!]?$|\bif you (?:have|need) (?:any )?(?:questions|concerns|anything)\b|\blet me know if (?:you|anything)\b/i;
 // The reply's ask to the operator, verbatim: "It asks: ..." for questions,
 // "It needs: ..." for a needed action, then any option list; '' for none.
 function asks(raw, waiting = false) {
@@ -94,15 +94,10 @@ function asks(raw, waiting = false) {
     const list = rest.length && rest.every(item => item.list) ? rest.map(item => item.text).join(' ') : '';
     return list && room > 20 ? ' Options: ' + cut(list, room - ' Options: '.length) : '';
   };
-  // A question answered by the next sentence of its paragraph is rhetorical.
-  // In the last paragraph only a sentence that starts like an answer counts:
-  // a real question followed by a remark ("I recommend 1a.") is still an ask.
-  const last = paragraphs.length - 1;
-  const answered = i => {
-    const next = items[i + 1];
-    return !!next && next.pi === items[i].pi && !next.list && !QUESTION.test(next.text) && !COURTESY.test(next.text)
-      && (items[i].pi !== last || ANSWER.test(next.text));
-  };
+  // A question is dropped only when the next sentence of its paragraph starts
+  // like an answer ("Because ..."). Otherwise it is spoken: a possible
+  // question is said rather than a real one lost.
+  const answered = i => { const next = items[i + 1]; return !!next && next.pi === items[i].pi && !next.list && ANSWER.test(next.text); };
   let q = -1;
   for (let i = items.length - 1; i >= 0 && q < 0; i--) if (QUESTION.test(items[i].text) && !answered(i)) q = i;
   if (q >= 0) {

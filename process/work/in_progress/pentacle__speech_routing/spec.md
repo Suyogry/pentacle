@@ -1395,19 +1395,19 @@ making "yes" ambiguous; advisories 1, 2, 4, 5, 7 taken):
    the last three paragraphs, line by line, URLs replaced by "a link" and
    markdown stripped. Searching from the end:
    - Questions: sentences ending in "?" (closing quotes or brackets allowed)
-     that are not answered by the next sentence of the same paragraph. In
-     an earlier paragraph any following statement answers it ("Why did it
-     fail? The cache was stale."); in the last paragraph only a sentence that
-     starts like an answer does ("Because...", "The cause was..."), so "Which
-     option, 1a or 1b? I recommend 1a." is still an ask (implementation review
-     B1). The
+     unless the next sentence of the same paragraph starts like an answer
+     ("Because...", "The cause was..."). The rule errs toward speaking a
+     possible question, never toward dropping one: "Which option, 1a or 1b?
+     I recommend 1a." is an ask in any of the three paragraphs, and an earlier
+     rhetorical question may be spoken (implementation review B1 and its
+     re-review). The
      last such question and up to two before it in its paragraph, at most 600
      characters in total, the last one always whole.
    - Otherwise a needed action: the last explicit ask sentence (waiting on
      you, please confirm/approve/choose/pick/decide/reply/answer/review, let
      me know which/whether, need your, your decision/approval/call/go-ahead);
      courtesy endings ("Let me know.", "Let me know if you have any
-     questions.", "if you have any questions") are not asks. When the reply is
+     questions.", "if you have any questions", "Thanks!") are not asks. When the reply is
      a question (`waiting_for_operator`) and has neither, its last prose
      sentence. At most 300 characters, cut at a word.
    - Options: list lines (bullets, "1.", "1a.", "a)") that follow the ask
