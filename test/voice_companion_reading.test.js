@@ -118,6 +118,15 @@ test('Wave 2k: when the summary fails, the question still follows the leading se
   assert.doesNotMatch(heard(api), /Ask me for the details|Item 40 is noted/);
 });
 
+test('Wave 2k: a question followed by a remark is still spoken when the summary fails', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { publish } = await asked(f, api);
+  publish(sentences(60, 'Item') + '\n\nWhich option do you want, 1a or 1b? I recommend 1a.');
+  await until(() => heard(api).includes('It asks:'), 'question spoken', 8000); await f.idle();
+  assert.ok(after(heard(api), 'Pentacle replied.').endsWith(' It asks: Which option do you want, 1a or 1b?'));
+  assert.doesNotMatch(heard(api), /Ask me for the details/);
+});
+
 test('Wave 2k: a long question-kind reply ending in an imperative ask speaks it after "It needs:" when the summary fails', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const { publish } = await asked(f, api);

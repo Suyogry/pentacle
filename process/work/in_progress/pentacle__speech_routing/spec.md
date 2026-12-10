@@ -1395,8 +1395,12 @@ making "yes" ambiguous; advisories 1, 2, 4, 5, 7 taken):
    the last three paragraphs, line by line, URLs replaced by "a link" and
    markdown stripped. Searching from the end:
    - Questions: sentences ending in "?" (closing quotes or brackets allowed)
-     that are not answered by the next sentence of the same paragraph (a
-     rhetorical "Why did it fail? The cache was stale." is not an ask). The
+     that are not answered by the next sentence of the same paragraph. In
+     an earlier paragraph any following statement answers it ("Why did it
+     fail? The cache was stale."); in the last paragraph only a sentence that
+     starts like an answer does ("Because...", "The cause was..."), so "Which
+     option, 1a or 1b? I recommend 1a." is still an ask (implementation review
+     B1). The
      last such question and up to two before it in its paragraph, at most 600
      characters in total, the last one always whole.
    - Otherwise a needed action: the last explicit ask sentence (waiting on

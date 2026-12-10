@@ -32,7 +32,13 @@ test('a summary may not ask anything: questions are added by the server', () => 
 
 test('asks: questions from the last paragraph, verbatim and bounded; else a needed action', () => {
   assert.equal(asks('Done. **Ship 1a?** Or 1b? Why? "Really?"'), 'It asks: Or 1b? Why? "Really?"');
-  assert.equal(asks('Ship it? See https://x.example/a.'), '', 'a question answered by the next sentence is not an ask');
+  assert.equal(asks('Ship it? See https://x.example/a.'), 'It asks: Ship it?', 'a remark after a closing question keeps it an ask');
+  assert.equal(asks('Which option do you want, 1a or 1b? I recommend 1a.'), 'It asks: Which option do you want, 1a or 1b?');
+  assert.equal(asks('Which option do you want, 1a or 1b? I recommend 1a.', true), 'It asks: Which option do you want, 1a or 1b?');
+  assert.equal(asks('Should I roll back the deploy? Thanks!'), 'It asks: Should I roll back the deploy?');
+  assert.equal(asks('Should I promote it to production? I will hold until you answer.'), 'It asks: Should I promote it to production?');
+  assert.equal(asks('Done.\n\nWhy did it fail? Because the cache was stale.'), '', 'an answered question in the last paragraph is rhetorical');
+  assert.equal(asks('Done.\n\nThe build needs your SSH key on the runner.'), 'It needs: The build needs your SSH key on the runner.', 'a stated need is an ask');
   assert.equal(asks('Is https://x.example/a right?'), 'It asks: Is a link right?');
   assert.equal(asks('No questions here.'), '');
   assert.equal(asks('Why did it fail? The cache was stale.\n\nIt is fixed now.'), '', 'a rhetorical question earlier is not an ask');

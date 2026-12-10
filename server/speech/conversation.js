@@ -73,6 +73,7 @@ const cut = (value, max) => {
 const QUESTION = /\?["')\]]*$/;
 const LIST = /^\s*(?:[-*+•]|\d+[a-z]?[.)]|[a-z][.)])\s+\S/i;
 const ASK = /\b(?:waiting on you|please (?:confirm|approve|choose|pick|decide|reply|answer|review)|let me know (?:which|whether|what|if (?:i|we) should)|needs? your|your (?:decision|approval|call|go-ahead))\b/i;
+const ANSWER = /^(?:because|since|due to|it (?:was|is|turned out)|that(?:'s| is| was) because|the (?:reason|cause|answer|problem|issue|short answer) (?:is|was)|turns out|answer:)/i;
 const COURTESY = /^(?:please\s+)?let me know[.!]?$|\bif you (?:have|need) (?:any )?(?:questions|concerns|anything)\b|\blet me know if (?:you|anything)\b/i;
 // The reply's ask to the operator, verbatim: "It asks: ..." for questions,
 // "It needs: ..." for a needed action, then any option list; '' for none.
@@ -93,13 +94,21 @@ function asks(raw, waiting = false) {
     const list = rest.length && rest.every(item => item.list) ? rest.map(item => item.text).join(' ') : '';
     return list && room > 20 ? ' Options: ' + cut(list, room - ' Options: '.length) : '';
   };
-  const answered = i => { const next = items[i + 1]; return next && next.pi === items[i].pi && !next.list && !QUESTION.test(next.text) && !COURTESY.test(next.text); };
-  let last = -1;
-  for (let i = items.length - 1; i >= 0 && last < 0; i--) if (QUESTION.test(items[i].text) && !answered(i)) last = i;
-  if (last >= 0) {
-    const kept = [items[last].text];
-    const earlier = items.slice(0, last).filter((item, i) => item.pi === items[last].pi && QUESTION.test(item.text) && !answered(i)).slice(-2);
-    const tail = options(last, ASK_CHARS - kept[0].length);
+  // A question answered by the next sentence of its paragraph is rhetorical.
+  // In the last paragraph only a sentence that starts like an answer counts:
+  // a real question followed by a remark ("I recommend 1a.") is still an ask.
+  const last = paragraphs.length - 1;
+  const answered = i => {
+    const next = items[i + 1];
+    return !!next && next.pi === items[i].pi && !next.list && !QUESTION.test(next.text) && !COURTESY.test(next.text)
+      && (items[i].pi !== last || ANSWER.test(next.text));
+  };
+  let q = -1;
+  for (let i = items.length - 1; i >= 0 && q < 0; i--) if (QUESTION.test(items[i].text) && !answered(i)) q = i;
+  if (q >= 0) {
+    const kept = [items[q].text];
+    const earlier = items.slice(0, q).filter((item, i) => item.pi === items[q].pi && QUESTION.test(item.text) && !answered(i)).slice(-2);
+    const tail = options(q, ASK_CHARS - kept[0].length);
     let size = kept[0].length + tail.length;
     while (earlier.length && size + 1 + earlier[earlier.length - 1].text.length <= ASK_CHARS) {
       const q = earlier.pop().text; kept.unshift(q); size += 1 + q.length;
