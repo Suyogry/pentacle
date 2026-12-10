@@ -13,7 +13,7 @@ const normalizeReadback = text => text.normalize('NFC').replace(/[‘’]/g, "'"
 
 // Splits completed text into at most 8 sentence segments of <=400 chars and
 // <=1600 chars in total. Overlong sentences split at a word boundary. Text
-// past the limits is dropped and the result is marked `truncated`.
+// past the limits is returned as `out.rest` for the caller to speak next.
 // Speaking weight: a digit takes about as long to say as nine letters.
 const weight = text => text.length + 8 * (text.match(/\d/g) || []).length;
 function segments(text, limits = LIMITS) {
@@ -21,15 +21,19 @@ function segments(text, limits = LIMITS) {
   if (!clean) return [];
   const sentences = clean.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g).map(s => s.trim()).filter(Boolean);
   const out = []; let total = 0;
-  for (let sentence of sentences) {
+  for (let index = 0; index < sentences.length; index++) {
+    let sentence = sentences[index];
     while (sentence) {
       let piece = sentence;
       if (piece.length > limits.segmentChars) {
         const cut = piece.lastIndexOf(' ', limits.segmentChars);
         piece = piece.slice(0, cut > 0 ? cut : limits.segmentChars);
       }
+      if (out.length >= limits.segments || total + piece.length > limits.totalChars) {
+        out.rest = [sentence, ...sentences.slice(index + 1)].join(' ');
+        return out;
+      }
       sentence = sentence.slice(piece.length).trim();
-      if (out.length >= limits.segments || total + piece.length > limits.totalChars) { out.truncated = true; return out; }
       out.push(piece); total += piece.length;
     }
   }
@@ -107,26 +111,31 @@ class Speaker {
   }
   // Speaks a completed reply. Resolves { state: 'played' | 'interrupted' |
   // 'failed' }. A failure fences queued audio; canonical text survives.
+  // `rest` is the text not yet heard: after a length stop, or from the first
+  // segment whose playback had not finished when it was interrupted.
   async reply({ id, text, guard = () => true }) {
     const parts = segments(text, this.limits);
     if (!parts.length) return { state: 'played' };
     // A readback owns output exclusively from synthesis start to drain.
-    if (this.active?.readback) return { state: 'interrupted' };
+    if (this.active?.readback) return { state: 'interrupted', rest: parts.concat(parts.rest || []).join(' ') };
     let generation = this.generation; const signal = this.controller.signal;
     this.active = { id, started: false };
     const budget = { until: this.now() + this.limits.replyMs, audio: 0, attempts: 0 };
-    // Text past the segment limits is not spoken: report it as truncated.
-    let last = null, chars = 0, truncated = !!parts.truncated;
+    let last = null, chars = 0, heard = 0, cut = parts.length;
+    const rest = from => [...parts.slice(from), parts.rest].filter(Boolean).join(' ') || undefined;
+    const stopped = () => ({ state: 'interrupted', rest: rest(heard) });
     const cap = BYTES_PER_SECOND * MAX_TTS_SECONDS;
     try {
-      for (const part of parts) {
-        if (!this.current(generation, signal, guard)) return { state: 'interrupted' };
+      for (let index = 0; index < parts.length; index++) {
+        const part = parts[index];
+        if (!this.current(generation, signal, guard)) return stopped();
         // End between sentences when the next one, at this reply's measured
         // rate per speaking weight plus 15%, would pass the reply audio cap.
-        if (chars && budget.audio + budget.audio / chars * weight(part) * 1.15 > cap) { truncated = true; break; }
+        if (chars && budget.audio + budget.audio / chars * weight(part) * 1.15 > cap) { cut = index; break; }
         if (++budget.attempts > this.limits.ttsAttempts || !this.count('tts')) throw new SpeechError('protocol', 'voice_speech_limit');
         let segmentId = crypto.randomUUID();
-        last = this.drained(segmentId, generation);
+        const track = promise => promise.then(event => { if (event && heard === index) heard = index + 1; return event; });
+        last = track(this.drained(segmentId, generation));
         let sent;
         try { sent = await this.stream(part, segmentId, generation, signal, guard, budget, id); }
         catch (error) {
@@ -134,22 +143,23 @@ class Speaker {
           // sentence (routed to cloud). Completed sentences are not replayed.
           if (!error.partial || !this.current(generation, signal, guard) || ++budget.attempts > this.limits.ttsAttempts) throw error;
           generation = this.refence(id);
-          if (generation === null) return { state: 'interrupted' };
+          if (generation === null) return stopped();
           segmentId = crypto.randomUUID();
-          last = this.drained(segmentId, generation);
+          last = track(this.drained(segmentId, generation));
           sent = await this.stream(part, segmentId, generation, signal, guard, budget, id);
         }
-        if (sent === null) return { state: 'interrupted' };
+        if (sent === null) return stopped();
         chars += weight(part);
       }
       const finished = await this.finished(last, budget.audio);
       if (finished === 'timeout') throw new SpeechError('transport', 'voice_playback_timeout');
-      if (!finished || !this.current(generation, signal, guard)) return { state: 'interrupted' };
+      if (!finished || !this.current(generation, signal, guard)) return stopped();
       this.active = null;
       this.notify('output_audio_buffer.stopped', { response_id: id });
-      return truncated ? { state: 'played', truncated: true } : { state: 'played' };
+      const left = rest(cut);
+      return left ? { state: 'played', rest: left } : { state: 'played' };
     } catch (error) {
-      if (!this.current(generation, signal, () => true)) return { state: 'interrupted' };
+      if (!this.current(generation, signal, () => true)) return stopped();
       this.interrupt();
       return { state: 'failed', reason: error.code || 'voice_speech_failed', kind: error.kind };
     } finally {

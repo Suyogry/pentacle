@@ -1249,3 +1249,96 @@ without a scheme word relies on the opaque rule; the binding call uses its
 own 5 s timeout outside the 8 s read clock. Next: push with Wave 2h, server
 upgrade (web restart only), live check that "what is the assistant doing"
 is answered from the seat.
+
+Field request 2026-12-10 (Wave 2j, speak the complete reply). The operator
+rejected the Wave 2h outcome for long replies: "it should speak complete
+message no matter what". A long assistant reply must be spoken in full, not
+summarized and not ended with a pointer. Retires: the summarizing rewrite,
+`brief()` and its pointer, the speech_truncated update, and the 1,600-character
+clip on spoken text.
+
+Limits found (84f61757..8eda4092): one spoken item is at most 40 s of audio,
+8 segments and 1,600 characters (speaker, contract); the rewrite asked for at
+most 450 characters; the CLI reasoner accepts at most 2,000 characters of
+output; a session allows 120 TTS requests (one per sentence); replies are
+stored clipped to 6,000 characters.
+
+Contract (revised after spec review REJECT, B1-B4 and advisories):
+1. Nothing spoken is dropped for length. `segments()` returns the unspoken
+   remainder (`rest`) when it reaches its segment or character limit, and
+   `Speaker.reply` returns `{ state: 'played', rest }` when it stops between
+   sentences at the audio cap or the segment limits. An interrupted reply
+   returns `{ state: 'interrupted', rest }` starting at the sentence that was
+   playing. The pipeline queues `rest` first in its reading queue, so the next
+   item continues where speech stopped. Length cuts apply to every spoken
+   text: replies of the companion, notices and assistant replies.
+2. Assistant replies are read through a per-session reading queue, one item
+   per idle point. Notices (short server lines; the last four are kept, as
+   today) go first and may be spoken between items. Reading also waits while a
+   presented decision is being read or awaits its answer. The queue holds text,
+   not audio.
+3. Listening rewrite, complete: the reply (markdown stripped) is split at
+   sentence boundaries into parts of at most 1,200 characters (an over-long
+   sentence at a word boundary). Each part gets one tool-less rewrite round
+   (output cap 1,500 tokens) whose instructions require every sentence and
+   detail in order, nothing summarized, shortened or added, changing only how
+   it is written for speech (times and dates in words with their zone, labels
+   as said, no markdown; URLs, hashes and long IDs replaced by a short word
+   such as "a link"). Rewrites run ahead of playback in arrival order, at most
+   one part ahead: part k+1 is rewritten once nothing else waits in the queue
+   (part k has started playing). A rewrite is used only if: completed,
+   no function call, non-empty, at most 2,000 characters, no markdown
+   characters or URLs, no new digit numbers, and at least 70% of the part's
+   word count (markdown not counted; a guard against dropped content, not a
+   fidelity proof). Otherwise, on failure or timeout (15 s), without a spare
+   CLI slot, under a quota block or when the rewrite budget is spent, that
+   part is spoken as written (markdown stripped). "Pentacle replied." and the
+   other state lines prefix the first part only.
+4. Budgets: rewrites have their own session counter (`rewrites`, 300) and do
+   not consume the operator's 120 reasoning rounds. A session allows 1,500 TTS
+   requests (one per sentence; about six replies of 24,000 characters),
+   accepted as the cost bound; past it speech fails as today.
+5. Interruption and control: operator speech over an assistant reply stops
+   playback as today; the reply's unspoken rest, from the interrupted sentence,
+   goes back to the front of the queue and resumes at the next idle point
+   (after the companion answers). Interrupted replies of the companion itself,
+   including the queued overflow of a long one, are not resumed (queue items
+   carry their origin). New tool `pentacle_stop_reading` (no arguments, not a
+   mutation): clears the reading queue, aborts a running rewrite and drops
+   parts rewritten later (a reading epoch), without silencing the current
+   turn's own answer. Instruction: use it when the operator asks to stop
+   reading (it clears every queued reply; there is no per-reply skip). The Stop button and End also clear the queue and
+   abort rewrites. A TTS failure on an item records "Speech unavailable; read
+   the reply." once and clears the rest of the queue.
+6. Session time: playback counts as activity, so a long reading does not hit
+   the 5-minute idle limit. The 30-minute session limit is unchanged: if it
+   ends the session while reading is queued, the update "The voice session
+   reached its time limit before the reply was finished. The rest is on
+   screen." is recorded.
+7. Bounds: replies are stored and read up to 24,000 characters (about 26
+   minutes of speech); a longer reply is read to that point and ends with "The
+   rest of this reply is on screen." `pentacle_reply` still returns at most 6,000 characters (the
+   companion's own reading of a reply on request). The 40 s per-item audio
+   cap is unchanged. The written reply, the updates list and memory keep the
+   stored text.
+
+Validation: RED tests on 8eda4092 for (a) speaker: a reply over the audio cap
+returns `rest` starting at the first unspoken sentence, no clears, whole
+sentences; over the segment limit returns `rest`; within limits no `rest`;
+(b) a 30-sentence reply with the rewrite failing is heard completely, in
+order, with no pointer and no speech_truncated or speech_unavailable update;
+(c) a 3,000-character reply is rewritten in three parts, each spoken, in
+order, prefix once; a rewrite dropping over 30% of words, or adding a number,
+falls back for that part only; (d) a companion reply over the audio cap is
+spoken completely; (e) operator speech during part two resumes from the interrupted sentence
+after the turn; Stop, End and `pentacle_stop_reading` during reading speak
+nothing more of it and start no further rewrites, and the stop-reading turn
+still speaks its answer; a TTS failure clears the rest; (f) two replies stay
+in arrival order with all parts of the first before the second; (g) the
+stored update keeps up to 24,000 characters; (h) session limits: TTS 1,500,
+rewrites 300, rewrites do not consume operator rounds; rewrite request
+max_output_tokens 1,500; (i) playback keeps the session from idle expiry, and
+the session limit during reading records the time-limit update; (j) reading
+waits for a presented decision; (k) a link-heavy rewrite passes the 70%
+check. Mutation controls, independent review, npm and web
+gates, privacy scan, and a live check with a long reply.

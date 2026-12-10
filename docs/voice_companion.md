@@ -438,29 +438,54 @@ Answers go to the assistant through the normal task path; you can follow up on a
 request from an earlier conversation within 7 days. A bare "yes" or "no" is not
 sent on its own. Say what it answers, for example "for point one, yes".
 
-### Replies rewritten for listening
+### Replies rewritten for listening and read completely
 
-When the assistant replies to a voice request, the companion first rewrites the
-reply for listening with one extra request to the configured reasoning model. The
-rewrite has no tools and sees only that reply: no history, memory or other replies.
-Clock times and dates become words with their time zone as written ("two oh nine in
-the morning, UTC"; "December eighth"), option labels are spelled as said ("one A"),
-and markdown, IDs and links are dropped. The "Pentacle replied." line stays
-server-written.
+Every assistant reply to a voice request is spoken completely, however long it is.
+Nothing is summarized and nothing is cut off for length.
 
-The rewrite aims at about 30 seconds of speech: longer replies are summarized to
-what you must know or do, and it says the rest is in the written reply. It is
-spoken only if it has no tool call, no markdown or links, is at most 520
-characters and six sentences, and introduces no digit number that is not in the
-reply. That check guards against invented figures only; it does not prove that
-nothing was dropped. Otherwise, or if the request fails, times out (15 s), would
-exceed the session's reasoning budget, would take the last free CLI slot, or
-reasoning is quota-blocked, the reply's first sentences are spoken (at most five,
-within 450 characters), followed by "The rest is in the written reply." Stop
-also cancels a running rewrite. A usage-limit error from a rewrite
-blocks reasoning as a turn's would. Replies are spoken in arrival order; Stop or End
-while a rewrite runs drops it. The written reply, the updates list, memory and
-`pentacle_reply` keep the assistant's exact text.
+The companion splits the reply (markdown removed) into parts of at most 1,200
+characters at sentence boundaries and rewrites each part for listening with one
+extra request to the configured reasoning model. A rewrite has no tools and sees
+only its part: no history, memory or other replies. It keeps every sentence and
+detail in order and changes only how things are written: clock times and dates
+become words with their time zone as written ("two oh nine in the morning, UTC";
+"December eighth"), option labels are spelled as said ("one A"), markdown is
+dropped, and links, hashes and long IDs become a short phrase such as "a link".
+The next part is rewritten once the previous one starts playing, so at most one
+rewritten part waits ahead. The "Pentacle replied."
+line is spoken before the first part only.
+
+A rewrite is used only if it has no tool call, no markdown or links, is at most
+2,000 characters, keeps at least 70% of the part's words, and introduces no digit
+number that is not in the part. These checks guard against invented figures and
+dropped content; they are not a proof of fidelity. Otherwise, or if the request
+fails, times out (15 s), would take the last free CLI slot, reasoning is
+quota-blocked, or the session's 300 rewrites are used up, that part is spoken as
+written. Rewrites do not use the 120 reasoning requests kept for your turns. A
+usage-limit error from a rewrite blocks reasoning as a turn's would.
+
+Speech plays in items of up to about 40 seconds. When an item reaches that limit,
+speech ends between sentences and the rest continues as the next item, so long
+text, including the companion's own replies, is never dropped. Replies play in
+arrival order: every part of one reply before the next reply. Short server notices
+may play between items, and reading waits while a spoken question awaits your
+answer.
+
+If you speak during an assistant reply, it pauses. After the companion answers you, reading
+resumes from the sentence that had not finished playing. The companion's own
+answers are not resumed when you speak over them. Say "stop reading" (the
+`pentacle_stop_reading` tool) to clear everything still to be read. The Stop button and End also
+clear it and cancel running rewrites. If speech fails, "Speech unavailable; read
+the reply." is recorded once and the rest of the reading is dropped. Playback
+counts as activity, so a long reading does not hit the five-minute idle limit.
+The 30-minute session limit still applies: if it ends the session during reading,
+"The voice session reached its time limit before the reply was finished. The rest
+is on screen." is recorded.
+
+Replies are stored and read up to 24,000 characters (about 26 minutes of speech);
+a longer reply ends with "The rest of this reply is on screen." The
+written reply, the updates list and memory keep that text; `pentacle_reply`
+returns at most 6,000 characters of it.
 
 ### The assistant's activity
 
@@ -526,14 +551,15 @@ voice is not biometric authentication.
   seconds. After 20 seconds without one, effects refuse; after 25 seconds, voice
   closes.
 - At most two active sessions per host and six starts per minute; 30-minute
-  absolute and five-minute idle limits. Per session at most 120 transcriptions,
-  120 spoken segments, 120 reasoning requests and 120 turns. Utterances are at
+  absolute and five-minute idle limits (playback counts as activity). Per session
+  at most 120 transcriptions, 1,500 spoken segments, 120 reasoning requests, 300
+  listening rewrites and 120 turns. Utterances are at
   most 60 seconds; a group at most four utterances and 60 seconds of audio.
-- Replies are spoken as at most 8 sentence segments (1,600 characters) and 40
-  seconds of audio. Speech ends between sentences before the audio limit;
-  anything not spoken is reported as "Spoken in part" with the full text on
-  screen. The companion keeps its own replies to about 30 seconds and reads long
-  text in parts, offering to continue. Speech
+- Each spoken item is at most 8 sentence segments (1,600 characters) and 40
+  seconds of audio. Speech ends between sentences before the audio limit and the
+  rest continues as the next item, so nothing is dropped for length. The
+  companion keeps its own replies to about 30 seconds and reads long text in
+  parts, offering to continue. Speech
   requests have first-byte (3 s cloud, 1.5 s local), stall (2 s), attempt (45 s) and reply (60 s)
   deadlines. At most 2 seconds of audio is queued ahead of playback.
 - Raw audio stays in memory and is discarded after recognition, failure or End.

@@ -12,7 +12,7 @@ const { Transport } = require('./speech/transport');
 const { loadProfiles, reasoningProfile } = require('./speech/profiles');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
-const { speakable } = require('./speech/conversation');
+const { speakable, passages } = require('./speech/conversation');
 const { readActivity } = require('./voice_activity');
 
 const uuid = () => crypto.randomUUID();
@@ -22,24 +22,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ACTIVE = new Set(['connecting', 'listening', 'speaking']);
 const questionMaterial = q => ({ question_id: q.question_id, producer_stream_id: q.producer_stream_id,
   producer_generation: q.producer_generation, state: q.state, expires_at: q.expires_at, envelope: q.envelope });
-const spoken = text => clipped(text, 1600).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
-// The deterministic spoken form of a long reply: at most five whole sentences
-// within 450 characters, then a pointer to the written reply. With the prefix
-// and the pointer that is about 520 characters (about 34 s of speech) and at
-// most seven of the speaker's eight segments.
-const BRIEF = 450, BRIEF_SENTENCES = 5;
-function brief(text) {
-  const all = spoken(text);
-  const parts = all.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g)?.map(s => s.trim()).filter(Boolean) || [];
-  if (all.length <= BRIEF && parts.length <= BRIEF_SENTENCES) return all;
-  let out = '', count = 0;
-  for (const sentence of parts) {
-    if (count >= BRIEF_SENTENCES || (out ? out.length + 1 : 0) + sentence.length > BRIEF) break;
-    out += (out ? ' ' : '') + sentence; count++;
-  }
-  if (!out) out = all.slice(0, all.lastIndexOf(' ', BRIEF) > 0 ? all.lastIndexOf(' ', BRIEF) : BRIEF);
-  return out + ' The rest is in the written reply.';
-}
+// Replies are stored and read up to REPLY_CHARS; markdown is stripped for speech.
+const REPLY_CHARS = 24000;
+const spoken = text => String(text).replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 // Companion memory (Wave 2g): the assistant's replies to voice requests and
 // the operator's own voice conversations, owner-scoped, data only.
 const REPLY_STATES = new Set(['reply_received', 'outcome_reported', 'waiting_for_operator']);
@@ -208,7 +193,7 @@ class VoiceCompanion {
       state: 'connecting', created: this.now(), expires_at: new Date(this.now() + this.config.maxSessionMs).toISOString(),
       last_activity: this.now(), call_id: null });
     const runtime = { record, link: null, pipeline: null, closing: false, decision: null,
-      lastControl: this.now(), abort: new AbortController(), playbackEpoch: 0, quiet: false };
+      lastControl: this.now(), abort: new AbortController(), playbackEpoch: 0, readingEpoch: 0, quiet: false };
     this.live.set(key, runtime);
     const creation = (async () => {
       try {
@@ -339,6 +324,7 @@ class VoiceCompanion {
     if (name === 'pentacle_status') return this.agentStatus();
     if (name === 'pentacle_decisions') return this.questions(r.record.owner);
     if (name === 'pentacle_reply') return this.reply(r.record.owner, args.reply_id);
+    if (name === 'pentacle_stop_reading') return this.stopReading(r);
     if (name === 'pentacle_activity') {
       // One read in flight at a time: concurrent asks share its result.
       this.activityRead ||= readActivity({ chat: this.chat, assistant: this.config.assistant, now: this.now(),
@@ -518,26 +504,40 @@ class VoiceCompanion {
     }
   }
   queueNotice(r, text) { if (!r.closing) r.pipeline?.say(clipped(text, 1600)); }
-  // Wave 2h: speak an assistant reply as a listening rewrite, in arrival
-  // order per session. Dropped if Stop or End happened since it arrived; the
-  // deterministic text is spoken whenever no rewrite is made or accepted.
+  // Waves 2h and 2j: speak an assistant reply completely, rewritten for
+  // listening part by part, in arrival order per session. Rewrites run ahead
+  // of playback; each part falls back to its text as written. Parts are
+  // dropped after Stop, End or stop-reading.
   announce(r, line, text) {
-    const epoch = r.playbackEpoch;
+    const epoch = r.playbackEpoch, reading = r.readingEpoch;
+    const dropped = () => r.closing || r.quiet || r.playbackEpoch !== epoch || r.readingEpoch !== reading;
     const job = (r.announcing || Promise.resolve()).then(async () => {
-      let words = null;
-      const p = r.pipeline;
-      if (!r.closing && !r.quiet && r.playbackEpoch === epoch && p && !this.quotaBlocked('reasoning')
-          && (!this.responses.spare || this.responses.spare()) && p.count('responses')) {
-        // Stop aborts the rewrite so its reasoning slot frees at once.
-        const stop = r.rewriting = new AbortController();
-        try { words = await speakable({ responses: this.responses, text, owner: r.record.owner, signal: AbortSignal.any([r.abort.signal, stop.signal]) }); }
-        catch (error) { if (error?.kind === 'quota') this.blockQuota('reasoning', error.until); }
-        finally { if (r.rewriting === stop) r.rewriting = null; }
+      const parts = passages(spoken(text));
+      for (let index = 0; index < parts.length; index++) {
+        // Rewrite the next part only once the previous one has started playing.
+        if (index) await r.pipeline?.room();
+        if (dropped()) return;
+        let words = null;
+        const p = r.pipeline;
+        if (p && !this.quotaBlocked('reasoning') && (!this.responses.spare || this.responses.spare()) && p.count('rewrites')) {
+          // Stop aborts the rewrite so its reasoning slot frees at once.
+          const stop = r.rewriting = new AbortController();
+          try { words = await speakable({ responses: this.responses, text: parts[index], owner: r.record.owner, signal: AbortSignal.any([r.abort.signal, stop.signal]) }); }
+          catch (error) { if (error?.kind === 'quota') this.blockQuota('reasoning', error.until); }
+          finally { if (r.rewriting === stop) r.rewriting = null; }
+        }
+        if (dropped()) return;
+        if (!r.closing) r.pipeline?.read((index ? '' : line) + (words || parts[index]));
       }
-      if (r.closing || r.quiet || r.playbackEpoch !== epoch) return;
-      this.queueNotice(r, line + (words || brief(text)));
     });
     r.announcing = this.track(job.catch(() => {}));
+  }
+  // Clears what is still to be read; the current turn's own answer is spoken.
+  stopReading(r) {
+    r.readingEpoch++;
+    r.rewriting?.abort();
+    r.pipeline?.clearReading();
+    return { state: 'reading_stopped', work_continues: true };
   }
   onDaemonFrame(frame) {
     const events = Array.isArray(frame.events) ? frame.events : frame.event ? [frame.event] : frame.type === 'chat.event' ? [frame] : [];
@@ -553,11 +553,12 @@ class VoiceCompanion {
         const state = kind === 'result' ? 'outcome_reported' : kind === 'question' ? 'waiting_for_operator'
           : event.raw.response_state === 'acknowledged' ? 'acknowledged' : 'reply_received';
         this.store.put('update', key, request.owner, { conversation_id: request.conversation_id, request_id: request.request_id,
-          kind: kind || 'reply', state, text: clipped(event.text, 6000), created: this.now() });
+          kind: kind || 'reply', state, text: clipped(event.text, REPLY_CHARS), created: this.now() });
         const line = state === 'outcome_reported' ? 'Pentacle reported a result. ' : state === 'waiting_for_operator'
           ? 'Pentacle has a question for you. ' : 'Pentacle replied. ';
         for (const r of this.live.values()) {
-          if (r.record.conversation_id === request.conversation_id) this.announce(r, line, event.text);
+          if (r.record.conversation_id === request.conversation_id) this.announce(r, line, clipped(event.text, REPLY_CHARS)
+            + (event.text.length > REPLY_CHARS ? ' The rest of this reply is on screen.' : ''));
         }
       }
     }
@@ -610,6 +611,7 @@ class VoiceCompanion {
         this.track(this.closeSession(r.record.id, r.record.owner, 'voice_control_lease_expired')); continue;
       }
       if (this.now() >= Date.parse(r.record.expires_at) || this.now() - r.record.last_activity > this.config.idleMs) {
+        if (r.pipeline?.reading.length || r.pipeline?.readingNow) this.update(r, 'speech', 'The voice session reached its time limit before the reply was finished. The rest is on screen.', 'speech_session_limit');
         this.track(this.closeSession(r.record.id, r.record.owner, 'voice_session_expired')); continue;
       }
       r.pipeline?.tick();
