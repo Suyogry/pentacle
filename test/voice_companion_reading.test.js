@@ -182,6 +182,8 @@ test('Wave 2j: saying stop reading clears the rest; the turn still answers; End 
   await until(() => heard(api).includes('Okay, stopped reading.'), 'answer', 8000); await f.idle();
   await new Promise(r => setTimeout(r, 1000));
   assert.ok(!heard(api).includes(parts[1].split(' is waiting')[0] + ' is waiting'), 'the part being rewritten is dropped');
+  const afterAnswer = heard(api).slice(heard(api).indexOf('Okay, stopped reading.') + 'Okay, stopped reading.'.length);
+  assert.doesNotMatch(afterAnswer.split('Pentacle replied. A new reply.')[0], /Item \d+ is waiting/, 'nothing queued is read after the answer');
   assert.ok(!heard(api).includes('Item 89 is waiting'), 'the rest is not read');
   assert.equal(f.messages.length, 1, 'stop reading sends nothing to the assistant');
   // A new reply after stop-reading is read again.
@@ -297,4 +299,20 @@ test('Wave 2j: a publication without text does not stop the rest of its frame', 
   f.service.onDaemonFrame({ type: 'stream_events', events: [event(undefined, 1), event('After the empty one.', 2)] });
   await until(() => heard(api).includes('Pentacle replied. After the empty one.'), 'second publication read'); await f.idle();
   assert.equal(f.store.list('update').filter(u => u.state === 'reply_received').length, 2);
+});
+
+test('Wave 2j: Stop clears replies already queued, and a later turn does not bring them back', async t => {
+  const api = await fakeOpenAI(t); const f = fixture(t, { api });
+  const { session, publish } = await asked(f, api);
+  f.link().playbackDelay = 600;
+  publish('First queued reply.'); publish('Second queued reply.');
+  await until(() => heard(api).includes('First queued reply.') && f.runtime().pipeline.reading.length > 0, 'second reply queued', 8000);
+  f.service.stopSpeaking(session.session_id, 'owner');
+  f.link().playbackDelay = 5;
+  api.script.length = 0;
+  api.script.push({ output: [message('Next answer.')] });
+  f.say('Something else.');
+  await until(() => heard(api).includes('Next answer.'), 'next turn'); await f.idle();
+  await new Promise(r => setTimeout(r, 300));
+  assert.ok(!heard(api).includes('Second queued reply.'));
 });
