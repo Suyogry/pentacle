@@ -165,13 +165,15 @@ test('Wave 2k: memory and pentacle_reply show what was spoken; pentacle_reply re
   assert.equal(view.total_chars, long.length);
   assert.ok(f.service.reply('owner', replyUpdate(f).id).text === long.slice(0, 10000));
   // Multibyte text is bounded at 16 KB of UTF-8 too.
-  const wide = 'Ünïcödé détails für den Bericht — ✓ '.repeat(400).trim();
+  // Three bytes per character: 10,000 characters would be about 30 KB.
+  const wide = 'Ünïcödé ' + '確認済みの詳細です。'.repeat(1500);
   api.script.push({ output: [message('A summary in short.')] });
   publish(wide);
   await until(() => heard(api).includes('A summary in short.'), 'second summary', 8000); await f.idle();
   const second = f.store.list('update').filter(u => u.state === 'reply_received').find(u => u.text.startsWith('Ünïcödé'));
   const wideView = f.service.reply('owner', second.id);
-  assert.ok(Buffer.byteLength(wideView.text) <= 16 * 1024, 'bytes ' + Buffer.byteLength(wideView.text));
+  assert.ok(Buffer.byteLength(wideView.text) <= 16 * 1024 && Buffer.byteLength(wideView.text) > 16 * 1024 - 4, 'bytes ' + Buffer.byteLength(wideView.text));
+  assert.ok(wideView.text.length < 10000, 'the byte bound applied before the character bound');
   assert.ok(wide.startsWith(wideView.text) && !wideView.text.endsWith('\uFFFD'));
   assert.equal(wideView.truncated, true);
 });
