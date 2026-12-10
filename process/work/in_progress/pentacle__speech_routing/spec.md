@@ -1342,3 +1342,21 @@ the session limit during reading records the time-limit update; (j) reading
 waits for a presented decision; (k) a link-heavy rewrite passes the 70%
 check. Mutation controls, independent review, npm and web
 gates, privacy scan, and a live check with a long reply.
+
+Wave 2j checkpoint: final candidate 34f1b0e2 (df272851 implementation,
+e797b3f7 repair, 34f1b0e2 tests; parent 8eda4092). Spec review REJECT (B1 idle
+expiry during reading, B2 512-token rewrite cap, B3 rewrites spending the turn
+budget, B4 no voice stop), repaired; re-review ACCEPT WITH ADVISORIES (origin of
+queued overflow, at most one part rewritten ahead, no "skip", note past 24,000
+characters), all taken. Implementation review ACCEPT WITH ADVISORIES; its
+non-string publication text finding (a TypeError skipped the rest of a frame)
+was fixed in e797b3f7 with a test that fails on df272851. Mutation controls run
+in a separate worktree: 28 mutants, 27 caught; J25 (the quiet guard in read())
+is equivalent because announce() checks dropped() before read()
+(wave2j-negative-controls.log). Gates on 34f1b0e2: npm-test pass
+(voice_companion_reading 22 s, memory 23 s, server 37 s), web-gate pass
+(gate-2j-final-*). Tracked, not done: a resumed sentence over 400 characters may
+split at a different word; a rewrite slower than the playing part leaves a
+short pause; the 30-minute session limit can still end a very long reading.
+Next: push with the user's go-ahead, server upgrade (web restart only), live
+check with a long reply (heard completely, pauses and resumes, "stop reading").
