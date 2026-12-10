@@ -73,7 +73,7 @@ const cut = (value, max) => {
 const QUESTION = /\?["')\]]*$/;
 const LIST = /^\s*(?:[-*+•]|\d+[a-z]?[.)]|[a-z][.)])\s+\S/i;
 const ASK = /\b(?:waiting on you|please (?:confirm|approve|choose|pick|decide|reply|answer|review)|let me know (?:which|whether|what|if (?:i|we) should)|needs? your|your (?:decision|approval|call|go-ahead))\b/i;
-const ANSWER = /^(?:because|since|due to|it (?:was|is|turned out)|that(?:'s| is| was) because|the (?:reason|cause|answer|problem|issue|short answer) (?:is|was)|turns out|answer:)/i;
+const ANSWER = /^(?:because|since|due to|that(?:'s| is| was) because|the (?:reason|cause|answer|problem|issue|short answer) (?:is|was)|turns out|answer:)/i;
 const COURTESY = /^(?:please\s+)?let me know[.!]?$|^(?:many )?(?:thanks|thank you|cheers)\b[^.!?]*[.!]?$|\bif you (?:have|need) (?:any )?(?:questions|concerns|anything)\b|\blet me know if (?:you|anything)\b/i;
 // The reply's ask to the operator, verbatim: "It asks: ..." for questions,
 // "It needs: ..." for a needed action, then any option list; '' for none.
@@ -112,7 +112,7 @@ function asks(raw, waiting = false) {
   }
   let need = -1;
   for (let i = items.length - 1; i >= 0 && need < 0; i--) if (!items[i].list && ASK.test(items[i].text) && !COURTESY.test(items[i].text)) need = i;
-  if (need < 0 && waiting) for (let i = items.length - 1; i >= 0 && need < 0; i--) if (!items[i].list && !COURTESY.test(items[i].text)) need = i;
+  if (need < 0 && waiting) for (let i = items.length - 1; i >= 0 && need < 0; i--) if (!items[i].list && !COURTESY.test(items[i].text) && !ANSWER.test(items[i].text)) need = i;
   if (need < 0) return '';
   const said = cut(items[need].text, NEED_CHARS);
   return 'It needs: ' + said + options(need, ASK_CHARS - said.length);

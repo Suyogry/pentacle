@@ -48,6 +48,12 @@ test('asks: questions from the last paragraph, verbatim and bounded; else a need
     assert.equal(asks(body + '\n\nWhich one, 1a or 1b? I recommend 1a.\n\nThanks!', waiting), 'It asks: Which one, 1a or 1b?');
     assert.equal(asks(body + '\n\nWhich one, 1a or 1b? I recommend 1a.\n\n- 1a: roll back\n- 1b: keep', waiting), 'It asks: Which one, 1a or 1b? Options: 1a: roll back 1b: keep');
   }
+  for (const waiting of [false, true]) {
+    assert.equal(asks('Done.\n\nCan you approve the PR? It is ready for review.', waiting), 'It asks: Can you approve the PR?');
+    assert.equal(asks('Done.\n\nShould I merge it? It was approved by CI.', waiting), 'It asks: Should I merge it?');
+    assert.equal(asks('Done.\n\nCould you check the logs? It is in /var/log.', waiting), 'It asks: Could you check the logs?');
+  }
+  assert.equal(asks('Why did it fail? Because the cache was stale.', true), 'It needs: Why did it fail?', 'an answer sentence is never the needed action');
   assert.equal(asks('All done.\n\nThanks!', true), 'It needs: All done.', 'a thank-you is never the needed action');
   assert.equal(asks('Run this:\n\n```sql\nselect * from t where id = ?\n```'), '', 'code is not an ask');
   assert.equal(asks('Plan below.\n\nWaiting on you: approve the migration window or pick another time.'),

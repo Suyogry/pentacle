@@ -1396,7 +1396,7 @@ making "yes" ambiguous; advisories 1, 2, 4, 5, 7 taken):
    markdown stripped. Searching from the end:
    - Questions: sentences ending in "?" (closing quotes or brackets allowed)
      unless the next sentence of the same paragraph starts like an answer
-     ("Because...", "The cause was..."). The rule errs toward speaking a
+     ("Because...", "The cause was..."; not "It is...", which usually gives context for a request). The rule errs toward speaking a
      possible question, never toward dropping one: "Which option, 1a or 1b?
      I recommend 1a." is an ask in any of the three paragraphs, and an earlier
      rhetorical question may be spoken (implementation review B1 and its
