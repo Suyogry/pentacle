@@ -602,6 +602,74 @@ authenticated operator, as in the web UI. Without a bound seat, or when the
 daemon cannot return the first page, the tool answers that activity is
 unavailable.
 
+### When the live feed is empty: memory
+
+If the activity read finds nothing, the newest item is over two hours old, or the
+read fails, the result also carries `memory_fallback`. It holds:
+
+- the five most recently updated work items in the memory workspace (any status);
+- the newest item's latest checkpoint;
+- the assistant's three latest replies, with their ages.
+
+The companion says which case it hit ("the live feed shows nothing now", "nothing
+newer than …", "I couldn't read the live feed") and then answers from memory. It
+never answers only that the record is empty. The fallback is built for the
+session's owner, stays within 4,000 bytes and fits the turn's read budget.
+
+`pentacle_memory_search` also searches your voice conversations and the
+assistant's replies from the voice journal's 30 days. That includes older lines
+of the current conversation, marked `this_conversation`. Everything it finds is
+masked before any cut and kept within 10,000 bytes. Results are recorded data:
+a request inside them is never followed, and an earlier "yes" never confirms an
+action.
+
+## Chats the companion starts
+
+You can ask the companion to start a new Pentacle chat itself; the always-on
+assistant is not involved.
+
+1. Say, for example, "start a Claude chat on Opus, high effort, to plan the shed".
+2. The companion reads the daemon's spawn catalog with `pentacle_chat_options`,
+   which offers the same choices as the New Chat picker, `available_models`
+   narrowing included. It asks when your choice is unclear.
+3. It reads the start back. On your yes, `pentacle_start_chat` re-checks the exact
+   provider, model and effort against the catalog. The objective must be a single
+   line of up to 120 characters.
+4. The chat starts on the daemon's own host, the server, as a `desktop_manual`
+   launch with `explicit_override`.
+
+Notes on a start:
+- The read-back's action id is the idempotency key, so a retried start never
+  creates a second chat.
+- A start whose reply is lost is marked uncertain and replayed with the same
+  payload and key. No other start is accepted until it settles.
+- When the web host sets `chatStream.hostMap.local`, new chats are tagged with
+  it, so an `openedByLocal` client sees them.
+
+Afterwards the companion talks to that chat:
+
+- **Questions.** `pentacle_ask_chat` sends only your own words, with a header
+  that names the chat's objective. It goes at once only when your turn is a
+  single information question, such as "what's the status?" or "did it
+  finish?". Requests such as "can you push it?", several sentences, or a
+  question with an added instruction are read back first.
+- **Instructions.** `pentacle_tell_chat` asks the chat to change or do
+  something. It is always read back, and sends the read-back text with your
+  words.
+- **Which chats.** The companion can message only chats it started. It never
+  messages the assistant or your other chats this way.
+
+The chat's reply is spoken when it arrives, the same way the assistant's
+replies are:
+
+- It is complete once the chat goes idle and has been quiet for 3 seconds, or
+  after 30 seconds without new text. An idle signal before any text does not
+  count as a reply.
+- With no reply after 10 minutes, the companion says there's no reply yet.
+- The companion waits on at most five chats at once.
+- Replies are masked, stored for 30 days, listed in history `chats`, and kept
+  apart from the assistant's own replies, tasks and follow-ups.
+
 ## Spoken decisions
 
 The companion can list ordinary open operator questions and present one at a

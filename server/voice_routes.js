@@ -62,10 +62,13 @@ async function body(req) {
 // Runs during web host startup. An invalid voice configuration disables voice
 // with its stable reason (shown to authenticated users and logged once); it
 // never stops the host or its other features.
-function createVoiceRoutes({ auth, chat, env = process.env, service, config, log = line => console.warn(line) }) {
+function createVoiceRoutes({ auth, chat, env = process.env, service, config, openedByHostId = null, log = line => console.warn(line) }) {
   let companion = null; let setupError = null;
   try {
     config = config || readVoiceConfig(env);
+    // Wave 2n: chats the companion starts carry the identity this web host's own
+    // openedByLocal subscription filter matches, so they stay visible to it.
+    if (openedByHostId && !config.openedByHostId) config = { ...config, openedByHostId };
     if (config.enabled && !auth) throw new VoiceError('voice_authentication_required', 503);
     companion = config.enabled ? service || new VoiceCompanion({ config, chat, env }) : null;
   } catch (error) {

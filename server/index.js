@@ -578,7 +578,7 @@ async function main(argv = process.argv.slice(2)) {
     });
   }
 
-  voiceRoutes = createVoiceRoutes({ auth, chat: chatStreamClient });
+  voiceRoutes = createVoiceRoutes({ auth, chat: chatStreamClient, openedByHostId: CONFIG.chatStream?.hostMap?.local || null });
   CONFIG.features = { ...(CONFIG.features || {}), voiceCompanion: !!voiceRoutes.companion };
 
   const configJson = ccHandlers.publicConfig();
