@@ -2256,3 +2256,175 @@ survivors were killed by added cases; the S1 disconnected guard was removed as
 unreachable (equivalent mutant). Follow-up, not in this wave (advisory 1): the web
 host's session rows omit `presumed_dead_at`, and a seat on an unreachable host keeps
 its last `pane_alive`; the seat check should also treat an offline host as offline.
+
+## Wave 2p: voice messages through the speech routes
+
+Operator decision: keep recorded voice messages and the live companion as separate
+features, and let them share one speech engine. A voice message is transcribed through
+the companion's STT profiles (the route the router would choose). The managed Whisper
+mic backend stays as the fallback, so a voice message never depends on the companion
+being up, and live companion turns always come first.
+
+Today the daemon verb `transcribe_blob` sends the uploaded M4A or WAV to the mic backend
+(`POST /transcribe?prompt_profile=fleet`, 120 s timeout). The client waits at most 120 s
+for the verb (main/chat_stream_client.js). The companion's router takes PCM16 mono
+24 kHz utterances of at most 60 s.
+
+### Contract (revised after spec review B1, B2)
+
+M1. **Internal route.**
+- The web host serves `POST /api/voice/v1/internal/message-transcribe`, but only when
+  voice is enabled and `PENTACLE_VOICE_MESSAGE_TOKEN_FILE` is set. Otherwise the route
+  answers 404 `voice_route_not_found`.
+- It is handled before the public `authorize` step.
+- A request is refused 403 `voice_internal_refused` when either holds:
+  - it carries any of `Origin`, `Sec-Fetch-Site`, `Tailscale-User-Login`,
+    `X-Forwarded-For`, `X-Forwarded-Host` or `X-Forwarded-Proto`;
+  - its single `Host` is not `127.0.0.1`, `localhost` or `[::1]` with the socket's
+    local port.
+- This route-local check is stricter than `loopbackRequestAllowed` in
+  server/index.js. That function lives in the host entry point, and importing it
+  here would be circular.
+- The bearer token is the security boundary. A request is refused 401
+  `voice_authentication_required` unless it carries exactly one
+  `Authorization: Bearer <token>` that matches the token file's trimmed contents under
+  a timing-safe compare.
+  - The file is read with `privateFile` on each request, so a rotated token takes
+    effect at once.
+  - An unsafe or unreadable file is also a 401.
+- Content-Type must be `audio/mp4` or `audio/wav`, otherwise 415
+  `voice_audio_type_unsupported`. The body is at most 16 MiB (413
+  `voice_request_limit`) and is read with a 30 s timeout.
+- Deployment acceptance (private receipt): a request to this path through the
+  tailnet name is refused.
+
+M2. **Live first.**
+- The route answers 503 `voice_message_busy` in any of these cases:
+  - any companion call is live or being created;
+  - another message is in flight.
+
+  It answers 503 `voice_message_unavailable` when no STT route is usable.
+- The live check runs before the body is decoded and again before each chunk. A
+  call that starts mid-message stops the message, with 503 `voice_message_busy`, at
+  the next chunk.
+- So a live utterance waits behind at most one in-flight chunk. Message chunks never
+  queue behind live audio.
+
+M3. **Decode.**
+- ffmpeg is spawned without a shell. The binary is `PENTACLE_VOICE_FFMPEG`, an absolute
+  path, or `ffmpeg` when unset.
+- The body is written to a private temporary copy (a fresh mode-0700 directory
+  holding a mode-0600 file). The copy is removed after decoding, whatever the
+  outcome. A pipe cannot be used because MP4 takes often keep their index after the
+  audio, which ffmpeg cannot read from a pipe; a real-ffmpeg smoke test found this
+  during implementation.
+- Arguments: `-nostdin -hide_banner -loglevel error -i <copy> -f s16le -ac 1 -ar 24000 pipe:1`,
+  with stdin ignored. Decoding has a 20 s limit.
+- Output above 10 minutes of audio kills ffmpeg and returns 413 `voice_message_too_long`.
+- A nonzero exit, timeout or no output returns 422 `voice_message_decode_failed`, and
+  a timeout also kills ffmpeg.
+- An odd trailing byte is dropped.
+
+M4. **Chunks.**
+- Audio of at most 55.5 s is one chunk.
+- Longer audio is cut into windows of 55 s. Each cut falls at the start of the quietest
+  20 ms frame (lowest mean absolute sample; the earliest wins ties) within the last 5 s
+  of the window.
+- A remainder under 0.5 s joins the last chunk, so no chunk exceeds 55.5 s. That fits
+  the 3 MiB adapter cap and the 60 s local service cap.
+
+M5. **Transcription, isolated from live state.**
+- `router.transcribeMessage(chunk, { group, signal, timeoutMs })` is new, and live
+  `router.transcribe` is unchanged.
+  - It picks a route once per message group: local if `localUsable('stt')`, else cloud
+    if `cloudUsable('stt')`, else it throws unavailable.
+  - It never falls back between routes inside a message.
+  - It does not call `record()`, so local Health, the verified set and the cloud quota
+    block are untouched. A failing message can never open the local circuit or block
+    cloud for live turns.
+  - It returns `{ text, route }`.
+- The route transcribes chunks in order, each with a 20 s timeout. The whole message,
+  decode included, must finish within 45 s, otherwise 504 `voice_message_deadline`.
+- A chunk reported empty (`voice_speech_empty_transcript`) adds nothing.
+- Any other chunk failure fails the whole message: 502 `voice_message_stt_failed`, with
+  the speech error code in `reason`. No partial text is returned.
+- Success returns 200 with:
+  - `text`: chunk texts trimmed and joined by single spaces;
+  - `duration_s`: decoded seconds, rounded to 0.01;
+  - `route`;
+  - `model`: `speech-route:<route>`.
+- All empty chunks give 200 with empty text.
+- Transcripts and audio are never logged or persisted by the route.
+- Documented tradeoff: on the cloud route a long message uses cloud STT.
+  Messages do not record a quota failure, so they fall back to Whisper each time
+  instead of blocking cloud for live turns.
+
+M6. **Daemon budget.**
+- `transcribe_blob` tries the speech route first only when both
+  `PENTACLE_VOICE_MESSAGE_STT_URL` (http on a loopback IP literal, otherwise ignored)
+  and `PENTACLE_VOICE_MESSAGE_TOKEN_FILE` are set.
+- The token is read on each call. The route attempt has a 50 s timeout.
+- On a 200 with a JSON object whose `text` is a string, the verb returns
+  `{text, duration_s, model, vocabulary_version: ''}`.
+- On any other outcome it falls back to the mic backend, with `prompt_profile=fleet`
+  and today's error mapping.
+- The Whisper timeout becomes the rest of a 115 s verb budget, with a 10 s floor. This
+  keeps the verb inside the client's 120 s wait.
+- If Whisper still has not finished, the verb returns `backend_unavailable`, as for any
+  Whisper timeout today. A retry of the same take hits the blob_sha cache once a result
+  exists.
+- Idempotency, request binding and the cache are unchanged.
+- Known tradeoff: the fleet vocabulary prompt applies only on Whisper.
+
+M7. **Docs.** Document the route, the settings, live-first, and the tradeoffs in the voice
+companion docs and the example config, with no private values.
+
+### Tests
+- P1: the route refuses each proxy or browser header and a wrong Host, and requires a
+  token. A missing, wrong or doubled token gets 401, and so does an unsafe token
+  file. A wrong type gets 415. A rotated token works at once. It answers 404 when the
+  token file setting is unset.
+- P2: ffmpeg runs with the exact argv and no shell. Covers decode failure, no output,
+  a timeout (which kills ffmpeg), too long (which kills ffmpeg) and an odd byte.
+- P3: chunk cuts and the tail merge; no chunk exceeds 55.5 s.
+- P4: chunks are transcribed in order under one group and joined. An empty chunk is
+  skipped; a failure fails the whole message; the deadline applies; a concurrent
+  message is busy.
+- P5: a live call before or during a message makes it busy (before decode, and at the
+  next chunk).
+- P6: `transcribeMessage` picks the route once per group and never falls back. It
+  leaves Health, verified and the quota block untouched; two failing message calls
+  leave local ready. Live `transcribe` still uses 15/3/12 s.
+- P7 (pytest): the speech route is tried first. It falls back on a connection error,
+  non-200, bad JSON, a missing token or a non-loopback URL. With the settings unset,
+  today's path is unchanged. A hanging route still leaves Whisper inside the 115 s
+  budget (fake clock). The cache and request binding hold.
+
+### Deployment (private, not in the repo)
+- Generate a token file on the server.
+- Set the web host env (`PENTACLE_VOICE_MESSAGE_TOKEN_FILE`) and restart pentacle-web.
+- Set the daemon drop-in (`PENTACLE_VOICE_MESSAGE_STT_URL`, the token file).
+  Restarting pentacle-daemon stops running agents, so it needs the operator's word.
+- Acceptance receipts:
+  - the tailnet-name request is refused;
+  - a voice message is transcribed on the speech route;
+  - with the route stopped, a voice message falls back to Whisper.
+
+Wave 2p spec review: REJECT (B1 health and capacity, B2 budget), then ACCEPT WITH ADVISORIES
+after the revision above. Adopted: a client disconnect aborts ffmpeg and the in-flight
+chunk (the request's close signal); the docs say a live utterance that starts during a
+chunk may miss its 3 s local budget and go to cloud for that one turn; the fallback
+receipt records that a refused connection falls back at once.
+
+Wave 2p implementation review: ACCEPT WITH ADVISORIES, no blocker. All six were adopted:
+1. ffmpeg's demuxer is pinned by the declared type (`-f mov` or `-f wav`), with
+   `-protocol_whitelist file` and a `file:` input. A crafted playlist cannot make it read
+   anything but the copy.
+2. Stale `pentacle-voice-message-*` copies older than 10 minutes, left by a crash, are
+   removed when the route starts.
+3. A relative `PENTACLE_VOICE_FFMPEG` disables only the message route, and the reason is
+   logged.
+4. The daemon's 115 s budget runs from verb entry.
+5. The route URL must name its port, otherwise the daemon does not use it.
+6. Wording: the live check runs before the body is read and before each chunk. The
+   first chunk check follows decoding.

@@ -37,6 +37,7 @@ class Router {
     this.blocked = new Set();   // cloud profile ids blocked by terminal quota until restart
     this.verified = new Set();  // profile ids with at least one successful request
     this.groups = new WeakMap(); // STT group -> { local }
+    this.messageGroups = new WeakMap(); // Wave 2p: voice message group -> route
     this.replies = new Map();   // TTS reply id -> { route, moved }
   }
   // ---- eligibility ------------------------------------------------------
@@ -96,6 +97,21 @@ class Router {
       this.record(r.cloud, null);
       return text;
     } catch (error) { this.record(r.cloud, error); throw error; }
+  }
+  // Wave 2p: one chunk of a recorded voice message. The route is chosen once
+  // per message and never falls back inside it; nothing is recorded, so a
+  // message can never change local Health, the verified set or the cloud quota
+  // block that live turns depend on. The daemon falls back to Whisper instead.
+  async transcribeMessage(audio, { group = {}, signal, timeoutMs = STT.localMs } = {}) {
+    let route = this.messageGroups.get(group);
+    if (!route) {
+      route = this.localUsable('stt') ? 'local' : this.cloudUsable('stt') ? 'cloud' : null;
+      if (!route) throw this.unavailable('stt');
+      this.messageGroups.set(group, route);
+    }
+    const adapter = route === 'local' ? this.routes.stt.localAdapter : this.routes.stt.cloudAdapter;
+    try { return { text: await adapter.transcribe(audio, { signal, timeoutMs }), route }; }
+    catch (error) { if (error && typeof error === 'object') error.route = route; throw error; }
   }
   // ---- TTS --------------------------------------------------------------
   replyState(reply) {

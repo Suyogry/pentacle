@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { VoiceError, readVoiceConfig } = require('./voice_config');
 const { VoiceCompanion, digest } = require('./voice_companion');
+const { createMessageTranscriber, PATH: MESSAGE_PATH } = require('./voice_message_stt');
 
 const PREFIX = '/api/voice/v1';
 const isVoicePath = p => p === '/voice' || p.startsWith('/voice/') || p === '/api/voice' || p.startsWith('/api/voice/');
@@ -62,7 +63,7 @@ async function body(req) {
 // Runs during web host startup. An invalid voice configuration disables voice
 // with its stable reason (shown to authenticated users and logged once); it
 // never stops the host or its other features.
-function createVoiceRoutes({ auth, chat, env = process.env, service, config, openedByHostId = null, log = line => console.warn(line) }) {
+function createVoiceRoutes({ auth, chat, env = process.env, service, config, openedByHostId = null, log = line => console.warn(line), spawn }) {
   let companion = null; let setupError = null;
   try {
     config = config || readVoiceConfig(env);
@@ -75,6 +76,14 @@ function createVoiceRoutes({ auth, chat, env = process.env, service, config, ope
     setupError = error instanceof VoiceError ? error.code : 'voice_startup_failed';
     log('[voice] disabled: ' + setupError);
   }
+  // Wave 2p: the daemon's voice-message route; live calls always come first.
+  // A bad ffmpeg setting disables only this route, never the companion.
+  const ffmpeg = config?.ffmpeg || 'ffmpeg';
+  const ffmpegOk = ffmpeg === 'ffmpeg' || path.isAbsolute(ffmpeg);
+  if (companion && config?.messageTokenFile && !ffmpegOk) log('[voice] message route disabled: voice_ffmpeg_invalid');
+  const messages = companion && config?.messageTokenFile && ffmpegOk ? createMessageTranscriber({ speech: companion.speech,
+    live: () => companion.live.size > 0 || companion.creating.size > 0, tokenFile: config.messageTokenFile,
+    ffmpeg, ...(spawn ? { spawn } : {}) }) : null;
   const controlInflight = new Map();
   const control = (owner, id, operation, request) => {
     if (!/^[0-9a-f-]{36}$/.test(request.request_id || '') || Object.keys(request).join() !== 'request_id') throw new VoiceError('voice_request_id_required');
@@ -103,6 +112,11 @@ function createVoiceRoutes({ auth, chat, env = process.env, service, config, ope
     },
     close: () => companion?.close(),
     async handle(req, res) {
+      // Handled before public authorization: loopback-only and token-guarded.
+      if (req.url === MESSAGE_PATH) {
+        if (messages) { await messages.handle(req, res); return; }
+        json(res, 404, { error: 'voice_route_not_found' }); return;
+      }
       if (!companion) {
         let authed = false;
         try { authed = !!setupError && !!auth && auth.isAuthed(req); } catch { authed = false; }

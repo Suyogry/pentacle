@@ -11,13 +11,13 @@ import urllib.request
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}", re.ASCII)
 
 
-def read_token():
+def read_token(variable="MIC_AUTH_TOKEN_FILE"):
     """Read an explicit owner-only credential; no anonymous or inline fallback."""
-    filename = os.environ.get("MIC_AUTH_TOKEN_FILE", "")
+    filename = os.environ.get(variable, "")
     if os.name != "posix":
         raise ValueError("Microphone credentials require POSIX file permissions; use WSL on Windows")
     if not filename or not Path(filename).is_absolute():
-        raise ValueError("MIC_AUTH_TOKEN_FILE must name an absolute private token file")
+        raise ValueError(variable + " must name an absolute private token file")
     try:
         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:

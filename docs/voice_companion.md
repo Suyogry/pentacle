@@ -92,6 +92,11 @@ export PENTACLE_VOICE_CLOUD_TTS_MODEL=<speech-model>
 export PENTACLE_VOICE_CLOUD_TTS_VOICE=<voice-name>
 # Optional: the private memory workspace the companion may read (see Memory).
 export PENTACLE_VOICE_MEMORY_ROOT=<private-memory-workspace>
+# Optional: transcribe recorded voice messages through these speech routes
+# (see Voice messages). The same private token file is given to the daemon.
+export PENTACLE_VOICE_MESSAGE_TOKEN_FILE=<private-message-token-file>
+# Optional: an absolute ffmpeg path; `ffmpeg` on PATH is used otherwise.
+export PENTACLE_VOICE_FFMPEG=/usr/bin/ffmpeg
 ```
 
 Replace every value with your own. No model or voice is chosen for you: a missing
@@ -742,6 +747,58 @@ This answers existing task questions; it adds no generic shell or SQL approval
 system. Signed lifecycle designation/revocation and biometric consent remain
 unchanged. A trusted authenticated phone identifies the device, not the speaker;
 voice is not biometric authentication.
+
+## Voice messages
+
+Recorded voice messages from the mobile app and the live companion are separate
+features that share one speech engine. A voice message is transcribed through the
+companion's speech-to-text profiles. The managed Whisper mic backend is the
+fallback, so voice messages keep working when the companion is off, busy or not
+configured.
+
+**Setup.** Create a private token file on the server, owned by the user that runs
+both the web host and the daemon, mode `0600`, holding 32 to 256 URL-safe random
+characters. Give it to both processes:
+
+- **Web host:** `PENTACLE_VOICE_MESSAGE_TOKEN_FILE=<file>`. Optionally set
+  `PENTACLE_VOICE_FFMPEG` to an absolute ffmpeg path.
+- **Daemon:** `PENTACLE_VOICE_MESSAGE_TOKEN_FILE=<file>` and
+  `PENTACLE_VOICE_MESSAGE_STT_URL=http://127.0.0.1:<web-host-port>`.
+
+The daemon uses the speech route only when both are set. The URL must be a
+loopback HTTP origin that names its port. Restarting the daemon stops the agents it runs.
+
+**How it works.**
+
+- **Order.** The daemon's `transcribe_blob` posts the take to
+  `POST /api/voice/v1/internal/message-transcribe` on the web host.
+- **Access.** That route accepts only direct loopback requests carrying the bearer
+  token. It refuses anything with browser or proxy headers, so it is not reachable
+  through the tailnet name.
+- **Decoding and chunks.** The web host decodes the take with ffmpeg to 24 kHz mono
+  PCM. It cuts the audio into chunks of at most 55.5 s at quiet points and
+  transcribes them in order on one route.
+- **Isolation.** Message transcription never changes the speech health, verified
+  state or cloud quota block that live calls depend on, and it never falls back
+  between routes inside a message.
+- **Live calls come first.**
+  - The route refuses a message while a companion call is live or starting.
+  - It stops a message at its next chunk if a call starts.
+  - A live utterance that starts during a chunk can wait for that chunk. It may
+    then miss its 3 s local budget, and that one turn goes to cloud.
+- **Fallback.** Any route failure falls back to Whisper with the fleet vocabulary
+  prompt. A refused connection falls back at once.
+- **Time.** The route attempt is capped at 50 s and Whisper gets the rest of a
+  115 s budget, inside the app's 120 s wait.
+
+**Tradeoffs.**
+
+- The fleet vocabulary prompt applies only on the Whisper fallback.
+- On a cloud speech-to-text route a long message uses cloud transcription. A
+  message never records a cloud quota failure, so it falls back to Whisper each
+  time instead of blocking cloud for live calls.
+- Transcripts and audio are not logged or stored by the route. ffmpeg reads a
+  private temporary copy of the take, which is removed as soon as decoding ends.
 
 ## Bounds, recovery and privacy
 

@@ -476,6 +476,11 @@ from the existing upload protocol and `mime` (`audio/mp4` or `audio/wav`). It
 reads the stored blob and calls the managed loopback mic backend's
 `POST /transcribe?prompt_profile=fleet`. The daemon never loads an ASR model.
 A disabled mic feature or unreachable backend returns `backend_unavailable`.
+When `PENTACLE_VOICE_MESSAGE_STT_URL` and `PENTACLE_VOICE_MESSAGE_TOKEN_FILE` are
+both set, the daemon first tries the voice companion's speech route (see
+[voice messages](voice_companion.md#voice-messages)). On any failure it falls back
+to the mic backend within one 115 s budget. A route result carries
+`model: speech-route:<route>` and an empty `vocabulary_version`.
 
 Success: `transcribe_blob.ok {request_id, text, duration_s, model,
 vocabulary_version}`. Error: `transcribe_blob.error {request_id, error_code}`,

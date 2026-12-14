@@ -61,6 +61,9 @@ function readVoiceConfig(env = process.env) {
     cloudTtsVoice: name('PENTACLE_VOICE_CLOUD_TTS_VOICE', 'tts_voice'),
     mediaURL: loopbackURL(env.PENTACLE_VOICE_MEDIA_URL || 'http://127.0.0.1:7798'),
     mediaTokenFile: env.PENTACLE_VOICE_MEDIA_TOKEN_FILE || null,
+    // Wave 2p: the daemon's voice-message route (token checked per request).
+    messageTokenFile: env.PENTACLE_VOICE_MESSAGE_TOKEN_FILE || null,
+    ffmpeg: env.PENTACLE_VOICE_FFMPEG || 'ffmpeg',
     keyFile: env.PENTACLE_VOICE_OPENAI_KEY_FILE || null,
     // Wave 2l: the private memory workspace the companion may read (optional).
     memoryRoot: env.PENTACLE_VOICE_MEMORY_ROOT || env.PENTACLE_MEMORY_ROOT || null,

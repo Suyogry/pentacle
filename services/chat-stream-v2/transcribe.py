@@ -33,12 +33,13 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "mic-server"))
-from mic_http import make_request, open_request
+from mic_http import local_url, make_request, open_request, read_token
 from typing import Any, Callable
 
 from sessions import VerbError
@@ -50,6 +51,13 @@ CACHE_TTL_S = 600.0  # 10 minutes, content-addressed by blob_sha
 #: this (M4A ~240 KB/min), so anything larger is treated as too_long.
 MAX_BLOB_BYTES = 16 * 1024 * 1024
 BACKEND_TIMEOUT_S = 120.0
+#: Wave 2p: voice messages try the companion's speech route first. The route
+#: attempt and the Whisper fallback share one budget inside the client's 120 s wait.
+MESSAGE_ROUTE_PATH = "/api/voice/v1/internal/message-transcribe"
+MESSAGE_TOKEN_VARIABLE = "PENTACLE_VOICE_MESSAGE_TOKEN_FILE"
+ROUTE_TIMEOUT_S = 50.0
+VERB_BUDGET_S = 115.0
+WHISPER_FLOOR_S = 10.0
 
 #: The verb accepts the two container types the mock recorder and WAV fixtures
 #: produce; faster-whisper / the MLX adapter decode M4A (audio/mp4) directly.
@@ -95,6 +103,45 @@ def _urllib_post(url: str, *, data: bytes, content_type: str, timeout: float) ->
         raise ConnectionError("Microphone backend or private credential is unavailable") from exc
 
 
+def resolve_speech_route() -> str | None:
+    """The speech route's loopback origin, or ``None`` when it is not configured.
+
+    Both ``PENTACLE_VOICE_MESSAGE_STT_URL`` (a loopback HTTP origin) and the
+    token file setting are required; anything else leaves today's Whisper path.
+    """
+    url = os.environ.get("PENTACLE_VOICE_MESSAGE_STT_URL", "").strip()
+    if not url or not os.environ.get(MESSAGE_TOKEN_VARIABLE, "").strip():
+        return None
+    try:
+        origin = local_url(url)
+        # The web host checks the Host port, so the origin must name it.
+        return origin if urllib.parse.urlsplit(origin).port else None
+    except ValueError:
+        return None
+
+
+def _speech_post(base: str, *, data: bytes, content_type: str, timeout: float) -> tuple[int, bytes]:
+    """Blocking POST to the web host's message route with its private token.
+
+    No proxies or redirects. A transport failure or an unreadable token raises
+    ``ConnectionError``; an HTTP error status is returned as data.
+    """
+    try:
+        token = read_token(MESSAGE_TOKEN_VARIABLE)
+        req = urllib.request.Request(local_url(base) + MESSAGE_ROUTE_PATH, data=data, method="POST", headers={
+            "Content-Type": content_type, "Content-Length": str(len(data)), "Authorization": "Bearer " + token})
+        with open_request(req, timeout=timeout) as resp:
+            return int(resp.getcode() or 0), resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read()
+        except Exception:  # noqa: BLE001 - best effort error body
+            body = b""
+        return int(exc.code), body
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        raise ConnectionError("Speech route or its private credential is unavailable") from exc
+
+
 class Transcriber:
     """Idempotent, content-addressed proxy to the managed mic backend route."""
 
@@ -105,8 +152,12 @@ class Transcriber:
         mic_api: Callable[[], str | None] | str | None = resolve_mic_api,
         http_post: Callable[..., tuple[int, bytes]] = _urllib_post,
         clock: Callable[[], float] = time.monotonic,
+        speech_route: Callable[[], str | None] = resolve_speech_route,
+        speech_post: Callable[..., tuple[int, bytes]] = _speech_post,
     ) -> None:
         self._blobs = blob_store
+        self._speech_route = speech_route
+        self._speech_post = speech_post
         self._mic_api = mic_api
         self._http_post = http_post
         self._clock = clock
@@ -140,6 +191,7 @@ class Transcriber:
         return result
 
     async def transcribe_blob(self, *, request_id: str, blob_sha: str, mime: str) -> dict[str, Any]:
+        started = self._clock()  # the verb budget runs from entry, like the client's wait
         request_id = str(request_id or "").strip()
         if not request_id:
             raise VerbError("bad_request", "request_id is required")
@@ -174,7 +226,7 @@ class Transcriber:
                 return self._remember_result(request_id, blob_sha, mime, cached)
 
             data = await self._read_blob(blob_sha)
-            result = await self._call_backend(data=data, mime=mime)
+            result = await self._transcribe(data=data, mime=mime, started=started)
             self._cache[blob_sha] = (self._clock() + CACHE_TTL_S, result)
             return self._remember_result(request_id, blob_sha, mime, result)
 
@@ -198,14 +250,44 @@ class Transcriber:
             # blob_corrupt or any other integrity failure
             raise VerbError("transcribe_failed", f"blob integrity error: {reason}") from exc
 
-    async def _call_backend(self, *, data: bytes, mime: str) -> dict[str, Any]:
+    async def _transcribe(self, *, data: bytes, mime: str, started: float) -> dict[str, Any]:
+        route = self._speech_route()
+        if not route:
+            return await self._call_backend(data=data, mime=mime)
+        result = await self._call_speech_route(route, data=data, mime=mime)
+        if result is not None:
+            return result
+        left = VERB_BUDGET_S - (self._clock() - started)
+        return await self._call_backend(data=data, mime=mime, timeout=max(WHISPER_FLOOR_S, left))
+
+    async def _call_speech_route(self, route: str, *, data: bytes, mime: str) -> dict[str, Any] | None:
+        """The companion's speech route; ``None`` on any failure (Whisper follows)."""
+        try:
+            status, body = await asyncio.to_thread(
+                self._speech_post, route, data=data, content_type=mime, timeout=ROUTE_TIMEOUT_S,
+            )
+            if status != 200:
+                return None
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:  # noqa: BLE001 - every route failure falls back
+            return None
+        if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+            return None
+        return {
+            "text": payload["text"],
+            "duration_s": _as_float(payload.get("duration_s")),
+            "model": str(payload.get("model") or ""),
+            "vocabulary_version": "",
+        }
+
+    async def _call_backend(self, *, data: bytes, mime: str, timeout: float = BACKEND_TIMEOUT_S) -> dict[str, Any]:
         base = self._resolve_mic_api()
         if not base:
             raise VerbError("backend_unavailable", "mic backend is disabled (features.mic off)")
         url = f"{base}/transcribe?prompt_profile={PROMPT_PROFILE}"
         try:
             status, body = await asyncio.to_thread(
-                self._http_post, url, data=data, content_type=mime, timeout=BACKEND_TIMEOUT_S,
+                self._http_post, url, data=data, content_type=mime, timeout=timeout,
             )
         except ConnectionError as exc:
             raise VerbError("backend_unavailable", f"mic backend unreachable: {exc}") from exc
