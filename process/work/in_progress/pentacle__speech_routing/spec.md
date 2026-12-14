@@ -1697,3 +1697,38 @@ an "It asks:" item, or while an action is pending, is a turn; an STT failure
 while held promotes; one STT call per held utterance; (g) reading items appear in the
 conversation history. Mutation controls, independent review, npm and web
 gates, privacy scan (fixtures use synthetic memory only), and a live check.
+
+Checkpoint 2026-12-13 (Wave 2l): final candidate 6ecf5dc1 (first candidate
+f1cf935c). The implementation review rejected f1cf935c on two points, both
+reproduced and fixed:
+- B1: a memory read was cut before masking, so a secret at the
+  8,000-character cut was partly readable. The read now masks the whole
+  document first.
+- B2: the confirmation check stripped digits and non-Latin words, so
+  "yes, 3" confirmed. Only punctuation is now ignored.
+
+Re-review: ACCEPT, with advisories noted:
+- `pendingAction()` lapses an action as a side effect;
+- the briefing reads the daemon every 60 s.
+
+A confirm-group check that could not be reached was removed; a mutant
+showed it was equivalent. A read-back takes the turn's single action slot.
+
+Evidence is under the review directory's `wave2l/`:
+- RED on 53c550da: 13 of 14 fail. The decision-interrupt preservation
+  control passes, as it should.
+- RED for the review fixes on f1cf935c.
+- Mutation controls: 34/34 caught on 6ecf5dc1 (28/33 on the first run; the
+  survivors were covered by new tests).
+- Voice and speech suites: 560+ pass.
+- Gates on 6ecf5dc1: npm-test pass (attempt 42899c02); web-gate pass
+  (attempt 610089c7).
+- Privacy scan: 0 hits.
+
+Next: push on the operator's word, then upgrade the server (web host restart
+only; set PENTACLE_VOICE_MEMORY_ROOT if the memory workspace differs from
+PENTACLE_MEMORY_ROOT). Live check:
+- a memory question is answered without a request;
+- an action is read back and sent on "yes";
+- "mhm" during a reply does not interrupt;
+- a lookup gets a holding line.
