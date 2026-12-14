@@ -14,6 +14,8 @@ const RESULTS = 8, SUMMARY = 300, SEARCH_CHARS = 6000;
 const REFUSED = /(?:^|\/)(?:_artifacts|\.git|\.venv|node_modules)(?:\/|$)/;
 const STOP = new Set(['a', 'an', 'the', 'of', 'to', 'in', 'on', 'for', 'and', 'or', 'is', 'are', 'was', 'what', 'my', 'me',
   'i', 'about', 'did', 'do', 'we', 'it', 'that', 'this', 'with', 'from', 'at', 'by']);
+const LATEST = '[Latest checkpoint]\n';
+const CHECKPOINT = /^(?:#+\s*)?(?:[\w ]+ )?checkpoint\b/i;
 const words = text => String(text || '').toLowerCase().split(/[^a-z0-9]+/).filter(w => w && !STOP.has(w));
 const clipBytes = (text, max) => Buffer.byteLength(text) <= max ? text
   : Buffer.from(text).subarray(0, max).toString('utf8').replace(/�+$/, '');
@@ -70,6 +72,24 @@ class MemoryReader {
     }
     return { results, matches: scored.length };
   }
+  // Wave 2m: the most recently updated work items (any status), else the
+  // newest documents; and the last checkpoint paragraph of one document.
+  recent(count = 5) {
+    // Newest first; a missing updated_at sorts last; ties by doc_id.
+    const stamp = e => typeof e.updated_at === 'string' ? e.updated_at : '';
+    const newest = list => [...list].sort((a, b) => (!stamp(a) - !stamp(b)) || stamp(b).localeCompare(stamp(a)) || a.id.localeCompare(b.id));
+    const all = this.entries();
+    const work = all.filter(e => /(?:^|\/)work\//.test(e.path) || e.type === 'spec');
+    return newest(work.length ? work : all).slice(0, count).map(e => ({ doc_id: e.id, title: mask(e.title, Infinity).slice(0, 120),
+      status: e.status || null, updated_at: e.updated_at || null }));
+  }
+  checkpoint(docId) {
+    const text = this.read(docId).text;
+    // A cut document already leads with its latest checkpoint.
+    if (text.startsWith(LATEST)) return text.slice(LATEST.length).split(/\n\s*\n/)[0].trim().slice(0, 1200);
+    const paragraphs = text.split(/\n\s*\n/).filter(p => CHECKPOINT.test(p.trim()));
+    return paragraphs.length ? paragraphs.at(-1).trim().slice(0, 1200) : null;
+  }
   // One catalogued document, confined to the root.
   read(docId) {
     const root = this.realRoot();
@@ -93,8 +113,8 @@ class MemoryReader {
     if (masked.length > READ_CHARS || Buffer.byteLength(masked) > READ_BYTES) {
       // A work item's latest checkpoint comes first when the file is cut.
       const paragraphs = masked.split(/\n\s*\n/);
-      const checkpoint = [...paragraphs].reverse().find(p => /^(?:#+\s*)?(?:[\w ]+ )?checkpoint\b/i.test(p.trim()));
-      if (checkpoint) text = '[Latest checkpoint]\n' + checkpoint.trim() + '\n\n[Document start]\n' + masked;
+      const checkpoint = [...paragraphs].reverse().find(p => CHECKPOINT.test(p.trim()));
+      if (checkpoint) text = LATEST + checkpoint.trim() + '\n\n[Document start]\n' + masked;
     }
     const clippedText = clipBytes(text.slice(0, READ_CHARS), READ_BYTES);
     return { doc_id: entry.id, title: mask(entry.title, 300), type: entry.type || null, status: entry.status || null,
@@ -103,4 +123,4 @@ class MemoryReader {
   }
 }
 
-module.exports = { MemoryReader, READ_CHARS, READ_BYTES };
+module.exports = { MemoryReader, READ_CHARS, READ_BYTES, words };
