@@ -25,9 +25,9 @@ function workspace(t, { work = 2, notes = [] } = {}) {
     entries.push({ id, path: rel, title: meta.title, type: meta.type || 'note', status: meta.status || 'stable',
       summary: meta.summary || '', tags: [], updated_at: meta.updated_at || '2026-12-01' });
   };
-  for (let i = 0; i < work; i++) add('work_' + i, `work/in_progress/item_${i}/spec.md`, { title: 'Garden shed plan ' + i, type: 'spec', status: 'in_progress',
+  for (let i = 0; i < work; i++) add('work_' + i, `work/in_progress/item_${i}/spec.md`, { title: 'Garden shed plan ' + i + ' ' + 'w'.repeat(100), type: 'spec', status: 'in_progress',
     updated_at: '2026-12-1' + (i % 10) }, 'Checkpoint: buy timber.');
-  for (const [id, title, body] of notes) add(id, `docs/personal/${id}.md`, { title, summary: title }, body);
+  for (const [id, title, body, meta = {}] of notes) add(id, `docs/personal/${id}.md`, { title, summary: title, ...meta }, body);
   fs.mkdirSync(path.join(root, 'catalog'));
   fs.writeFileSync(path.join(root, 'catalog/documents.json'), JSON.stringify(entries));
   fs.writeFileSync(path.join(root, 'catalog/archive.json'), '[]');
@@ -69,8 +69,10 @@ test('Wave 2l: instructions carry answer-first, actions through the assistant, r
 // ---- (b) briefing --------------------------------------------------------
 test('Wave 2l: the briefing names open questions, promises, active work and the memory catalog, within 3,000 bytes', async t => {
   const api = await fakeOpenAI(t);
-  const f = fixture(t, { api, memory: workspace(t, { work: 40, notes: [['pref_tea', 'Tea preference', 'Green tea.']] }) });
-  daemon(f);
+  // Newer notes and finished work must not crowd out active work.
+  const f = fixture(t, { api, memory: workspace(t, { work: 40, notes: [['pref_tea', 'Tea preference', 'Green tea.', { updated_at: '2026-12-31' }],
+    ['done_fence', 'Fence repair', 'Done.', { type: 'spec', status: 'completed', updated_at: '2026-12-30' }]] }) });
+  daemon(f, { owed: Array.from({ length: 20 }, (_, i) => ({ title: 'Promise ' + i + ' ' + 'p'.repeat(200) })) });
   f.questions([{ question_id: 'q1', state: 'open', title: 'Approve the shed budget?', envelope: { title: 'Approve the shed budget?', body: 'x', options: [] } }]);
   await f.start(); const r = f.runtime();
   await until(() => r.briefing, 'briefing built at start');
@@ -78,10 +80,11 @@ test('Wave 2l: the briefing names open questions, promises, active work and the 
   const { briefing } = historyOf(request);
   assert.ok(Buffer.byteLength(JSON.stringify(briefing)) <= 3000, 'bounded');
   assert.deepEqual(briefing.open_questions, ['Approve the shed budget?']);
-  assert.match(briefing.owed[0], /Send the shed quote/);
+  assert.match(briefing.owed[0], /^Promise 0 p+/);
+  assert.ok(briefing.owed.length < 8 || briefing.work.length < 12, 'trimmed to fit');
   assert.ok(briefing.work.length >= 1 && briefing.work.length <= 12);
   assert.ok(briefing.work.every(w => w.status === 'in_progress' && /Garden shed plan/.test(w.title)));
-  assert.equal(briefing.memory.documents, 41);
+  assert.equal(briefing.memory.documents, 42);
   assert.deepEqual(briefing.unavailable, []);
 });
 
@@ -137,12 +140,14 @@ test('Wave 2l: a request is read back and sent only on a plain yes in the next t
   const [held] = toolOutputs(readBack);
   assert.equal(held.state, 'confirmation_needed'); assert.equal(held.sent, false);
   assert.equal(f.messages.length, 0, 'nothing sent');
+  await until(() => api.tts.join(' ').includes('I will ask it to book the plumber for Friday. Go ahead?'), 'the model\'s read-back is spoken');
   const id = r.pendingAction.action_id;
   const [same] = await turn(f, api, 'Hmm, let me think.', [{ output: [message('Take your time.')] }]);
   assert.deepEqual(historyOf(same).pending_action.words, 'Book the plumber for Friday.', 'the pending action is in history');
-  // The thinking turn used up the window: a yes now is too late.
+  // The thinking turn used up the window: a yes now is too late, and the action is gone from history.
   const [, late] = await turn(f, api, 'Yes.', [{ output: [fnCall('pentacle_confirm_action', { action_id: id })] }, { output: [message('That lapsed.')] }]);
   assert.equal(toolOutputs(late)[0].error, 'voice_action_confirmation_expired');
+  assert.equal(historyOf(api.responses.at(-2)).pending_action, undefined, 'a lapsed action is not shown as pending');
   assert.equal(f.messages.length, 0);
   // Fresh: proposed, then confirmed in the next turn.
   await turn(f, api, 'Book the plumber for Friday.', [{ output: [fnCall('pentacle_request')] }, { output: [message('Go ahead?')] }]);
@@ -169,14 +174,15 @@ test('Wave 2l: more than a plain yes amends and reads back again; cancel and lap
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   await f.start(); const r = f.runtime();
   await turn(f, api, 'Archive the old photos.', [{ output: [fnCall('pentacle_request')] }, { output: [message('Go ahead?')] }]);
-  for (const words of ['Yes, and also delete the branch.', 'Yeah no.']) {
+  for (const words of ['Yes, and also delete the branch.', 'Yeah no.', 'Yes, 3.', 'Ok 10:30.', 'Yes 好的 删除.', 'Yes yes okay sure go ahead.']) {
     const id = r.pendingAction.action_id;
     const [, out] = await turn(f, api, words, [{ output: [fnCall('pentacle_confirm_action', { action_id: id })] }, { output: [message('Read back again. Go ahead?')] }]);
     const o = toolOutputs(out)[0];
     assert.equal(o.state, 'confirmation_needed', words); assert.equal(o.amended, true);
     assert.equal(f.messages.length, 0, words + ' sends nothing');
   }
-  assert.equal(r.pendingAction.words, 'Archive the old photos.\n[Correction] Yes, and also delete the branch.\n[Correction] Yeah no.');
+  assert.equal(r.pendingAction.words, 'Archive the old photos.\n[Correction] Yes, and also delete the branch.\n[Correction] Yeah no.'
+    + '\n[Correction] Yes, 3.\n[Correction] Ok 10:30.\n[Correction] Yes 好的 删除.\n[Correction] Yes yes okay sure go ahead.');
   // A new request in the confirming turn amends too.
   const [, amended] = await turn(f, api, 'Only the ones from 2019.', [{ output: [fnCall('pentacle_request')] }, { output: [message('Go ahead?')] }]);
   assert.equal(toolOutputs(amended)[0].amended, true);

@@ -86,19 +86,20 @@ class MemoryReader {
     if (!stat.isFile() || stat.size > MAX_FILE) throw new VoiceError('voice_memory_document_refused', 403);
     const body = fs.readFileSync(real, 'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim();
     const total = body.length;
-    let text = body;
-    if (total > READ_CHARS || Buffer.byteLength(body) > READ_BYTES) {
+    // Masked over the whole text first, so a secret is never cut below the
+    // length its pattern needs.
+    const masked = mask(body, Infinity);
+    let text = masked;
+    if (masked.length > READ_CHARS || Buffer.byteLength(masked) > READ_BYTES) {
       // A work item's latest checkpoint comes first when the file is cut.
-      const paragraphs = body.split(/\n\s*\n/);
+      const paragraphs = masked.split(/\n\s*\n/);
       const checkpoint = [...paragraphs].reverse().find(p => /^(?:#+\s*)?(?:[\w ]+ )?checkpoint\b/i.test(p.trim()));
-      if (checkpoint) text = '[Latest checkpoint]\n' + checkpoint.trim() + '\n\n[Document start]\n' + body;
+      if (checkpoint) text = '[Latest checkpoint]\n' + checkpoint.trim() + '\n\n[Document start]\n' + masked;
     }
-    // Masking may shorten the text; truncation is judged on the cuts alone.
-    const masked = mask(text, READ_CHARS);
-    const clippedText = clipBytes(masked, READ_BYTES);
+    const clippedText = clipBytes(text.slice(0, READ_CHARS), READ_BYTES);
     return { doc_id: entry.id, title: mask(entry.title, 300), type: entry.type || null, status: entry.status || null,
       updated_at: entry.updated_at || null, archived: !entry.active, text: clippedText,
-      truncated: text.length > READ_CHARS || clippedText.length < masked.length, total_chars: total };
+      truncated: clippedText.length < text.length, total_chars: total };
   }
 }
 

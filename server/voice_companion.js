@@ -39,7 +39,9 @@ const ACTIONS = new Set(['pentacle_request', 'pentacle_follow_up', 'pentacle_ans
 // A plain agreement of at most five words; anything else amends the action.
 const AFFIRM = /^(?:(?:yes|yeah|yep|sure|okay|ok|please|confirm|confirmed|correct|go ahead|do it|send it|please do|that'?s right)\s*)+$/;
 const affirmative = text => {
-  const plain = String(text || '').toLowerCase().replace(/[^a-z' ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // Only punctuation is ignored: a digit or any other word makes it an amend.
+  const plain = String(text || '').toLowerCase().replace(/\u2019/g, "'").replace(/[.,!?;:"\u201c\u201d\u2026\u2014\u2013-]+/g, ' ')
+    .replace(/\s+/g, ' ').trim();
   return !!plain && plain.split(' ').length <= 5 && AFFIRM.test(plain);
 };
 const BARE_ANSWER = { error: 'voice_decision_requires_bound_answer', instruction: 'No action was submitted. If a registered question is pending, '
@@ -419,7 +421,6 @@ class VoiceCompanion {
     const p = this.pendingAction(r);
     if (!p && id && id === r.lapsedAction) throw new VoiceError('voice_action_confirmation_expired', 409);
     if (!p || p.action_id !== id) throw new VoiceError('voice_action_unavailable', 404);
-    if (p.group !== r.groupSeq - 1) { r.pendingAction = null; throw new VoiceError('voice_action_confirmation_expired', 409); }
     if (!affirmative(turn.text)) {
       // More than a plain yes: what was added must be read back too.
       Object.assign(p, { words: p.words + '\n[Correction] ' + turn.text, group: r.groupSeq, expires: this.now() + ACTION_MS });

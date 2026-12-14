@@ -107,3 +107,15 @@ test('Wave 2l: catalogs are re-read when they change', t => {
   assert.equal(m.search('alpha').results.length, 0);
   assert.equal(m.search('beta').results.length, 1);
 });
+
+test('Wave 2l: a secret straddling the 8,000-character cut is masked, never partly read', t => {
+  const w = workspace(t);
+  const token = '3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a3f';
+  const key = 'sk-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4';
+  for (const [id, prefix] of [['hex', 'word '.repeat(1593) + 'api '], ['sk', 'word '.repeat(1598)]]) {
+    const secret = id === 'hex' ? token : key;
+    w.catalog([w.doc(id, `docs/${id}.md`, { title: id }, prefix + secret + ' end.')]);
+    const r = new MemoryReader({ root: w.root }).read(id);
+    for (let n = 8; n <= secret.length; n++) assert.ok(!r.text.includes(secret.slice(0, n)), id + ': no prefix of ' + n);
+  }
+});
