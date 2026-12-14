@@ -64,24 +64,28 @@ test('a cloud host resolving to a private address keeps voice not ready and refu
 test('a valid final group reaches the actual controller once, with original call_id and a server-rendered receipt', async t => {
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   const call = fnCall('pentacle_request');
-  api.script.push({ output: [{ type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] }, call] }, { output: [message('Sent.')] });
+  api.script.push({ output: [{ type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] }, call] },
+    { output: [message('I will ask it to investigate the build without touching production. Go ahead?')] });
   await f.start();
   f.say('Investigate the build, but do not modify production.');
+  await f.confirm();
   await until(() => f.messages.length === 1, 'dispatch');
   await f.idle();
-  assert.match(f.messages[0].text, /Investigate the build, but do not modify production\./);
+  assert.match(f.messages[0].text, /Investigate the build, but do not modify production\.\n\[Operator confirmed: Yes\.\]/);
   assert.equal(f.messages[0].streamId, 'home:assistant');
-  assert.equal(api.responses.length, 2);
+  assert.equal(api.responses.length, 4, 'request round, read-back, confirm round, reply');
   const second = api.responses[1].input;
   assert.ok(second.some(item => item.type === 'reasoning' && item.encrypted_content === 'opaque'), 'opaque reasoning carried');
   const output = second.find(item => item.type === 'function_call_output');
   assert.equal(output.call_id, call.call_id);
-  assert.equal(JSON.parse(output.output).state, 'submitting');
+  assert.equal(JSON.parse(output.output).state, 'confirmation_needed');
+  assert.equal(JSON.parse(api.responses[3].input.find(item => item.type === 'function_call_output').output).state, 'submitting');
   for (const request of api.responses) { assert.equal(request.store, false); assert.equal(request.stream, true); assert.equal(request.max_output_tokens, 512); }
   await until(() => api.tts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech');
+  assert.ok(api.tts.some(text => /Go ahead\?/.test(text)), 'the read-back is spoken');
   assert.ok(!api.tts.includes('Sent.'), 'model completion text after an effect is not spoken');
   assert.equal(f.store.list('request')[0].state, 'accepted');
-  assert.equal(f.link().events.filter(e => e.type === 'conversation.item.input_audio_transcription.completed').length, 1);
+  assert.equal(f.link().events.filter(e => e.type === 'conversation.item.input_audio_transcription.completed').length, 2, 'the request and the yes');
 });
 
 test('out-of-order finals keep capture order and dispatch once only after the whole group is final', async t => {
@@ -90,9 +94,10 @@ test('out-of-order finals keep capture order and dispatch once only after the wh
   api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
   await f.start();
   f.say('Send the report'); await sleep(20); f.say('to the platform team only.');
+  await f.confirm();
   await until(() => f.messages.length === 1, 'dispatch'); await f.idle();
   assert.match(f.messages[0].text, /Send the report\nto the platform team only\./);
-  assert.equal(api.responses.length, 2);
+  assert.equal(api.responses.length, 4);
   assert.equal(api.responses[0].input[0].content[0].text, 'Send the report\nto the platform team only.');
 });
 
@@ -119,6 +124,7 @@ test('a late negation during reasoning fences the earlier snapshot and dispatche
   f.say('Restart the API service.');
   await until(() => api.responses.length === 1, 'first reasoning started');
   f.say("No wait, don't restart it, just check its health.");
+  await f.confirm();
   await until(() => f.messages.length === 1, 'single dispatch'); await sleep(500); await f.idle();
   assert.equal(f.messages.length, 1);
   assert.match(f.messages[0].text, /Restart the API service\.\nNo wait, don't restart it, just check its health\./);
@@ -144,10 +150,12 @@ test('failed, truncated, unsupported and duplicate tool responses cannot dispatc
   api.script.push({ output: [one, two, { ...one }] }, { output: [message('done')] });
   f.say('Deploy the docs site.');
   await until(() => api.responses.length === 6, 'tool rounds'); await f.idle();
-  assert.equal(f.messages.length, 1, 'one canonical dispatch per group');
   const outputs = api.responses[5].input.filter(i => i.type === 'function_call_output');
+  assert.equal(JSON.parse(outputs[0].output).state, 'confirmation_needed');
   assert.equal(JSON.parse(outputs[1].output).error, 'voice_one_action_per_turn');
-  assert.equal(JSON.parse(outputs[2].output).request_id, JSON.parse(outputs[0].output).request_id, 'repeated call_id returns its recorded receipt');
+  assert.equal(JSON.parse(outputs[2].output).action_id, JSON.parse(outputs[0].output).action_id, 'repeated call_id returns its recorded result');
+  await f.confirm();
+  assert.equal(f.messages.length, 1, 'one canonical dispatch per group');
 });
 
 test('an uncertain dispatch is reconciled on a new Start without replay', async t => {
@@ -156,13 +164,14 @@ test('an uncertain dispatch is reconciled on a new Start without replay', async 
   api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
   const first = await f.start();
   f.say('Run the approved analysis.');
+  await f.confirm();
   await until(() => f.store.list('request')[0]?.state === 'uncertain', 'uncertain'); await f.idle();
   await f.service.closeSession(first.session_id, 'owner');
   const second = await f.start('owner', { conversation_id: first.conversation_id });
   f.service.read(second.session_id, 'owner');
   await until(() => f.store.list('request')[0].state === 'accepted', 'reconciled'); await f.idle();
   assert.equal(f.messages.length, 1, 'never resubmitted');
-  assert.equal(api.responses.length, 2);
+  assert.equal(api.responses.length, 4);
 });
 
 test('a no-tool reply is spoken with the client playback epoch and recorded as companion dialogue', async t => {
@@ -295,9 +304,10 @@ test('a readback is synthesized, independently verified and drained before an an
   assert.ok(!f.store.list('input').some(row => row.text === prompt), 'generated audio is never operator input');
   api.script.push({ output: [fnCall('pentacle_answer_decision', { decision_id: r.decision.decision_id })] }, { output: [message('Answered.')] });
   f.say('Yes, allow that read-only query once.');
+  await f.confirm();
   await until(() => f.commands.some(c => c.type === 'prompt.answer'), 'answer'); await f.idle();
   const answers = f.commands.filter(c => c.type === 'prompt.answer');
-  assert.equal(answers.length, 1); assert.equal(answers[0].text, 'Yes, allow that read-only query once.');
+  assert.equal(answers.length, 1); assert.equal(answers[0].text, 'Yes, allow that read-only query once.', 'only the original answer words');
 });
 
 test('a mismatched, interrupted or failed readback never arms the decision', async t => {
@@ -448,8 +458,9 @@ test('changed question content or a vague answer cannot authorize a presented de
   f.questions([question('q3', { envelope: { title: 'Write?', body: 'Allow writes to production?', options: [] } })]);
   api.script.push({ output: [fnCall('pentacle_answer_decision', { decision_id: r.decision.decision_id })] }, { output: [message('Changed.')] });
   f.say('Yes, go ahead.');
-  await until(() => api.responses.length === 3, 'answer round'); await f.idle();
-  assert.equal(JSON.parse(api.responses[2].input.find(i => i.type === 'function_call_output').output).error, 'voice_decision_changed');
+  await f.confirm();
+  assert.equal(JSON.parse(api.responses[4].input.find(i => i.type === 'function_call_output').output).error, 'voice_decision_changed',
+    'the content check binds at confirmation');
   assert.equal(f.commands.filter(c => c.type === 'prompt.answer').length, 0);
 });
 
@@ -513,6 +524,7 @@ test('background publications are spoken as server-rendered notices only for the
   api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
   await f.start();
   f.say('Summarize the incident.');
+  await f.confirm();
   await until(() => f.store.list('request')[0]?.state === 'accepted', 'accepted'); await f.idle();
   const request = f.store.list('request')[0];
   f.service.onDaemonFrame({ type: 'chat.event', stream_id: 'home:assistant', kind: 'ASSIST_TEXT', message_id: 'publication:1',
@@ -597,13 +609,14 @@ test('the Wave 1 authority chain in local-first mode: local STT and TTS, one con
   api.script.push({ output: [call] }, { output: [message('Sent.')] });
   await f.start();
   f.say('Investigate the build, but do not modify production.');
+  await f.confirm();
   await until(() => f.messages.length === 1, 'dispatch');
   await until(() => api.localTts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
   assert.equal(f.messages.length, 1);
   assert.match(f.messages[0].text, /Investigate the build, but do not modify production\./);
-  assert.equal(api.localStt.length, 1, 'recognized locally'); assert.equal(api.stt.length, 0, 'no cloud transcription');
+  assert.equal(api.localStt.length, 2, 'recognized locally'); assert.equal(api.stt.length, 0, 'no cloud transcription');
   assert.deepEqual(api.localTts, api.tts, 'every spoken line synthesized locally');
-  assert.equal(JSON.parse(api.responses[1].input.find(i => i.type === 'function_call_output').output).state, 'submitting');
+  assert.equal(JSON.parse(api.responses[3].input.find(i => i.type === 'function_call_output').output).state, 'submitting');
   assert.equal(f.store.list('request')[0].state, 'accepted');
   assert.ok(mac.requests.every(r => r.host === mac.host), 'exact Host on every local request');
   assert.ok(mac.requests.some(r => r.path === '/health/ready/stt') && mac.requests.some(r => r.path === '/health/ready/tts'));
@@ -616,10 +629,11 @@ test('the Wave 1 authority chain over local Realtime sockets: one controller eff
   api.script.push({ output: [fnCall('pentacle_request')] }, { output: [message('Sent.')] });
   await f.start();
   f.say('Investigate the build, but do not modify production.');
+  await f.confirm();
   await until(() => f.messages.length === 1, 'dispatch');
   await until(() => api.localTts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
   assert.equal(f.messages.length, 1);
-  assert.equal(api.localStt.length, 1, 'recognized locally'); assert.equal(api.stt.length, 0);
+  assert.equal(api.localStt.length, 2, 'recognized locally'); assert.equal(api.stt.length, 0);
   assert.deepEqual(api.localTts, api.tts, 'every spoken line synthesized locally');
   const sockets = mac.requests.filter(r => r.method === 'UPGRADE');
   assert.ok(sockets.length >= 2 && sockets.every(r => r.host === mac.host));
@@ -637,10 +651,11 @@ test('local Realtime failover: a refused socket moves speech to cloud with no ex
   api.script.push({ output: [fnCall('pentacle_request')] }, { output: [message('Sent.')] });
   await f.start();
   f.say('Investigate the build, but do not modify production.');
+  await f.confirm();
   await until(() => f.messages.length === 1, 'dispatch');
   await until(() => api.tts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
   assert.equal(f.messages.length, 1, 'exactly one controller effect');
-  assert.equal(api.stt.length, 1, 'one cloud transcription after the local refusal');
+  assert.equal(api.stt.length, 2, 'cloud transcription after the local refusal, request and yes');
   assert.equal(api.localStt.length, 0); assert.equal(api.localTts.length, 0);
 });
 
@@ -685,8 +700,9 @@ test('the Mac going to sleep mid-session falls back to cloud and the turn comple
   await until(() => api.localTts.includes('First.'), 'local reply'); await f.idle();
   await mac.sleep();
   f.say('Send the summary to the team.');
+  await f.confirm();
   await until(() => f.messages.length === 1, 'dispatch'); await f.idle();
-  assert.equal(api.stt.length, 1, 'the second utterance was recognized on cloud');
+  assert.equal(api.stt.length, 2, 'later utterances were recognized on cloud');
   assert.match(f.messages[0].text, /Send the summary to the team\./);
   assert.ok(api.tts.length > api.localTts.length, 'later speech on cloud');
 });
@@ -698,7 +714,8 @@ const LOCAL_ONLY = { stt: 'local-only', tts: 'local-only' };
 test('Mac-only: local speech and Claude CLI reasoning, no OpenAI key, one controller effect, status without paths', async t => {
   const api = await fakeOpenAI(t); const mac = await localMac(t, api);
   const cli = fakeCli(t, { sequence: [{ events: claudeEvents.ok(STRUCT({ action: 'tool', tool: 'pentacle_request' })) },
-    { events: claudeEvents.ok(STRUCT({ text: 'Sent.' })) }] });
+    { events: claudeEvents.ok(STRUCT({ text: 'I will ask it to investigate the build. Go ahead?' })) },
+    { dynamic: 'confirm' }, { events: claudeEvents.ok(STRUCT({ text: 'Sent.' })) }] });
   const f = fixture(t, { api, local: mac, policy: LOCAL_ONLY, reasoning: { provider: 'claude', cli: cli.path } });
   assert.equal(fs.existsSync(path.join(f.config.stateDir, 'openai.key')), false, 'no key file exists');
   await f.cloudChecked; await f.localReady();
@@ -707,6 +724,9 @@ test('Mac-only: local speech and Claude CLI reasoning, no OpenAI key, one contro
   assert.ok(!JSON.stringify(status).includes(cli.path) && !JSON.stringify(status).includes(cli.dir), 'no CLI path in status');
   await f.start();
   f.say('Investigate the build, but do not modify production.');
+  await until(() => f.runtime()?.pendingAction, 'read-back'); await f.idle();
+  assert.equal(f.messages.length, 0, 'nothing sent before the yes');
+  f.say('Yes.');
   await until(() => f.messages.length === 1, 'dispatch');
   await until(() => api.localTts.some(text => /Pentacle accepted the request/.test(text)), 'receipt speech'); await f.idle();
   assert.equal(f.messages.length, 1, 'exactly one controller effect');
@@ -714,9 +734,10 @@ test('Mac-only: local speech and Claude CLI reasoning, no OpenAI key, one contro
   assert.equal(api.responses.length + api.stt.length, 0, 'no OpenAI reasoning or transcription');
   assert.deepEqual(api.tts, api.localTts, 'every spoken line synthesized locally');
   const records = cli.records();
-  assert.equal(records.length, 2, 'tool round then reply round');
+  assert.equal(records.length, 4, 'request, read-back, confirm and reply rounds');
   assert.ok(records.every(r => !r.argv.join(' ').includes('do not modify production')), 'speech never in argv');
-  assert.ok(records[1].stdin.includes('"tool_result"') && records[1].stdin.includes('submitting'), 'tool result as data');
+  assert.ok(records[1].stdin.includes('"tool_result"') && records[1].stdin.includes('confirmation_needed'), 'tool result as data');
+  assert.ok(records[3].stdin.includes('submitting'), 'sent only after the yes');
 });
 
 test('Mac-only: a CLI usage limit blocks listening until its reset, is said once, and expiry restores ready', async t => {

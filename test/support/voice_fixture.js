@@ -55,7 +55,9 @@ async function fakeOpenAI(t) {
         res.end();
       } else if (req.url === '/v1/responses') {
         const request = JSON.parse(body); api.responses.push(request);
-        const step = api.script.shift();
+        // A function step is resolved when its request arrives (Wave 2l: the pending action id).
+        let step = api.script.shift();
+        if (typeof step === 'function') step = step(request);
         if (!step) { res.writeHead(500); res.end(); return; }
         if (step.delay) await sleep(step.delay);
         if (step.status) { res.writeHead(step.status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { code: step.code } })); return; }
@@ -113,13 +115,13 @@ async function localMac(t, api) {
   });
 }
 
-function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' }, protocol = 'openai-http', reasoning = null } = {}) {
+function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { stt: 'local-first', tts: 'local-first' }, protocol = 'openai-http', reasoning = null, memory = null } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-voice-'));
   const keyFile = path.join(directory, 'openai.key'); fs.writeFileSync(keyFile, 'sk-fixture-' + 'k'.repeat(40), { mode: 0o600 });
   const config = { enabled: true, origin: 'http://127.0.0.1:7795', authority: '127.0.0.1:7795',
     assistant: 'home:assistant', stateDir: directory, keyFile, reasoningModel: 'reason-fixture',
     cloudSttModel: 'stt-fixture', cloudTtsModel: 'tts-fixture', cloudTtsVoice: 'voice-fixture',
-    maxSessionMs: 1800000, idleMs: 300000, maxActive: 2 };
+    maxSessionMs: 1800000, idleMs: 300000, maxActive: 2, memoryRoot: memory };
   if (reasoning) {
     // Mac-only deployment (Wave 2c): CLI reasoning, no OpenAI key, no cloud speech.
     Object.assign(config, { reasoningProvider: reasoning.provider, reasoningCli: reasoning.cli, reasoningModel: 'cli-fixture',
@@ -184,6 +186,17 @@ function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { st
       return id;
     },
     stopped: id => f.link().emit({ type: 'speech_stopped', utterance_id: id, reason: 'silence' }),
+    // Wave 2l: every action is read back first. Answers the pending read-back
+    // with a plain "yes" in the next turn; resolves once the action is sent.
+    confirm: async (words = 'Yes.') => {
+      await until(() => f.runtime()?.pendingAction, 'action held for read-back');
+      await f.idle();
+      api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: f.runtime()?.pendingAction?.action_id || 'none' })] }),
+        { output: [message('Sent.')] });
+      f.say(words);
+      await until(() => !f.runtime()?.pendingAction, 'action confirmed');
+      await f.idle();
+    },
     idle: () => until(() => service.jobs.size === 0, 'pipeline idle') };
   return f;
 }

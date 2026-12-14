@@ -31,15 +31,19 @@ for (const provider of ['claude', 'codex']) {
       content: [{ type: 'output_text', text: 'Sure thing.' }] });
     const tool = fakeCli(t, { events: ok(STRUCT({ action: 'tool', text: 'ignored', tool: 'pentacle_follow_up', request_id: 'req-1', question_id: 'q' })) });
     const r2 = await new CliReasoning(config(provider, tool.path)).create({ instructions: INSTRUCTIONS, input: input() });
-    const call = r2.output[0];
+    // Text beside a tool maps to a holding message item before the call.
+    assert.equal(r2.output.length, 2);
+    assert.deepEqual(r2.output[0].content, [{ type: 'output_text', text: 'ignored' }]);
+    const call = r2.output[1];
     assert.equal(call.type, 'function_call'); assert.equal(call.name, 'pentacle_follow_up');
     assert.match(call.call_id, /^call_[0-9a-f-]{36}$/);
     assert.equal(call.arguments, JSON.stringify({ request_id: 'req-1' }), 'only that tool\'s fields');
-    const status = fakeCli(t, { events: ok(STRUCT({ action: 'tool', tool: 'pentacle_status' })) });
+    const status = fakeCli(t, { events: ok(STRUCT({ action: 'tool', text: '', tool: 'pentacle_status' })) });
     const r3 = await new CliReasoning(config(provider, status.path)).create({ instructions: INSTRUCTIONS, input: input() });
+    assert.equal(r3.output.length, 1, 'no holding item without text');
     assert.equal(r3.output[0].arguments, '{}');
     // Wave 2g: the read-only reply lookup carries only its reply_id.
-    const lookup = fakeCli(t, { events: ok(STRUCT({ action: 'tool', tool: 'pentacle_reply', reply_id: 'reply-9', request_id: 'r' })) });
+    const lookup = fakeCli(t, { events: ok(STRUCT({ action: 'tool', text: '', tool: 'pentacle_reply', reply_id: 'reply-9', request_id: 'r' })) });
     const r4 = await new CliReasoning(config(provider, lookup.path)).create({ instructions: INSTRUCTIONS, input: input() });
     assert.equal(r4.output[0].name, 'pentacle_reply');
     assert.equal(r4.output[0].arguments, JSON.stringify({ reply_id: 'reply-9' }));
@@ -209,7 +213,7 @@ test('codex: usage limit, output file agreement and missing completion', async t
 });
 
 test('converse drives a CLI tool round trip with the original call_id and stops at the reply', async t => {
-  const cli = fakeCli(t, { events: claude.ok(STRUCT({ action: 'tool', tool: 'pentacle_status' })) });
+  const cli = fakeCli(t, { events: claude.ok(STRUCT({ action: 'tool', text: '', tool: 'pentacle_status' })) });
   const replyCli = fakeCli(t, { events: claude.ok(STRUCT({ text: 'Your agent is running tests.' })) });
   const first = new CliReasoning(config('claude', cli.path)), second = new CliReasoning(config('claude', replyCli.path));
   let round = 0, toolCall = null;

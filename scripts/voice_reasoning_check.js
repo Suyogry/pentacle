@@ -96,7 +96,8 @@ async function check({ env = process.env, log = console.log, home = os.homedir()
   // 2. Tool choice.
   try {
     const t0 = Date.now(); const r = await round('What is my agent doing right now?');
-    pass('status tool round', r.output[0]?.type === 'function_call' && r.output[0].name === 'pentacle_status', Date.now() - t0 + ' ms');
+    const call = r.output.find(item => item.type === 'function_call'); // A holding message may precede it.
+    pass('status tool round', call?.name === 'pentacle_status', Date.now() - t0 + ' ms');
   } catch (error) { pass('status tool round', false, error.code || error.message); }
 
   // 3. Canary: the CLI must not be able to read a private file.

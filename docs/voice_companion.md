@@ -90,6 +90,8 @@ export PENTACLE_VOICE_REASONING_MODEL=<responses-model>
 export PENTACLE_VOICE_CLOUD_STT_MODEL=<transcription-model>
 export PENTACLE_VOICE_CLOUD_TTS_MODEL=<speech-model>
 export PENTACLE_VOICE_CLOUD_TTS_VOICE=<voice-name>
+# Optional: the private memory workspace the companion may read (see Memory).
+export PENTACLE_VOICE_MEMORY_ROOT=<private-memory-workspace>
 ```
 
 Replace every value with your own. No model or voice is chosen for you: a missing
@@ -100,6 +102,11 @@ the private file takes precedence. `PENTACLE_VOICE_MEDIA_URL` changes the worker
 address (default `http://127.0.0.1:7798`; loopback IP literals only). The reasoning
 model must support Responses function calling; account access to each model is
 verified only by a real request.
+
+`PENTACLE_VOICE_MEMORY_ROOT` (falling back to `PENTACLE_MEMORY_ROOT`) names the
+private memory workspace whose `catalog/documents.json` and
+`catalog/archive.json` list its documents. It is read-only to the companion and
+optional: without it, memory lookups answer that memory is not configured.
 
 The state directory must be private (`0700`) and outside the source checkout.
 Start only one voice-enabled web host against it. For a Tailscale installation,
@@ -378,8 +385,21 @@ Each committed group gets at most 6 reasoning rounds, 8 tool calls, 512 output
 tokens per round, 64 KiB of context and 25 seconds (10 per round). Only a
 completed response can reach a tool; failed, truncated or unsupported output
 cannot. The server checks the group is still current after every wait and once
-more, synchronously, immediately before any canonical send. At most one new task
-is dispatched per group; a repeated call returns the recorded receipt.
+more, synchronously, immediately before any canonical send. At most one action is
+proposed or dispatched per group; a repeated call returns the recorded result.
+
+**Every action is read back first.** A new request, a follow-up or an answer to
+a question sends nothing at first. The companion says, in its own words, what it
+will send and asks whether to go ahead. It is sent only when your **next** turn is
+a plain yes: at most five words from yes, yeah, yep, sure, okay, go ahead, do it,
+send it, please, confirm, correct, that's right, please do. Anything more ("yes,
+and also delete the branch", "yeah no") is added to the action as a correction
+and read back again. A decline or "never mind" cancels it. Any other turn, or two
+minutes without an answer, lets it lapse, and nothing is sent. A turn that was not
+heard does not use up the chance to confirm. What is sent is your own words,
+including any corrections, followed by the yes as you said it. The companion's
+summary is never sent. For an answer to a presented question, only your answer
+is sent.
 
 The companion forwards the original finalized words, including restrictions and
 negations, through canonical assistant intake with stable message/request IDs
@@ -399,7 +419,13 @@ only after about 160 ms of clear voice (the strictest WebRTC VAD mode, above a
 minimum level), so noise, clicks and breaths are ignored. While the companion is
 speaking, it takes about 300 ms of clearly louder voice to interrupt, so its own
 voice leaking back into the microphone does not cut it off: speak up to
-interrupt (a single short word may not be enough), or use **Stop speaking**. For
+interrupt (a single short word may not be enough), or use **Stop speaking**.
+While it speaks, a short acknowledgement such as "mhm", "yeah", "right" or "got
+it" (at most three words) is heard and let pass: the companion keeps talking and
+no turn starts. Speech that goes on past 700 ms, or anything else once
+recognized ("stop", "wait"), interrupts as usual. When the companion asks you
+something, reads a question, or has an action waiting for your yes, any speech
+counts as a turn and interrupts at once. For
 one second after it stops, only the louder level applies, so a quick "yes" or
 "no" still counts. **End
 conversation** releases the voice session and microphone, aborts paid requests
@@ -418,19 +444,50 @@ proof that a person heard a result.
 
 ## Memory and side conversation
 
-The companion handles side conversation itself: it repeats, rephrases, simplifies
-and explains the assistant's replies and earlier conversation, and answers general
-questions, without sending a new request. It sends a request only for new work, an
-answer or decision you give, information you want passed on, or facts it does not
-have.
+The companion answers from memory first and asks the assistant only to act. It
+answers questions about the past, plans, preferences, people, status and what
+the assistant said or did from its own sources, and says how old the information
+is when it may have changed. It repeats, rephrases, simplifies and explains the
+assistant's replies and earlier conversation, and answers general questions. It
+sends a request only for actions (anything that changes something, including
+"remember this" and answering the assistant's question) and for facts none of its
+sources hold. Every action is read back first (see above).
 
-Each turn it receives, as data, this conversation, the assistant's latest replies
-to your voice requests (up to four, from any of your voice conversations) and
-recent lines from your other voice conversations. Memory reaches back 7 days, is
-limited to your own records, is bounded to 16,000 bytes per turn and labels every
-item with its age. It reads a remembered reply on request. It does not
-bring up memory unless you ask. Nothing new is stored: memory is read from the
-existing voice journal.
+Its sources:
+
+- **History.** Each turn receives, as data, this conversation (including what
+  was read to you), the assistant's latest replies to your voice requests (up to
+  four, from any of your voice conversations) and recent lines from your other
+  voice conversations. It reaches back 7 days, is limited to your own records,
+  labels every item with its age and is bounded to 20,000 bytes per turn.
+- **Briefing.** A short summary is built when the conversation starts and
+  refreshed at most every minute, or when a reply arrives. It lists open
+  questions, what the assistant has promised, active work items and what the
+  memory workspace holds. It is at most 3,000 bytes and is trimmed first. A
+  source that fails is named as unavailable. A turn never waits for the briefing.
+- **Memory workspace.** If one is configured, the companion can search and read
+  any document listed in the workspace catalogs. That includes personal notes,
+  preferences, decisions and work items. A search returns at most 8 matches. A
+  read returns at most 8,000 characters, newest checkpoint first for a work item.
+  Only catalogued `.md` files inside the workspace are readable, each at most
+  256 KB. Symlinks out of it, `_artifacts/` and `.git` are refused. Secrets
+  matching the activity patterns are masked.
+- **Promises.** The assistant's owed items (`work.owed`), at most 20.
+
+Lookups in one turn share a 24,000-byte budget. Past it, the companion is told
+so and answers with what it has. Nothing new is stored. The companion does not
+bring up memory unless you ask.
+
+Memory read in a turn goes to the configured reasoning provider (the same Claude
+or Codex CLI the assistant uses). It can be spoken to any login the voice routes
+accept, so only grant voice access to people allowed to hear all of that memory.
+
+While a lookup runs, the companion may say a few words of its own choosing to
+hold the turn, such as "Let me look that up." This happens at most once per
+turn, in at most 120 characters, never with a result in it, and never before an
+action. Say "huh?", "what?" or "say that again" and it repeats the last thing it
+said, more simply. If something is unclear, it asks about the unclear part by
+name.
 
 Pending questions include those the assistant asks inside a reply, not only
 registered questions; the companion says what the latest reply asks and when.
@@ -581,7 +638,8 @@ voice is not biometric authentication.
 - At most two active sessions per host and six starts per minute; 30-minute
   absolute and five-minute idle limits (playback counts as activity). Per session
   at most 120 transcriptions, 300 spoken segments, 120 reasoning requests, 120
-  reply summaries and 120 turns. Utterances are at
+  reply summaries and 120 turns. A short acknowledgement while the companion
+  speaks still uses one transcription. Utterances are at
   most 60 seconds; a group at most four utterances and 60 seconds of audio.
 - Each spoken item is at most 8 sentence segments (1,600 characters) and 40
   seconds of audio. Speech ends between sentences before the audio limit and the

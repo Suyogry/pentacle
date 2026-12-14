@@ -29,7 +29,7 @@ const ENV_KEYS = ['HOME', 'PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'USER', 'XDG_CONFI
 const CODEX_DISABLE = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'browser_use_external',
   'computer_use', 'image_generation', 'in_app_browser', 'view_image', 'sleep_tool', 'tool_suggest', 'skill_search'];
 const CODEX_ITEMS = new Set(['agent_message', 'reasoning']);
-const FIELDS = ['action', 'text', 'tool', 'request_id', 'question_id', 'decision_id', 'reply_id'];
+const FIELDS = ['action', 'text', 'tool', 'request_id', 'question_id', 'decision_id', 'reply_id', 'query', 'doc_id', 'action_id'];
 const USAGE_LIMIT = /usage limit|hit your (?:usage )?limit|limit reached|out of (?:credits|usage)/i;
 const AUTH = /not logged in|log ?in again|please (?:run )?\/?login|authenticat|unauthori[sz]ed|invalid (?:api )?key|token (?:has )?expired|\b401\b/i;
 const BUSY = /\b429\b|rate.?limit|overloaded|\b529\b/i;
@@ -43,7 +43,8 @@ function schema() {
   const string = { type: 'string' };
   return { type: 'object', additionalProperties: false, required: FIELDS,
     properties: { action: { type: 'string', enum: ['reply', 'tool'] }, text: string,
-      tool: { type: 'string', enum: ['none', ...names] }, request_id: string, question_id: string, decision_id: string, reply_id: string } };
+      tool: { type: 'string', enum: ['none', ...names] },
+      ...Object.fromEntries(FIELDS.filter(key => !['action', 'text', 'tool'].includes(key)).map(key => [key, string])) } };
 }
 
 // The prompt on stdin: public tool list, then labelled data blocks. Data
@@ -66,7 +67,8 @@ function prompt({ provider, context, input, instructions = INSTRUCTIONS }) {
     lines.push('- ' + tool.name + (args.length ? ' (arguments: ' + args.join(', ') + ')' : '') + ': ' + tool.description);
   }
   lines.push('', 'Answer with the structured output only: action "reply" with your spoken text and tool "none", '
-    + 'or action "tool" with the tool name and its arguments. Unused argument fields are empty strings.', '');
+    + 'or action "tool" with the tool name and its arguments (with a lookup tool, "text" may hold a short holding line; otherwise empty). '
+    + 'Unused argument fields are empty strings.', '');
   if (context) lines.push('<history>', data(context.trim()), '</history>', '');
   lines.push('<turn>');
   for (const item of input) {
@@ -117,7 +119,11 @@ function toOutput(value) {
   }
   if (value.action === 'tool' && TOOL_FIELDS[value.tool]) {
     const argsOut = Object.fromEntries(TOOL_FIELDS[value.tool].map(key => [key, value[key]]));
-    return [{ type: 'function_call', id: 'fc_' + crypto.randomUUID(), call_id: 'call_' + crypto.randomUUID(),
+    // Text with a tool is a holding line; converse decides whether to speak it.
+    const holding = value.text.trim();
+    const said = holding && holding.length <= TEXT_LIMIT ? [{ type: 'message', id: 'msg_' + crypto.randomUUID(), role: 'assistant',
+      status: 'completed', content: [{ type: 'output_text', text: holding }] }] : [];
+    return [...said, { type: 'function_call', id: 'fc_' + crypto.randomUUID(), call_id: 'call_' + crypto.randomUUID(),
       name: value.tool, arguments: JSON.stringify(argsOut), status: 'completed' }];
   }
   throw incomplete();

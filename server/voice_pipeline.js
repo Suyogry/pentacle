@@ -10,6 +10,16 @@ const { Speaker } = require('./speech/speaker');
 const { converse } = require('./speech/conversation');
 const { MAX_STT_BYTES, SpeechError } = require('./speech/contract');
 
+// Wave 2l: a listener's "mm-hm" while the companion speaks does not take the
+// floor. At most three words from this list; anything else is a turn.
+const BACKCHANNEL = /^(?:(?:m+|m+h+m+|mhm|uh huh|uh-huh|yeah|yes|yep|okay|ok|right|sure|go on|i see|got it|cool|nice|wow)\s*)+$/;
+const backchannel = text => {
+  const plain = String(text || '').toLowerCase().replace(/[^a-z\- ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return !!plain && plain.split(' ').length <= 3 && BACKCHANNEL.test(plain);
+};
+const HOLD_MS = 700;
+const ASKING = /\?|It asks:|It needs:/;
+
 const SESSION_LIMITS = { stt: 120, tts: 300, responses: 120, groups: 120, summaries: 120 };
 const REPEAT = 'I could not reliably hear that. Please say it again. No task was submitted.';
 const QUOTA = 'Cloud speech quota is exhausted. Please continue on your phone or laptop.';
@@ -56,6 +66,62 @@ class VoicePipeline {
     // Playback is activity: a long reading must not reach the idle limit.
     if (event.type.startsWith('playback_')) { this.companion.touch(this.r); this.speaker.onMedia(event); return; }
     this.companion.touch(this.r);
+    // A held utterance stays outside the turn groups until it is classified.
+    const held = this.hold && this.hold.id === event.utterance_id ? this.hold : null;
+    if (event.type === 'speech_started' && this.hold && !held) this.promote();
+    if (event.type === 'speech_started' && this.canHold()) {
+      this.hold = { id: event.utterance_id, chunks: [], bytes: 0, stopped: false,
+        timer: setTimeout(() => { if (this.hold?.id === event.utterance_id && !this.hold.stopped) this.promote(); }, HOLD_MS) };
+      this.hold.timer.unref?.();
+      return;
+    }
+    if (held && event.type === 'utterance_audio') {
+      held.chunks.push(event.audio); held.bytes += event.audio.length;
+      if (held.bytes > MAX_STT_BYTES) this.promote();
+      return;
+    }
+    if (held && event.type === 'speech_stopped') {
+      clearTimeout(held.timer);
+      if (event.reason === 'max_duration') this.promote();
+      else { held.stopped = true; this.companion.track(this.classify(held)); return; }
+    }
+    this.media(event);
+  }
+  // Held only while the companion's own reply or a reading item plays and
+  // nothing awaits the operator: no group, no decision, no pending action,
+  // and the playing item asks nothing.
+  canHold() {
+    const d = this.r.decision;
+    return !this.hold && this.speaker.speaking() && !this.conversing && !this.turns.pending() && !this.turns.speaking
+      && !(d?.state === 'presenting') && !this.companion.pendingAction(this.r) && !ASKING.test(this.playing || '');
+  }
+  // One transcription decides: a backchannel is dropped; anything else, or a
+  // failure, becomes a normal turn with the same utterance and transcript.
+  async classify(held) {
+    let text = null;
+    if (this.count('stt')) {
+      try { text = await this.speech.transcribe(Buffer.concat(held.chunks), { group: {}, signal: this.lifetime.signal }); }
+      catch { text = null; }
+    }
+    if (this.closed || this.hold !== held) return;
+    if (text && backchannel(text)) { this.hold = null; return; }
+    this.promote(text);
+  }
+  // Replays the held utterance into the normal handling.
+  promote(text = null) {
+    const held = this.hold;
+    if (!held) return;
+    this.hold = null; clearTimeout(held.timer);
+    this.media({ type: 'speech_started', utterance_id: held.id });
+    for (const audio of held.chunks) this.media({ type: 'utterance_audio', utterance_id: held.id, audio });
+    if (!held.stopped) return;
+    if (!text) { this.media({ type: 'speech_stopped', utterance_id: held.id }); return; }
+    const attempt = this.turns.stopped(held.id);
+    if (attempt && typeof attempt === 'object') { this.failed(attempt.reason); return; }
+    this.audio.delete(held.id);
+    if (attempt) this.recognize(held.id, attempt, text);
+  }
+  media(event) {
     if (event.type === 'speech_started') {
       // Barge-in: new speech fences every older reply, readback and stream.
       if (this.speaker.speaking() || this.conversing) this.speaker.interrupt();
@@ -107,6 +173,9 @@ class VoicePipeline {
       if (failure) this.failed(failure.reason);
       return;
     } finally { this.audio.delete(utteranceId); }
+    this.recognize(utteranceId, attempt, text);
+  }
+  recognize(utteranceId, attempt, text) {
     if (this.closed || !this.turns.recognized(utteranceId, attempt, text)) {
       if (!this.turns.pending() && this.turns.group?.reason === 'voice_transcript_empty') this.failed('voice_transcript_empty');
       return;
@@ -189,9 +258,20 @@ class VoicePipeline {
     const epoch = this.r.playbackEpoch;
     const audible = () => this.quiet(snapshot) && !this.r.quiet && this.r.playbackEpoch === epoch;
     const reasoning = this.reasoning = new AbortController();
+    // Turn groups that reach reasoning: a read-back is confirmed in the next one.
+    this.r.groupSeq = (this.r.groupSeq || 0) + 1;
+    // A holding line is spoken while the lookup runs; the reply follows it.
+    let holding = null;
+    const onHolding = text => {
+      if (!audible()) return;
+      const id = 'hold_' + crypto.randomUUID();
+      this.companion.recordReply(this.r, id, text);
+      this.client({ type: 'response.output_text.done', response_id: id, item_id: id, text });
+      holding = this.speak(id, text, audible);
+    };
     let result;
     try {
-      result = await converse({ responses: this.responses, snapshot, owner: this.r.record.owner, now: this.now,
+      result = await converse({ responses: this.responses, snapshot, owner: this.r.record.owner, now: this.now, onHolding,
         context: this.companion.history(this.r), guard: () => this.quiet(snapshot),
         runTool: (name, args, call) => this.companion.voiceTool(this.r, turn, name, args, call),
         count: kind => this.count(kind), signal: AbortSignal.any([this.lifetime.signal, reasoning.signal]) });
@@ -208,6 +288,7 @@ class VoicePipeline {
       return;
     }
     if (this.turns.current(snapshot)) this.turns.resolve(snapshot);
+    if (holding) await holding;
     if (!audible()) {
       // Stopped while reasoning: keep the text, speak nothing for this turn.
       if (result.state === 'reply' && !result.effect && result.text) {
@@ -247,7 +328,10 @@ class VoicePipeline {
   async speak(id, text, guard = () => this.live(), { reading = false } = {}) {
     this.client({ type: 'response.created', response: { id, metadata: { voice_turn: id, voice_playback_epoch: String(this.r.playbackEpoch) } } });
     const epoch = this.r.readingEpoch;
-    const result = await this.speaker.reply({ id, text, guard });
+    this.playing = text;
+    let result;
+    try { result = await this.speaker.reply({ id, text, guard }); }
+    finally { if (this.playing === text) this.playing = null; }
     if (result.state === 'failed') {
       this.companion.update(this.r, 'speech', 'Speech unavailable; read the reply.', 'speech_unavailable');
       // The rest of the reading, including a summary still being written, is dropped.
@@ -342,6 +426,7 @@ class VoicePipeline {
   close() {
     if (this.closed) return;
     this.closed = true; clearTimeout(this.timer);
+    if (this.hold) { clearTimeout(this.hold.timer); this.hold = null; }
     this.turns.invalidate('voice_session_closed');
     this.lifetime.abort();
     try { this.speaker.interrupt(); } catch { /* link already gone */ }

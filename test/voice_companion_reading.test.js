@@ -18,6 +18,7 @@ async function asked(f, api) {
   api.script.push({ output: [fnCall()] }, { output: [message('ok')] });
   const s = await f.start();
   f.say('Summarize the incident.');
+  await f.confirm();
   await until(() => f.store.list('request')[0]?.state === 'accepted', 'accepted'); await f.idle();
   const request = f.store.list('request')[0];
   return { session: s, request, publish: (text, kind = 'prose') => f.service.onDaemonFrame({ type: 'chat.event', stream_id: 'home:assistant',
@@ -202,6 +203,7 @@ test('Wave 2k: a detail missing from the reply is asked of the assistant as a fo
     { output: [fnCall('pentacle_follow_up', { request_id: request.request_id })] },
     { output: [message('The reply does not say, so I asked.')] });
   f.say('Which server was it on?');
+  await f.confirm();
   await until(() => f.messages.length === 2, 'follow-up sent', 8000); await f.idle();
   const sent = f.messages[1];
   assert.equal(sent.replyToMessageId, request.message_id);

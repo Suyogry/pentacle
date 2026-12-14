@@ -32,8 +32,10 @@ const alternations = s => (s.match(/[A-Za-z](?=\d)|\d(?=[A-Za-z])/g) || []).leng
 const randomSegment = s => /[0-9a-f]{32,}/i.test(s) || /\+|=+$/.test(s)
   || (s.length >= 16 && /[A-Z]/.test(s) && /[a-z]/.test(s) && alternations(s) >= 4);
 
-function mask(text) {
-  let out = String(text ?? '').slice(0, 4000);
+// Masks secrets in at most `max` characters (activity excerpts are short;
+// memory documents pass their whole bounded text).
+function mask(text, max = 4000) {
+  let out = String(text ?? '').slice(0, max);
   for (const [pattern, replacement] of PATTERNS) out = out.replace(pattern, replacement);
   return out.replace(OPAQUE, run => run.split('/').some(randomSegment) ? HIDE : run);
 }

@@ -1522,3 +1522,178 @@ Next: push with the user's go-ahead, server upgrade (web restart only), and a
 live check: a long reply is summarized; a question in it is spoken verbatim;
 "give me the details" answers from the reply; a fact it lacks is asked of the
 assistant.
+
+Field request 2026-12-13 (Wave 2l, a memory-first companion that converses
+like a person). The operator asked for research on how people hold a
+conversation, and for a companion that "should have access to all memory so it
+doesn't have to ask [the] always on assistant everything; if there is any
+action then it should ask the always on assistant". Research summary (sources
+in the session): turn gaps of about 200 ms with replies planned during the
+other's turn (Stivers et al. 2009; Levinson and Torreira 2015); listener
+backchannels that do not take the floor; grounding in proportion to the stakes
+(Clark and Brennan 1991); fast, specific repair ("huh?", Dingemanse et al.
+2013); answers due after questions, with dispreferred answers carrying a
+reason; Grice's maxims. Operator decisions (2026-12-13): personal memory may
+be read and spoken in full; every action is read back and confirmed before it
+is sent; the companion phrases its own holding line while it looks something
+up.
+
+Findings: the companion sees only its own voice journal (7 days, 16,000 bytes
+per turn) and, on request, the assistant's last 24 hours. The daemon this
+branch runs (chat-stream-v2) answers `specs.list`/`specs.get` with
+`specs_not_configured`, so work items cannot come from it. The private memory
+workspace (PENTACLE_MEMORY_ROOT) indexes documents and work items in
+`catalog/documents.json` (active) and `catalog/archive.json` (terminal): id,
+path, title, type, status, summary, tags, updated_at. Any operator speech
+during playback interrupts it (`voice_pipeline.js` speech_started). Upgrades
+restart only the web host, so new reads live in the web host.
+
+Contract (revised after spec review REJECT: B1 unconfirmed extra words, B2
+confirmations dropped as backchannels, B3 context overflow; advisories taken):
+1. Memory source: the web host reads the memory workspace named by
+   `PENTACLE_VOICE_MEMORY_ROOT`, else `PENTACLE_MEMORY_ROOT` (optional; without
+   it the memory tools answer `voice_memory_unconfigured`). Read-only. Only
+   documents listed in the two catalogs are readable; each path must resolve
+   (after symlinks) inside the root and be a regular `.md` file of at most
+   256 KB. Everything else, including `_artifacts/`, `.git`, `soul.md` unless
+   catalogued, and paths outside the root, is refused. Text read is passed
+   through the Wave 2i secret patterns over its whole length (not the
+   activity mask's 4,000-character cut) before it reaches the model. Catalogs are
+   re-read when their mtime changes.
+2. New read-only tools (not mutations):
+   - `pentacle_memory_search(query)`: ranked matches over title, summary, tags
+     and id (most query words matched first, at least one, common words
+     ignored, case-insensitive; active before archive; newest first
+     on ties), at most 8 results of {doc_id, title, type, status, updated_at,
+     summary (300 characters)}, under 6,000 characters in total.
+   - `pentacle_memory_read(doc_id)`: one catalogued document, frontmatter
+     removed, at most 8,000 characters and 16 KB, with `truncated`,
+     `total_chars` and `updated_at`. For a work item (a `spec.md`), the
+     latest checkpoint paragraph is put first when the file is cut.
+   - `pentacle_owed`: the daemon's `work.owed` (what the assistant has
+     promised), bounded to 20 items, each text field at most 200 characters
+     and masked; errors are returned as data.
+   - Per-turn budget (B3, re-review advisory 1): the output of every
+     read-only tool in one turn (memory search and read, owed, reply,
+     status, activity, decisions) counts against one 24,000-byte budget;
+     a result past it is replaced by
+     `{error: 'voice_turn_read_budget', remaining_bytes}` as data, so the
+     turn continues within the 64 KiB context.
+3. Briefing: each turn's history gains a `briefing` block, built at session
+   start and refreshed at most every 60 s or on an assistant reply: open
+   registered questions (titles), owed items (titles and due), active work
+   items (in_progress and blocked: title, status, updated_at; at most 12) and
+   the memory catalog's document count and types. Bounded to 3,000 bytes and
+   trimmed before other history. A failed source is omitted and named in
+   `briefing.unavailable`. Built off the turn's critical path; a turn never
+   waits for a refresh.
+4. Answer first, act through the assistant (instructions): answer questions
+   about the past, plans, preferences, status, people and what the assistant
+   said or did from history, the briefing and the read tools; say how old
+   information is when it may have changed. Use the assistant (a request or
+   follow-up) only for actions (anything that changes something, including
+   "remember this" and answering the assistant's question) and for facts no
+   source holds. Do not ask the operator to wait for the assistant when memory
+   answers.
+5. Read-back before every action: the first `pentacle_request`,
+   `pentacle_follow_up` or `pentacle_answer_decision` of a turn group sends
+   nothing (`pentacle_confirm_action` and `pentacle_cancel_action` are added;
+   confirm is a mutation). It records a pending action for the session (the tool, its
+   target, the operator's words of this turn) and returns
+   `{state: 'confirmation_needed', action_id}`. The companion reads back what
+   it will send, in its own words, and asks to go ahead. Only
+   `pentacle_confirm_action(action_id)` sends it, only when the confirming
+   turn's words are a plain affirmative (B1: at most five words, made only of
+   yes, yeah, yep, sure, okay, ok, go ahead, do it, send it, please, confirm,
+   confirmed, correct, that's right, please do, punctuation ignored); any
+   other words make the confirm call an amend that is read back again
+   (`{state: 'confirmation_needed', amended: true}`). Only in the next
+   reasoned operator turn group (a later group or an expired pending is refused with
+   `voice_action_confirmation_expired`; 2 minutes at most). What is sent is
+   the operator's original words (with any amendments) followed by the
+   affirmative, exactly as spoken; the model's paraphrase is never sent. For a decision answer only
+   the original answer words are sent (the confirming words are recorded).
+   The pending action is shown in the next turn's history (`pending_action`:
+   action_id, kind, the words, seconds left). A group that fails before reasoning (not heard, empty
+   transcript) does not use up the window; the 2-minute limit still applies.
+   A `confirmation_needed` result
+   is not an effect: the round loop keeps speaking the model's read-back, and
+   the one-mutation rule counts only the confirmed send. The instruction
+   "ask no extra permission for work already authorized" is replaced by the
+   read-back rule. A request or follow-up in the
+   confirming group instead of a confirmation amends the pending action (the
+   new words are appended as a correction) and asks again. A decline sends
+   nothing (`pentacle_cancel_action`, or the pending simply lapses). For
+   `pentacle_answer_decision` the presented decision's expiry is extended to
+   60 s after the read-back. Receipts, duplicate handling, the one-mutation
+   rule and the bare yes/no guard apply to the confirmed send as today; a bare
+   "yes" is valid only as a confirmation.
+6. Holding line: when a round calls a tool, any text the model returns in the
+   same round is spoken at once as a holding line (at most 120 characters,
+   one per turn, only if the round's tools are read-only and no reply is
+   ready), phrased by the model ("Let me look that up."). The instructions
+   ask for it only before a lookup that may take a moment, and forbid stating
+   any result in it. The CLI adapter carries it in the structured output's
+   `text` field with action "tool". It is spoken under the turn's audible
+   guard (Stop silences it), recorded in the conversation history, and the
+   turn's final reply is spoken after it. Barge-in during it interrupts it
+   and abandons the lookup, as for any reply.
+7. Backchannels: while the companion's own reply or a reading item plays (not
+   a decision read-back, not while a pending action exists, not while the
+   playing item asks the operator something (it contains "?", "It asks:" or
+   "It needs:"), and with no turn group pending or being reasoned) (B2),
+   operator speech does not interrupt at once. The utterance is held outside
+   the turn groups: its audio is buffered and it does not start a group,
+   abort anything or change the turn epoch, so the playing reply's guards
+   stay true. It is promoted (the normal speech_started handling, then its
+   buffered audio, stop and transcript replayed into the turn group) when
+   speech continues past 700 ms or its transcript is not a backchannel. It
+   interrupts if speech continues past 700 ms, or when the utterance's final
+   transcript is anything but a backchannel. A backchannel is at most three
+   words from a fixed list (mm, mhm, uh huh, yeah, yes, yep, okay, ok, right,
+   sure, go on, i see, got it, cool, nice, wow), punctuation ignored; it is
+   dropped: no turn, no reasoning round, playback continues. Its
+   transcription still counts against the session's STT budget. A short
+   non-backchannel ("stop") interrupts once transcribed. The held utterance's
+   transcript and utterance id are reused on promotion (one STT call). An STT
+   failure, a capture error or the audio cap while held promotes it to the
+   normal handling. If playback ends while an utterance is held, it is still
+   classified: a backchannel is dropped, anything else becomes a turn. A backchannel
+   while nothing plays is a normal turn.
+8. Repair: spoken reading items (assistant reply summaries and asks) are
+   recorded in the conversation history like the companion's replies.
+   Instructions: "huh?", "what?", "sorry?" or "say that again" means repeat
+   the last thing said, more simply; a clarifying question names the unclear
+   part.
+9. Exposure (accepted by the operator's "everything"): memory reads reach
+   the configured reasoning provider (the same CLI the assistant uses) and
+   are available to every login the voice routes accept, which are the
+   operator's own. Documented.
+10. Bounds: the history limit rises to 20,000 bytes (briefing 3,000 of it);
+   tool output stays at 14,000 characters; memory reads count as tool calls
+   within the existing per-turn limit of 8.
+
+Validation: RED tests on 53c550da for (a) memory search and read over a
+fixture workspace: ranking, archive after active, bounds, frontmatter removal,
+checkpoint first, refusal of uncatalogued files, `_artifacts`, symlinks out
+of the root, non-.md and oversize files, the mask applied past 4,000
+characters, unconfigured root, the 24,000-byte turn budget returned as data
+and a turn with two large reads, or a reply read plus a memory read, still
+answered;
+(b) the briefing content, bounds, failed-source naming and non-blocking
+refresh; (c) instructions carry answer-first, actions through the assistant,
+read-back, holding line and repair rules; (d) read-back: a request sends
+nothing and returns confirmation_needed; confirm in the next group sends the
+original plus confirming words; confirm in the same group, a later group or
+after 2 minutes is refused; "Yes, and also delete the branch" and "yeah no" are
+amends read back again, not sends; "please" alone confirms; amend appends; cancel sends nothing; a misheard group keeps
+the window; follow-up and
+decision answers go through the same step; (e) holding line spoken before the
+tool result, once, bounded, not for mutations; CLI carries it; (f) a
+backchannel during playback is dropped and playback continues; longer speech
+or a non-backchannel transcript interrupts; a backchannel when idle is a turn;
+decision read-back still interrupts at once; a "yes" over a read-back or
+an "It asks:" item, or while an action is pending, is a turn; an STT failure
+while held promotes; one STT call per held utterance; (g) reading items appear in the
+conversation history. Mutation controls, independent review, npm and web
+gates, privacy scan (fixtures use synthetic memory only), and a live check.

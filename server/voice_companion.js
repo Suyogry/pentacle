@@ -13,6 +13,9 @@ const { loadProfiles, reasoningProfile } = require('./speech/profiles');
 const { Health, Prober, CloudCheck } = require('./speech/readiness');
 const { VoicePipeline } = require('./voice_pipeline');
 const { summarize, spokenFallback, asks } = require('./speech/conversation');
+const { MemoryReader } = require('./voice_memory');
+const { mask } = require('./voice_activity');
+const { READS } = require('./speech/conversation');
 const { readActivity } = require('./voice_activity');
 
 const uuid = () => crypto.randomUUID();
@@ -29,7 +32,24 @@ const REPLY_CHARS = 24000, REPLY_VIEW = 10000, REPLY_VIEW_BYTES = 16 * 1024;
 // the operator's own voice conversations, owner-scoped, data only.
 const REPLY_STATES = new Set(['reply_received', 'outcome_reported', 'waiting_for_operator']);
 const MEMORY_MS = 7 * 86400000;
-const HISTORY_BYTES = 16000;
+const HISTORY_BYTES = 20000;
+// Wave 2l: what the companion knows without asking, and the read-back step.
+const BRIEFING_BYTES = 3000, BRIEFING_MS = 60000, READ_BUDGET = 24000, ACTION_MS = 120000;
+const ACTIONS = new Set(['pentacle_request', 'pentacle_follow_up', 'pentacle_answer_decision']);
+// A plain agreement of at most five words; anything else amends the action.
+const AFFIRM = /^(?:(?:yes|yeah|yep|sure|okay|ok|please|confirm|confirmed|correct|go ahead|do it|send it|please do|that'?s right)\s*)+$/;
+const affirmative = text => {
+  const plain = String(text || '').toLowerCase().replace(/[^a-z' ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return !!plain && plain.split(' ').length <= 5 && AFFIRM.test(plain);
+};
+const BARE_ANSWER = { error: 'voice_decision_requires_bound_answer', instruction: 'No action was submitted. If a registered question is pending, '
+  + 'present it first, then use the bound answer tool. Otherwise ask the operator to say the answer again naming what it answers, '
+  + 'for example "for point one, yes".' };
+const BARE = text => /^(?:yes|approve|go ahead|proceed|allow (?:it|that))\b/i.test(text.trim()) || /^(?:no|deny)[\s.!]*$/i.test(text.trim());
+// Bounded, masked copy of a daemon item for the model.
+const bounded = value => Object.fromEntries(Object.entries(value && typeof value === 'object' ? value : {}).slice(0, 12)
+  .map(([key, v]) => [key, typeof v === 'string' ? mask(v, 200) : typeof v === 'number' || typeof v === 'boolean' || v === null ? v
+    : mask(JSON.stringify(v), 200)]));
 const when = row => row.created || row.updated;
 function age(ms) {
   const minutes = Math.floor(ms / 60000), hours = Math.floor(minutes / 60);
@@ -42,6 +62,7 @@ function age(ms) {
 class VoiceCompanion {
   constructor({ config, chat, store, media, speech, responses, loaded, transport, env = process.env, now = Date.now, cliTrust = {} }) {
     this.config = config; this.chat = chat; this.now = now;
+    this.memory = new MemoryReader({ root: config.memoryRoot });
     this.store = store || new VoiceStore(config.stateDir);
     this.media = media || new MediaWorker(config);
     // Profiles are loaded once at host start; an invalid profile file fails closed here.
@@ -193,8 +214,10 @@ class VoiceCompanion {
       state: 'connecting', created: this.now(), expires_at: new Date(this.now() + this.config.maxSessionMs).toISOString(),
       last_activity: this.now(), call_id: null });
     const runtime = { record, link: null, pipeline: null, closing: false, decision: null,
-      lastControl: this.now(), abort: new AbortController(), playbackEpoch: 0, readingEpoch: 0, quiet: false };
+      lastControl: this.now(), abort: new AbortController(), playbackEpoch: 0, readingEpoch: 0, quiet: false,
+      groupSeq: 0, pendingAction: null, briefing: null, readBudget: null };
     this.live.set(key, runtime);
+    this.refreshBriefing(runtime);
     const creation = (async () => {
       try {
         runtime.link = await this.media.open({ sdp: input.sdp, signal: AbortSignal.any([signal, runtime.abort.signal]),
@@ -268,8 +291,13 @@ class VoiceCompanion {
       replies: this.replies(owner).slice(0, 4).map(u => this.replyView(u, 700, conversation)),
       earlier: dialogue.filter(row => row.conversation_id !== conversation && now - row.updated <= MEMORY_MS).slice(0, 12).reverse()
         .map(row => line(row, 300)) };
+    const p = this.pendingAction(r);
+    if (p) memory.pending_action = { action_id: p.action_id, kind: p.kind, words: clipped(p.words, 1500),
+      seconds_left: Math.round((p.expires - now) / 1000) };
+    if (r.briefing?.data) memory.briefing = r.briefing.data;
+    if (!r.briefing || now - r.briefing.at > BRIEFING_MS) this.refreshBriefing(r);
     // Trim oldest first, in order of least use to the current turn.
-    const trims = [() => memory.earlier.shift(), () => memory.replies.length > 1 && memory.replies.pop(),
+    const trims = [() => { if (!memory.briefing) return false; delete memory.briefing; return true; }, () => memory.earlier.shift(), () => memory.replies.length > 1 && memory.replies.pop(),
       () => memory.conversation.length > 1 && memory.conversation.shift(), () => memory.updates.shift(),
       () => memory.tasks.shift(), () => memory.replies.pop(), () => memory.conversation.shift()];
     for (const trim of trims) while (Buffer.byteLength(JSON.stringify(memory)) > HISTORY_BYTES && trim());
@@ -314,19 +342,26 @@ class VoiceCompanion {
     let result;
     try { result = await this.runTool(r, turn, name, args); }
     catch (error) { result = { error: error.code || 'voice_backend_unavailable' }; }
+    // One read budget per turn keeps every lookup inside the reasoning context.
+    if (READS.has(name) && !result?.error) {
+      if (r.readBudget?.turn !== turn.id) r.readBudget = { turn: turn.id, used: 0 };
+      const bytes = Buffer.byteLength(JSON.stringify(result));
+      if (r.readBudget.used + bytes > READ_BUDGET) {
+        result = { error: 'voice_turn_read_budget', remaining_bytes: READ_BUDGET - r.readBudget.used,
+          note: 'Answer from what you already read, or ask the operator to narrow the question.' };
+      } else r.readBudget.used += bytes;
+    }
     this.store.put('tool', key, r.record.owner, { session_id: r.record.id, turn_id: turn.id, name, result });
     return result;
   }
   runTool(r, turn, name, args) {
     if (this.now() - r.lastControl > 20000) throw new VoiceError('voice_control_lease_expired', 403);
-    if (name === 'pentacle_request') return this.submit(r, turn);
-    if (name === 'pentacle_follow_up') {
-      // Any of the owner's voice requests within the memory window.
-      const target = this.store.list('request', r.record.owner).find(request => request.request_id === args.request_id
-        && request.message_id && this.now() - request.created <= MEMORY_MS);
-      if (!target) throw new VoiceError('voice_task_reference_unavailable', 404);
-      return this.submit(r, turn, { target });
-    }
+    if (ACTIONS.has(name)) return this.propose(r, turn, name, args);
+    if (name === 'pentacle_confirm_action') return this.confirmAction(r, turn, args.action_id);
+    if (name === 'pentacle_cancel_action') return this.cancelAction(r, args.action_id);
+    if (name === 'pentacle_memory_search') return this.memory.search(args.query);
+    if (name === 'pentacle_memory_read') return this.memory.read(args.doc_id);
+    if (name === 'pentacle_owed') return this.owed();
     if (name === 'pentacle_status') return this.agentStatus();
     if (name === 'pentacle_decisions') return this.questions(r.record.owner);
     if (name === 'pentacle_reply') return this.reply(r.record.owner, args.reply_id);
@@ -338,12 +373,109 @@ class VoiceCompanion {
       return this.activityRead;
     }
     if (name === 'pentacle_present_decision') return this.presentDecision(r, turn, args.question_id);
-    if (name === 'pentacle_answer_decision') return this.answerDecision(r, turn, args.decision_id);
     if (name === 'pentacle_end_conversation') {
       this.track(this.closeSession(r.record.id, r.record.owner, 'operator_ended'));
       return { state: 'ending_voice', work_continues: true };
     }
     throw new VoiceError('voice_tool_not_allowed', 403);
+  }
+  // ---- Wave 2l: read-back before every action ---------------------------
+  followTarget(owner, requestId) {
+    // Any of the owner's voice requests within the memory window.
+    const target = this.store.list('request', owner).find(request => request.request_id === requestId
+      && request.message_id && this.now() - request.created <= MEMORY_MS);
+    if (!target) throw new VoiceError('voice_task_reference_unavailable', 404);
+    return target;
+  }
+  // The pending action, while it can still be confirmed: only in the turn
+  // group after the read-back, within two minutes.
+  pendingAction(r) {
+    const p = r.pendingAction;
+    if (p && (this.now() > p.expires || r.groupSeq > p.group + 1)) { r.pendingAction = null; r.lapsedAction = p.action_id; }
+    return r.pendingAction;
+  }
+  // The first action of a turn sends nothing: it is held for a read-back. An
+  // action in the confirming turn amends the held one.
+  propose(r, turn, kind, args) {
+    if (kind === 'pentacle_follow_up') this.followTarget(r.record.owner, args.request_id);
+    if (kind === 'pentacle_answer_decision') {
+      const d = r.decision;
+      if (!d || d.decision_id !== args.decision_id || d.state !== 'presenting' || !d.readback_finished
+          || !(d.armed_epoch < turn.epoch) || d.expires_at < this.now()) throw new VoiceError('voice_decision_not_armed', 409);
+      d.expires_at = Math.max(d.expires_at, this.now() + 60000);
+    }
+    const prior = this.pendingAction(r);
+    const amend = prior && prior.group === r.groupSeq - 1;
+    if (!amend && kind !== 'pentacle_answer_decision' && BARE(turn.text)) {
+      return { ...BARE_ANSWER };
+    }
+    const action = { action_id: uuid(), kind: amend ? prior.kind : kind, args: amend ? prior.args : args,
+      words: amend ? prior.words + '\n[Correction] ' + turn.text : turn.text, group: r.groupSeq, expires: this.now() + ACTION_MS };
+    r.pendingAction = action;
+    return { state: 'confirmation_needed', action_id: action.action_id, ...(amend ? { amended: true } : {}), sent: false,
+      instruction: 'Nothing was sent. Say briefly what you will send and ask whether to go ahead.' };
+  }
+  async confirmAction(r, turn, id) {
+    const p = this.pendingAction(r);
+    if (!p && id && id === r.lapsedAction) throw new VoiceError('voice_action_confirmation_expired', 409);
+    if (!p || p.action_id !== id) throw new VoiceError('voice_action_unavailable', 404);
+    if (p.group !== r.groupSeq - 1) { r.pendingAction = null; throw new VoiceError('voice_action_confirmation_expired', 409); }
+    if (!affirmative(turn.text)) {
+      // More than a plain yes: what was added must be read back too.
+      Object.assign(p, { words: p.words + '\n[Correction] ' + turn.text, group: r.groupSeq, expires: this.now() + ACTION_MS });
+      return { state: 'confirmation_needed', action_id: p.action_id, amended: true, sent: false,
+        instruction: 'The operator added to the action. Nothing was sent. Read back the whole action and ask again.' };
+    }
+    r.pendingAction = null;
+    // The operator's own words are sent, never a paraphrase.
+    const words = p.kind === 'pentacle_answer_decision' ? p.words : p.words + '\n[Operator confirmed: ' + turn.text.trim() + ']';
+    const confirmed = { ...turn, text: words };
+    if (p.kind === 'pentacle_request') return this.submit(r, confirmed);
+    if (p.kind === 'pentacle_follow_up') return this.submit(r, confirmed, { target: this.followTarget(r.record.owner, p.args.request_id) });
+    return this.answerDecision(r, confirmed, p.args.decision_id);
+  }
+  cancelAction(r, id) {
+    const p = this.pendingAction(r);
+    if (!p || p.action_id !== id) return { state: 'no_pending_action', sent: false };
+    r.pendingAction = null;
+    return { state: 'action_cancelled', sent: false };
+  }
+  // ---- Wave 2l: what the assistant has promised, and the briefing ---------
+  async owed() {
+    if (!this.backendStatus().backend_connected) throw new VoiceError('voice_backend_disconnected', 503);
+    const reply = await this.chat.sendCommand({ type: 'work.owed' }, 'work.owed', { timeoutMs: 5000 });
+    const raw = reply?.owed_dispositions;
+    const items = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? Object.values(raw).flat() : [];
+    return { owed: items.slice(0, 20).map(bounded), total: items.length };
+  }
+  // Built off the turn's path; a turn uses whatever is ready.
+  refreshBriefing(r) {
+    if (r.briefingRefresh || r.closing) return;
+    r.briefingRefresh = this.track((async () => {
+      const data = { as_of: new Date(this.now()).toISOString(), unavailable: [] };
+      const settle = async (name, read) => { try { data[name] = await read(); } catch { data.unavailable.push(name); } };
+      await Promise.all([
+        settle('open_questions', async () => (await this.questions(r.record.owner)).questions.map(q => q.title).slice(0, 8)),
+        settle('owed', async () => (await this.owed()).owed.slice(0, 8).map(item => clipped(item.title || item.summary || item.text
+          || JSON.stringify(item), 160))),
+        settle('work', async () => {
+          if (!this.memory.configured()) throw new Error('unconfigured');
+          return this.memory.entries().filter(e => e.active && ['in_progress', 'blocked'].includes(e.status)
+            || /^work\/(?:in_progress|blocked)\//.test(e.path)).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
+            .slice(0, 12).map(e => ({ doc_id: e.id, title: mask(e.title, 120), status: e.status || null, updated_at: e.updated_at || null }));
+        }),
+        settle('memory', async () => {
+          if (!this.memory.configured()) throw new Error('unconfigured');
+          const types = {};
+          for (const e of this.memory.entries()) types[e.type || 'other'] = (types[e.type || 'other'] || 0) + 1;
+          return { documents: Object.values(types).reduce((a, b) => a + b, 0), types };
+        }),
+      ]);
+      const trims = [() => data.work?.length > 3 && data.work.pop(), () => data.owed?.length > 2 && data.owed.pop(),
+        () => data.open_questions?.length > 2 && data.open_questions.pop(), () => data.work?.pop(), () => data.owed?.pop()];
+      for (const trim of trims) while (Buffer.byteLength(JSON.stringify(data)) > BRIEFING_BYTES && trim());
+      r.briefing = { at: this.now(), data };
+    })().finally(() => { r.briefingRefresh = null; }));
   }
   agentStatus() {
     const backend = this.backendStatus();
@@ -359,9 +491,7 @@ class VoiceCompanion {
   submit(r, turn, { questionId = null, answer = false, target = null } = {}) {
     if (!answer && (/^(?:yes|approve|go ahead|proceed|allow (?:it|that))\b/i.test(turn.text.trim())
         || /^(?:no|deny)[\s.!]*$/i.test(turn.text.trim()))) {
-      return { error: 'voice_decision_requires_bound_answer', instruction: 'No action was submitted. If a registered question is pending, '
-        + 'present it first, then use the bound answer tool. Otherwise ask the operator to say the answer again naming what it answers, '
-        + 'for example "for point one, yes".' };
+      return { ...BARE_ANSWER };
     }
     if (!this.backendStatus().assistant_available) return { error: 'voice_assistant_unavailable' };
     const previous = this.store.get('request', turn.id, r.record.owner);
@@ -532,6 +662,8 @@ class VoiceCompanion {
       const u = this.store.get('update', key);
       if (u && !u.spoken) this.store.put('update', key, u.owner, { ...u, spoken: said });
       r.pipeline?.read(line + said);
+      // What was spoken is part of the conversation ("huh?" repeats it).
+      this.recordReply(r, 'reading_' + key, line + said);
     });
     r.announcing = this.track(job.catch(() => {}));
   }
@@ -563,6 +695,7 @@ class VoiceCompanion {
         for (const r of this.live.values()) {
           if (r.record.conversation_id === request.conversation_id) {
             this.announce(r, line, clipped(event.text, REPLY_CHARS), key, state === 'waiting_for_operator');
+            if (r.briefing) r.briefing.at = 0; // a reply may change questions and promises
           }
         }
       }

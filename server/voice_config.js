@@ -62,6 +62,8 @@ function readVoiceConfig(env = process.env) {
     mediaURL: loopbackURL(env.PENTACLE_VOICE_MEDIA_URL || 'http://127.0.0.1:7798'),
     mediaTokenFile: env.PENTACLE_VOICE_MEDIA_TOKEN_FILE || null,
     keyFile: env.PENTACLE_VOICE_OPENAI_KEY_FILE || null,
+    // Wave 2l: the private memory workspace the companion may read (optional).
+    memoryRoot: env.PENTACLE_VOICE_MEMORY_ROOT || env.PENTACLE_MEMORY_ROOT || null,
     // An environment key is supported on the server only. It is never returned
     // in public config, status, exceptions or the client SDP response.
     key: env.OPENAI_API_KEY || null, maxSessionMs: 30 * 60 * 1000, idleMs: 5 * 60 * 1000, maxActive: 2 };
