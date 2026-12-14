@@ -2079,3 +2079,180 @@ Wave 2n checkpoint 2026-12-14:
   word, followed by one web-host restart covering Waves 2m and 2n.
 - Deployment: no new configuration. `chatStream.hostMap.local`, if set, is
   used. The daemon's spawn catalog decides the offered models.
+
+## Wave 2o: the assistant's name, its seat in status, and one read-back
+
+Evidence: a live conversation on 2026-12-14 (private receipt outside the repo). Three
+defects, all in the companion, none in speech quality.
+
+1. **Name.** `assistantName()` returns `title || session_name`. The composite carries
+   its configured name in `display_name`, so the model received the generic session
+   name. Speech recognition also renders the name as several sound-alikes, and the
+   companion asked about each one.
+2. **Status.** `pentacle_status` lists the composite under its session name and says
+   nothing about the seat it is bound to. With the seat back online, the companion
+   still answered from an 11-hour-old memory that it was offline.
+3. **Read-back loop.** A pending action was confirmable only in the turn group right
+   after the read-back. A correction turn in which the model called no tool used up
+   that window. The following "yes" was then sent as a new `pentacle_request`, which
+   refused a bare answer with an instruction about registered questions ("name what it
+   answers"). A "yes" followed by a restatement of the request (more than five words)
+   counted as an amendment, so it asked again.
+
+Decision (operator, 2026-12-14): **read back once.** One read-back. A plain or
+restating "yes" then sends it, and a correction followed by "yes" sends the corrected
+action. No loop, and no request to rephrase.
+
+### Contract (revised after spec review B1-B5)
+
+N1. `assistantName()` returns `display_name || title || session_name` of the configured
+composite, clipped to 60 characters. No name is hardcoded anywhere in the repo.
+
+N2. Instructions: `assistant_name` in history is the always-on assistant. Speech
+recognition often mishears it. A word in the operator's speech that sounds like that name
+(similar sounds, one or two letters different, split or merged) means the assistant. Use
+it without asking. Ask only when the word could equally name a chat or agent shown by
+status. The read-back uses the real name. Resolving a sound-alike never skips a read-back.
+
+S1. `pentacle_status` adds `assistant: { name, stream_id, seat, seat_stream_id?, restore_state? }`.
+It reads the binding with the existing `assistant.binding` request, bounded at 3 s, and the
+inventory snapshot. When the backend is disconnected it reports `unknown` at once,
+without a read. `seat` is decided in this order:
+1. The binding read failed or timed out → `unknown`.
+2. No seat is bound (no binding `stream_id`) → `offline`.
+3. `restore.state` is `pending`, `spawning`, `spawned` or `bound` → `restoring`.
+4. The bound seat's session is open, with `pane_status` absent or `pane_alive`, and no `presumed_dead_at` → `running`.
+5. Otherwise → `offline`.
+
+`restore_state` passes `restore.state` through whenever it is present (for example
+`degraded`). The composite's own entry in `agents` uses the same name. No generations are
+exposed.
+
+S2. Instructions: for the assistant's state use `pentacle_status.assistant.seat`. A
+fresh status read always overrides memory about the assistant being offline or online.
+
+Definitions:
+- **Whole-turn yes** is the existing `affirmative()`.
+- **Decline** is a turn whose first words are one of: no, nope, don't, do not, deny, cancel,
+  never mind, forget it, stop, except when the turn starts with "no problem", "no worries" or "don't worry".
+- **Leading yes** is an `AFFIRM` phrase other than `please`, at the start of the turn,
+  followed by the end of the turn, punctuation or a space.
+- **Contrast** is any of these in the rest of the turn: no, not, don't, never, cancel,
+  wait, but, instead, except, change, rather, actually, only, later, tomorrow, tonight, today, after, before, also, too, plus, as well,
+  hold on, or any digit (the additive words are implementation-review advisory 2).
+
+The server records the last turn group in which a tool was called. It records this in
+`voiceTool` for every tool call, before the tool runs.
+
+R0. **A decline cancels.** When a turn group starts (where `groupSeq` advances, before history
+is built or any tool runs), the server records the group's operator text and start time.
+If an action is pending and that turn is a decline, the pending action is cancelled
+(`r.pendingAction = null`, noted as cancelled in this group). A later
+yes then finds nothing to confirm.
+
+R1. **One extension.** A pending action stays confirmable in the turn group right after
+the read-back, as today. If that group calls no tool and is not a decline, it gets one
+extension: its operator words are appended as `[Correction] …`, the action's group becomes
+that group, and `expires` is that group's start time plus `ACTION_MS`. The companion's
+spoken reply in that group counts as the new read-back. A second consecutive group with
+no tool call, or any group in which another tool is called, lapses the action. Lapsing
+records `lapsed_at`. `ACTION_MS` still applies.
+
+R2. **Yes sends.** For a non-decision pending action, `pentacle_confirm_action` sends when
+either:
+- the turn is a whole-turn yes; or
+- the turn is a leading yes with no contrast, and the model passed `adds_to_action: false`.
+
+Anything else amends, as today. The operator's full words are sent verbatim with the
+action. A decision confirmation (`pentacle_answer_decision`) keeps the whole-turn yes rule
+only, unchanged.
+
+R3. **A misrouted bare answer.** When a proposing tool (`pentacle_request`,
+`pentacle_follow_up`, `pentacle_start_chat`, `pentacle_ask_chat`, `pentacle_tell_chat`) is
+called, this check runs **before** the Wave 2n replace rule:
+- A whole-turn yes with a pending **non-decision** action: confirm that action under R2.
+- A whole-turn yes with a pending **decision** action: return
+  `voice_use_confirm_action`, with the pending action_id. Nothing is sent.
+- A whole-turn yes with an action that lapsed within `ACTION_MS` of `lapsed_at`: return
+  `voice_action_confirmation_expired`, telling the model to read the action back again with
+  the same tool.
+- A whole-turn yes with nothing pending or recently lapsed: return
+  `voice_nothing_to_confirm`, saying nothing was sent and to ask what to send.
+- A bare `no`/`deny` (existing `BARE`): R0 already cancelled any pending action. Return
+  `action_cancelled` when one was cancelled in this turn, otherwise
+  `voice_nothing_to_confirm`.
+
+`BARE_ANSWER`'s registered-question wording stays only on the decision submit path
+(`submit`).
+
+Unchanged: the first proposal returns `confirmation_needed`, there is no confirmation in
+the same turn as a read-back, the decision-answer path, and Wave 2n question sends.
+
+### Tests (RED first, from the transcript, with a placeholder assistant name)
+
+T1. History `assistant_name` uses `display_name` over `title` and `session_name`.
+T2. Instructions contain the sound-alike rule (including "never skips a read-back") and
+the status-overrides-memory rule. The real-name check lives in the local privacy scan, not
+in the repo.
+T3. Status `assistant.seat` follows the S1 order:
+- `running`;
+- `offline` when the seat is presumed dead, closed, has a dead pane, is missing, or no seat is bound;
+- `restoring`, including when the seat is missing during `pending`;
+- `offline` plus `restore_state: degraded`;
+- `unknown` on a binding error, on a hang (within 3 s) and when disconnected.
+
+The composite entry is labelled with the name, and no generations appear.
+T4. Propose, then a correction turn with no tool call, then "Yes.": the action is sent,
+and its words contain the correction.
+T5. Propose, then two turns with no tool call, then "yes": lapsed. Propose, then a turn
+that calls another tool, then "yes": lapsed.
+T6. Propose, then "No, cancel that" (no tool), then "yes" routed to confirm or to
+`pentacle_request`: nothing is sent.
+T7. "Yes, have <name> start all the agents" with `adds_to_action: false`: sent in one
+step. With `true`: confirmation_needed. Each of these amends even with
+`adds_to_action: false`:
+- "Please don't send it"
+- "Please change it to the fence"
+- "Okay, no, wait"
+- "Yes, but not the fence"
+- "Sure, actually make it tomorrow"
+- "Yes 42"
+- "Actually only the coding agents"
+
+T8. A decision held for read-back: "Yes, but only for today" with
+`adds_to_action: false` amends. A bare yes routed to `pentacle_request` returns
+`voice_use_confirm_action`, and nothing is sent.
+T9. A bare "Yes." routed to `pentacle_request`:
+- sends the pending action;
+- with a pending start-chat action and the yes routed to `pentacle_tell_chat`, confirms the start (R3 runs before replace);
+- after a lapse, returns expired;
+- with nothing pending, returns `voice_nothing_to_confirm`, without the registered-question wording.
+
+A bare "No." routed to `pentacle_request` with an action pending cancels it.
+T10. The existing suites stay green. The Wave 2l "let me think" test is updated for R1:
+one thinking turn now keeps the action and appends it.
+
+T11. A decline turn in which the model itself calls `pentacle_confirm_action` ("No, don't send it") cancels first: confirm returns `voice_action_unavailable` and nothing is sent. "No problem, send it" is not a decline.
+
+N3 (spec re-review advisory 1). Instructions: never offer an action as a yes/no question without calling its proposing tool; the tool's read-back is the offer. `voice_nothing_to_confirm` asks the operator for the request in their own words.
+
+Spec review: REJECT (B1-B5), then ACCEPT WITH ADVISORIES after revision; advisories 1-4 adopted above. Review: reviews/speech-routing-impl-20261206/review-wave2o-spec.md.
+
+Validation: focused suites, mutation controls on N1/S1/R0/R1/R2/R3, independent
+implementation review, both gates, privacy scan, then push on the operator's word and
+restart the web host.
+
+C1 (defect found during implementation; in scope because the operator's live deployment uses Claude CLI reasoning).
+- **The defect:** the CLI structured answer had a fixed field list (`cli_reasoning.js` FIELDS). It never gained the Wave 2n chat tool arguments (provider, model, effort, objective, chat_id) or `adds_to_action`. So under CLI reasoning, chat starts and tells arrived with no arguments. `pentacle_tell_chat`'s `text` argument also collided with the spoken `text` field.
+- **Fix:** FIELDS are derived from TOOLS. `pentacle_tell_chat` takes `message`. `adds_to_action` is a string enum `yes`/`no`, because every tool argument is a string under strict parsing.
+- **Test:** T12 checks that every tool argument reaches the CLI schema and that no argument is named `text`.
+- **Fixtures:** the test CLI's answers are built from the schema.
+
+Wave 2o implementation review: ACCEPT WITH ADVISORIES, no blocker. Adopted: additive
+contrast words (2); a new proposal or a decline clears an older lapse (3); "deny" is a
+decline (4); docs note that a new request starting with a decline word cancels the
+pending action first (5). Mutation controls: 25/28 killed on the first run; the two R2
+survivors were killed by added cases; the S1 disconnected guard was removed as
+unreachable (equivalent mutant). Follow-up, not in this wave (advisory 1): the web
+host's session rows omit `presumed_dead_at`, and a seat on an unreachable host keeps
+its last `pane_alive`; the seat check should also treat an offline host as offline.

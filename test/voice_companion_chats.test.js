@@ -129,7 +129,7 @@ test('Wave 2n: a confirm with a model, effort or objective the catalog refuses s
     [{ ...START, objective: 'x'.repeat(121) }, 'voice_chat_objective_invalid']]) {
     const { f, api, spawns } = await setup(t);
     await turn(f, api, 'Start a chat.', [{ output: [fnCall('pentacle_start_chat', args)] }, { output: [message('Go ahead?')] }]);
-    api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: f.runtime().pendingAction.action_id })] }), { output: [message('No.')] });
+    api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: f.runtime().pendingAction.action_id, adds_to_action: 'no' })] }), { output: [message('No.')] });
     const before = api.responses.length; f.say('Yes.');
     await until(() => api.responses.length === before + 2, 'rounds'); await f.idle();
     const out = toolOutputs(api.responses.at(-1)).at(-1);
@@ -203,7 +203,7 @@ test('Wave 2n: asking a started chat sends only the operator\'s words to that ch
 test('Wave 2n: telling a chat is always read back and sends the read-back text with the operator\'s words', async t => {
   const { f, api } = await setup(t);
   const id = chatRecord(f);
-  const [, held] = await turn(f, api, 'Tell the shed chat to use cedar.', [{ output: [fnCall('pentacle_tell_chat', { chat_id: id, text: 'Use cedar for the cladding.' })] }, { output: [message('Tell it to use cedar. Go ahead?')] }]);
+  const [, held] = await turn(f, api, 'Tell the shed chat to use cedar.', [{ output: [fnCall('pentacle_tell_chat', { chat_id: id, message: 'Use cedar for the cladding.' })] }, { output: [message('Tell it to use cedar. Go ahead?')] }]);
   assert.equal(toolOutputs(held)[0].state, 'confirmation_needed'); assert.equal(f.messages.length, 0);
   await f.confirm();
   assert.equal(f.messages.length, 1);

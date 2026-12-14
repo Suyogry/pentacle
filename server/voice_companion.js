@@ -70,6 +70,18 @@ const affirmative = text => {
 const BARE_ANSWER = { error: 'voice_decision_requires_bound_answer', instruction: 'No action was submitted. If a registered question is pending, '
   + 'present it first, then use the bound answer tool. Otherwise ask the operator to say the answer again naming what it answers, '
   + 'for example "for point one, yes".' };
+// Wave 2o: decline, leading yes and contrast, on the same normalized words as affirmative().
+const plainWords = text => String(text || '').toLowerCase().replace(/\u2019/g, "'").replace(/[.,!?;:"\u201c\u201d\u2026\u2014\u2013-]+/g, ' ')
+  .replace(/\s+/g, ' ').trim();
+const DECLINE = /^(?:no|nope|don't|do not|deny|cancel|never mind|nevermind|forget it|stop)(?: |$)/;
+const NOT_DECLINE = /^(?:no problem|no worries|don't worry)(?: |$)/;
+const declined = text => { const p = plainWords(text); return DECLINE.test(p) && !NOT_DECLINE.test(p); };
+const LEADING_YES = /^(?:yes|yeah|yep|sure|okay|ok|confirm|confirmed|correct|go ahead|do it|send it|please do|that'?s right)(?= |$)/;
+const CONTRAST = /\b(?:no|not|don't|never|cancel|wait|but|instead|except|change|rather|actually|only|later|tomorrow|tonight|today|after|before|also|too|plus|as well|hold on)\b|\d/;
+const leadingYes = text => { const p = plainWords(text); const m = p.match(LEADING_YES); return !!m && !CONTRAST.test(p.slice(m[0].length)); };
+const PROPOSING = new Set(['pentacle_request', 'pentacle_follow_up', 'pentacle_start_chat', 'pentacle_ask_chat', 'pentacle_tell_chat']);
+const NOTHING_TO_CONFIRM = { error: 'voice_nothing_to_confirm', sent: false,
+  instruction: 'Nothing was waiting for this answer and nothing was sent. Ask the operator what they want to send, in their own words.' };
 const BARE = text => /^(?:yes|approve|go ahead|proceed|allow (?:it|that))\b/i.test(text.trim()) || /^(?:no|deny)[\s.!]*$/i.test(text.trim());
 // Bounded, masked copy of a daemon item for the model.
 const bounded = value => Object.fromEntries(Object.entries(value && typeof value === 'object' ? value : {}).slice(0, 12)
@@ -332,7 +344,7 @@ class VoiceCompanion {
   }
   assistantName() {
     const session = this.chat.snapshot({ includeEvents: false }).sessions?.find(s => s.stream_id === this.config.assistant);
-    return clipped(session?.title || session?.session_name, 60) || null;
+    return clipped(session?.display_name || session?.title || session?.session_name, 60) || null;
   }
   // The owner's assistant replies within the memory window, newest first.
   replies(owner) {
@@ -366,6 +378,8 @@ class VoiceCompanion {
     const prior = this.store.get('tool', key);
     if (prior) return prior.result || { state: prior.state || 'already_handled', duplicate: true };
     this.store.put('tool', key, r.record.owner, { session_id: r.record.id, turn_id: turn.id, name, state: 'started' });
+    if (!r.toolGroups) r.toolGroups = new Set();
+    r.toolGroups.add(r.groupSeq);
     let result;
     try { result = await this.runTool(r, turn, name, args); }
     catch (error) { result = { error: error.code || 'voice_backend_unavailable' }; }
@@ -384,7 +398,7 @@ class VoiceCompanion {
   runTool(r, turn, name, args) {
     if (this.now() - r.lastControl > 20000) throw new VoiceError('voice_control_lease_expired', 403);
     if (ACTIONS.has(name)) return this.propose(r, turn, name, args);
-    if (name === 'pentacle_confirm_action') return this.confirmAction(r, turn, args.action_id);
+    if (name === 'pentacle_confirm_action') return this.confirmAction(r, turn, args.action_id, args.adds_to_action);
     if (name === 'pentacle_chat_options') return this.chatOptions();
     if (name === 'pentacle_ask_chat') return this.askChat(r, turn, args);
     if (name === 'pentacle_cancel_action') return this.cancelAction(r, args.action_id);
@@ -413,14 +427,49 @@ class VoiceCompanion {
   }
   // The pending action, while it can still be confirmed: only in the turn
   // group after the read-back, within two minutes.
+  // Wave 2o R1: one turn group with no tool call after the read-back is a
+  // correction: its words join the action, which gets one extension.
   pendingAction(r) {
     const p = r.pendingAction;
-    if (p && (this.now() > p.expires || r.groupSeq > p.group + 1)) { r.pendingAction = null; r.lapsedAction = p.action_id; }
-    return r.pendingAction;
+    if (!p) return null;
+    const lapse = () => { r.pendingAction = null; r.lapsedAction = p.action_id; r.lapsedAt = this.now(); return null; };
+    if (r.groupSeq > p.group + 1) {
+      const next = p.group + 1, info = r.groups?.get(next);
+      if (p.extended || r.groupSeq !== next + 1 || !info || r.toolGroups?.has(next) || declined(info.text)) return lapse();
+      Object.assign(p, { words: p.words + '\n[Correction] ' + info.text, group: next, expires: info.at + ACTION_MS, extended: true });
+    }
+    if (this.now() > p.expires) return lapse();
+    return p;
+  }
+  // Wave 2o R0: called where a turn group starts, before history or tools.
+  beginGroup(r, turn) {
+    const g = r.groupSeq;
+    if (!r.groups) r.groups = new Map();
+    r.groups.set(g, { text: turn.text, at: this.now() });
+    for (const k of r.groups.keys()) if (k < g - 8) r.groups.delete(k);
+    if (r.toolGroups) for (const k of r.toolGroups) if (k < g - 8) r.toolGroups.delete(k);
+    r.declinedGroup = null;
+    if (this.pendingAction(r) && declined(turn.text)) { r.pendingAction = null; r.lapsedAction = null; r.declinedGroup = g; }
   }
   // The first action of a turn sends nothing: it is held for a read-back. An
   // action in the confirming turn amends the held one.
   propose(r, turn, kind, args) {
+    // Wave 2o R3: a bare answer on a proposing tool, before any target check or the replace rule.
+    if (PROPOSING.has(kind)) {
+      const pending = this.pendingAction(r);
+      if (affirmative(turn.text)) {
+        if (pending?.kind === 'pentacle_answer_decision') return { error: 'voice_use_confirm_action', action_id: pending.action_id, sent: false,
+          instruction: 'A decision answer is waiting. Nothing was sent. Call pentacle_confirm_action with this action_id.' };
+        if (pending) return this.confirmAction(r, turn, pending.action_id, false);
+        if (r.lapsedAction && this.now() - (r.lapsedAt || 0) <= ACTION_MS) return { error: 'voice_action_confirmation_expired', sent: false,
+          instruction: 'The earlier action was not sent and has lapsed. Read it back again by calling the same tool with the operator\'s request, then ask once more.' };
+        return { ...NOTHING_TO_CONFIRM };
+      }
+      if (/^(?:no|deny)[\s.!]*$/i.test(turn.text.trim())) {
+        if (r.declinedGroup === r.groupSeq) return { state: 'action_cancelled', sent: false };
+        if (!pending) return { ...NOTHING_TO_CONFIRM };
+      }
+    }
     if (kind === 'pentacle_follow_up') this.followTarget(r.record.owner, args.request_id);
     if (kind === 'pentacle_ask_chat' || kind === 'pentacle_tell_chat') this.ownChat(r.record.owner, args.chat_id);
     if (kind === 'pentacle_start_chat') {
@@ -445,15 +494,17 @@ class VoiceCompanion {
     }
     const action = { action_id: uuid(), kind: amend ? prior.kind : kind, args: amend && !ARG_KINDS.has(kind) ? prior.args : args,
       words: amend ? prior.words + '\n[Correction] ' + turn.text : turn.text, group: r.groupSeq, expires: this.now() + ACTION_MS };
-    r.pendingAction = action;
+    r.pendingAction = action; r.lapsedAction = null;
     return { state: 'confirmation_needed', action_id: action.action_id, ...(amend ? { amended: true } : {}), sent: false,
       instruction: 'Nothing was sent. Say briefly what you will send and ask whether to go ahead.' };
   }
-  async confirmAction(r, turn, id) {
+  async confirmAction(r, turn, id, addsToAction) {
     const p = this.pendingAction(r);
     if (!p && id && id === r.lapsedAction) throw new VoiceError('voice_action_confirmation_expired', 409);
     if (!p || p.action_id !== id) throw new VoiceError('voice_action_unavailable', 404);
-    if (!affirmative(turn.text)) {
+    // Wave 2o R2: a leading yes that only restates sends; a decision keeps the whole-turn rule.
+    const sends = affirmative(turn.text) || (p.kind !== 'pentacle_answer_decision' && addsToAction === 'no' && leadingYes(turn.text));
+    if (!sends) {
       // More than a plain yes: what was added must be read back too.
       Object.assign(p, { words: p.words + '\n[Correction] ' + turn.text, group: r.groupSeq, expires: this.now() + ACTION_MS });
       return { state: 'confirmation_needed', action_id: p.action_id, amended: true, sent: false,
@@ -468,7 +519,7 @@ class VoiceCompanion {
     if (p.kind === 'pentacle_answer_decision') return this.answerDecision(r, confirmed, p.args.decision_id);
     if (p.kind === 'pentacle_start_chat') return this.startChat(r, p);
     if (p.kind === 'pentacle_ask_chat' || p.kind === 'pentacle_tell_chat') {
-      return this.sendToChat(r, { ...turn, text: p.words }, this.ownChat(r.record.owner, p.args.chat_id), p.kind === 'pentacle_tell_chat' ? p.args.text : null);
+      return this.sendToChat(r, { ...turn, text: p.words }, this.ownChat(r.record.owner, p.args.chat_id), p.kind === 'pentacle_tell_chat' ? p.args.message : null);
     }
     throw new VoiceError('voice_action_unavailable', 404);
   }
@@ -714,6 +765,7 @@ class VoiceCompanion {
   }
   // A question goes at once with only the operator's words; anything else is read back.
   askChat(r, turn, args) {
+    if (affirmative(turn.text) || /^(?:no|deny)[\s.!]*$/i.test(turn.text.trim())) return this.propose(r, turn, 'pentacle_ask_chat', args);
     const c = this.ownChat(r.record.owner, args.chat_id);
     if (!informationQuestion(turn.text)) return this.propose(r, turn, 'pentacle_ask_chat', args);
     return this.sendToChat(r, turn, c, null);
@@ -813,13 +865,37 @@ class VoiceCompanion {
         last_reply_age: last ? age(now - when(last)) : null };
     });
   }
-  agentStatus() {
+  // Wave 2o S1: the assistant by name and whether its bound seat runs.
+  async assistantSeat(sessions) {
+    const name = this.assistantName();
+    const view = { name, stream_id: this.config.assistant, seat: 'unknown' };
+    let binding;
+    try {
+      let timer;
+      binding = await Promise.race([this.chat.sendCommand({ type: 'assistant.binding' }, 'assistant.binding', { timeoutMs: 3000 }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 3000); })]).finally(() => clearTimeout(timer));
+    } catch { return view; }
+    if (!binding || typeof binding !== 'object') return view;
+    const restore = binding.restore?.state ? String(binding.restore.state) : null;
+    if (restore) view.restore_state = clipped(restore, 40);
+    const seatId = binding.stream_id ? String(binding.stream_id) : null;
+    if (!seatId) return { ...view, seat: 'offline' };
+    view.seat_stream_id = clipped(seatId, 120);
+    if (['pending', 'spawning', 'spawned', 'bound'].includes(restore)) return { ...view, seat: 'restoring' };
+    const s = sessions.find(row => row.stream_id === seatId);
+    const alive = s && s.status === 'open' && (s.pane_status == null || s.pane_status === 'pane_alive') && !s.presumed_dead_at;
+    return { ...view, seat: alive ? 'running' : 'offline' };
+  }
+  async agentStatus() {
     const backend = this.backendStatus();
-    if (!backend.backend_connected) return { ...backend, state: 'unavailable', agents: [] };
+    if (!backend.backend_connected) return { ...backend, state: 'unavailable', agents: [],
+      assistant: { name: this.assistantName(), stream_id: this.config.assistant, seat: 'unknown' } };
     const snapshot = this.chat.snapshot({ includeEvents: false });
-    return { ...backend, observed_at: new Date(this.now()).toISOString(), state: 'snapshot',
-      agents: (snapshot.sessions || []).slice(0, 30).map(s => ({ stream_id: s.stream_id,
-        name: clipped(s.title || s.session_name, 100), role: clipped(s.role, 60), phase: clipped(s.phase, 80),
+    const sessions = snapshot.sessions || [];
+    const assistant = await this.assistantSeat(sessions);
+    return { ...backend, observed_at: new Date(this.now()).toISOString(), state: 'snapshot', assistant,
+      agents: sessions.slice(0, 30).map(s => ({ stream_id: s.stream_id,
+        name: s.stream_id === this.config.assistant ? assistant.name : clipped(s.title || s.session_name, 100), role: clipped(s.role, 60), phase: clipped(s.phase, 80),
         status: clipped(s.status, 80), status_card: s.status_card ? clipped(typeof s.status_card === 'string'
           ? s.status_card : JSON.stringify(s.status_card), 700) : null })),
       lanes: (snapshot.work_lanes?.lanes || []).slice(0, 20).map(l => ({ lane_id: l.lane_id, title: clipped(l.title), state: l.state || l.status || 'unknown' })) };

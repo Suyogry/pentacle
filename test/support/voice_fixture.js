@@ -191,7 +191,7 @@ function fixture(t, { chat: chatOverrides = {}, api, local = null, policy = { st
     confirm: async (words = 'Yes.') => {
       await until(() => f.runtime()?.pendingAction, 'action held for read-back');
       await f.idle();
-      api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: f.runtime()?.pendingAction?.action_id || 'none' })] }),
+      api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: f.runtime()?.pendingAction?.action_id || 'none', adds_to_action: 'no' })] }),
         { output: [message('Sent.')] });
       f.say(words);
       await until(() => !f.runtime()?.pendingAction, 'action confirmed');

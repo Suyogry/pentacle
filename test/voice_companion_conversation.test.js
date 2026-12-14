@@ -144,8 +144,11 @@ test('Wave 2l: a request is read back and sent only on a plain yes in the next t
   const id = r.pendingAction.action_id;
   const [same] = await turn(f, api, 'Hmm, let me think.', [{ output: [message('Take your time.')] }]);
   assert.deepEqual(historyOf(same).pending_action.words, 'Book the plumber for Friday.', 'the pending action is in history');
-  // The thinking turn used up the window: a yes now is too late, and the action is gone from history.
-  const [, late] = await turn(f, api, 'Yes.', [{ output: [fnCall('pentacle_confirm_action', { action_id: id })] }, { output: [message('That lapsed.')] }]);
+  // Wave 2o R1: one thinking turn with no tool call keeps the action and joins its words.
+  const [second] = await turn(f, api, 'Okay.', [{ output: [message('Go ahead?')] }]);
+  assert.equal(historyOf(second).pending_action.words, 'Book the plumber for Friday.\n[Correction] Hmm, let me think.');
+  // A second turn without a tool call lapses it: a yes now is too late, and the action is gone from history.
+  const [, late] = await turn(f, api, 'Yes.', [{ output: [fnCall('pentacle_confirm_action', { action_id: id, adds_to_action: 'no' })] }, { output: [message('That lapsed.')] }]);
   assert.equal(toolOutputs(late)[0].error, 'voice_action_confirmation_expired');
   assert.equal(historyOf(api.responses.at(-2)).pending_action, undefined, 'a lapsed action is not shown as pending');
   assert.equal(f.messages.length, 0);
@@ -160,7 +163,7 @@ test('Wave 2l: a confirm in the proposing turn is refused and keeps the pending 
   const api = await fakeOpenAI(t); const f = fixture(t, { api });
   await f.start(); const r = f.runtime();
   api.script.push({ output: [fnCall('pentacle_request')] },
-    () => ({ output: [fnCall('pentacle_confirm_action', { action_id: r.pendingAction.action_id })] }), { output: [message('Go ahead?')] });
+    () => ({ output: [fnCall('pentacle_confirm_action', { action_id: r.pendingAction.action_id, adds_to_action: 'no' })] }), { output: [message('Go ahead?')] });
   f.say('Order more coffee.');
   await until(() => api.responses.length === 3, 'rounds'); await f.idle();
   // Refused: the read-back holds the turn's one action; the yes must come in the operator's next turn.
@@ -176,7 +179,7 @@ test('Wave 2l: more than a plain yes amends and reads back again; cancel and lap
   await turn(f, api, 'Archive the old photos.', [{ output: [fnCall('pentacle_request')] }, { output: [message('Go ahead?')] }]);
   for (const words of ['Yes, and also delete the branch.', 'Yeah no.', 'Yes, 3.', 'Ok 10:30.', 'Yes 好的 删除.', 'Yes yes okay sure go ahead.']) {
     const id = r.pendingAction.action_id;
-    const [, out] = await turn(f, api, words, [{ output: [fnCall('pentacle_confirm_action', { action_id: id })] }, { output: [message('Read back again. Go ahead?')] }]);
+    const [, out] = await turn(f, api, words, [{ output: [fnCall('pentacle_confirm_action', { action_id: id, adds_to_action: 'yes' })] }, { output: [message('Read back again. Go ahead?')] }]);
     const o = toolOutputs(out)[0];
     assert.equal(o.state, 'confirmation_needed', words); assert.equal(o.amended, true);
     assert.equal(f.messages.length, 0, words + ' sends nothing');
@@ -194,7 +197,7 @@ test('Wave 2l: more than a plain yes amends and reads back again; cancel and lap
   // After 2 minutes a pending action lapses.
   await turn(f, api, 'Archive the old photos.', [{ output: [fnCall('pentacle_request')] }, { output: [message('Go ahead?')] }]);
   const lapsed = r.pendingAction.action_id; r.pendingAction.expires = Date.now() - 1;
-  const [, out] = await turn(f, api, 'Yes.', [{ output: [fnCall('pentacle_confirm_action', { action_id: lapsed })] }, { output: [message('Too late.')] }]);
+  const [, out] = await turn(f, api, 'Yes.', [{ output: [fnCall('pentacle_confirm_action', { action_id: lapsed, adds_to_action: 'no' })] }, { output: [message('Too late.')] }]);
   assert.equal(toolOutputs(out)[0].error, 'voice_action_confirmation_expired');
   assert.equal(f.messages.length, 0);
 });
@@ -294,7 +297,7 @@ test('Wave 2l: a yes over a read-back, an ask or a pending action is a turn; an 
   f.say('Order the timber.');
   await until(() => r.pendingAction && r.pipeline.speaker.speaking() && !r.pipeline.conversing, 'read-back playing');
   rounds = api.responses.length;
-  api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: r.pendingAction?.action_id || 'none' })] }), { output: [message('Sent.')] });
+  api.script.push(() => ({ output: [fnCall('pentacle_confirm_action', { action_id: r.pendingAction?.action_id || 'none', adds_to_action: 'no' })] }), { output: [message('Sent.')] });
   f.say('Yes.');
   await until(() => f.messages.length === 1, 'a yes while pending confirms'); await f.idle();
   // An STT failure while held promotes to the normal handling.

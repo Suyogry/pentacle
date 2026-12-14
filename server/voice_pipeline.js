@@ -260,6 +260,7 @@ class VoicePipeline {
     const reasoning = this.reasoning = new AbortController();
     // Turn groups that reach reasoning: a read-back is confirmed in the next one.
     this.r.groupSeq = (this.r.groupSeq || 0) + 1;
+    this.companion.beginGroup(this.r, turn);
     // A holding line is spoken while the lookup runs; the reply follows it.
     let holding = null;
     const onHolding = text => {

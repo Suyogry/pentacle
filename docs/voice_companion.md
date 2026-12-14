@@ -654,8 +654,7 @@ Afterwards the companion talks to that chat:
   finish?". Requests such as "can you push it?", several sentences, or a
   question with an added instruction are read back first.
 - **Instructions.** `pentacle_tell_chat` asks the chat to change or do
-  something. It is always read back, and sends the read-back text with your
-  words.
+  something. It is always read back, and sends its `message` with your words.
 - **Which chats.** The companion can message only chats it started. It never
   messages the assistant or your other chats this way.
 
@@ -669,6 +668,55 @@ replies are:
 - The companion waits on at most five chats at once.
 - Replies are masked, stored for 30 days, listed in history `chats`, and kept
   apart from the assistant's own replies, tasks and follow-ups.
+
+## Read-back, the assistant's name and its seat
+
+**One read-back.** Each action is read back once:
+
+- **Saying yes sends it.** A plain "yes", or a yes that only restates the
+  action ("yes, have the assistant start the agents"), sends it.
+- **One correction is allowed.** If your next turn corrects the action and the
+  companion replies without calling a tool, your words are added to the action
+  and the following "yes" sends the corrected action. Only one turn like this is
+  allowed: a second one, or a turn in which the companion does something else,
+  drops the action.
+- **A decline cancels it.** A turn that starts with no, nope, don't, deny, cancel,
+  never mind, forget it or stop cancels the pending action at once, whatever the
+  companion does next. "No problem" and "don't worry" are not declines. A new
+  request that starts with one of these words, such as "Stop the agents", also
+  cancels the pending action first; the new request is then read back on its own.
+- **Some yeses are read back again.** This happens when anything after the yes
+  contains a contrast or a time, or any digit. The contrast words are no, not,
+  don't, never, cancel, wait, but, instead, except, change, rather, actually,
+  only, also, too, plus, as well and hold on. The time words are later, tomorrow, tonight, today, after and before.
+- **Decisions are stricter.** An answer to a registered decision is sent only on
+  a plain yes of at most five words.
+- **A misrouted yes still confirms.** A plain yes that the companion sends as a
+  new request confirms the pending action instead. If the action has lapsed, the
+  companion is told to read it back again. If nothing is pending, it asks what
+  you want to send.
+
+**The assistant's name.** The companion uses the assistant session's display
+name. Speech recognition often mishears a short name. A word that sounds like
+it, with one or two letters different, or split or merged, is taken to mean the
+assistant. This never skips the read-back.
+
+**The assistant's seat.** `pentacle_status` returns `assistant` with its name
+and `seat`:
+- `running`: the bound seat's session is open and its pane is alive.
+- `offline`: the seat is missing, closed, dead or presumed dead, or nothing is
+  bound.
+- `restoring`: a restore is pending, spawning, spawned or bound.
+- `unknown`: the binding could not be read within 3 seconds, or the backend is
+  disconnected.
+
+`restore_state` passes the restore's state through, for example `degraded`. A
+fresh status read overrides older memory of the assistant being offline.
+
+**Claude or Codex CLI reasoning.** The CLI's structured answer has one field
+for every tool argument. This includes the chat tools' provider, model, effort,
+objective, chat and message fields, and `adds_to_action`. `pentacle_tell_chat`
+takes `message`, so that it cannot clash with the spoken `text` field.
 
 ## Spoken decisions
 
