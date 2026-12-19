@@ -709,14 +709,22 @@ assistant. This never skips the read-back.
 **The assistant's seat.** `pentacle_status` returns `assistant` with its name
 and `seat`:
 - `running`: the bound seat's session is open and its pane is alive.
-- `offline`: the seat is missing, closed, dead or presumed dead, or nothing is
-  bound.
+- `offline`: the seat is missing, closed, dead or presumed dead, its host is
+  offline or degraded, or nothing is bound.
 - `restoring`: a restore is pending, spawning, spawned or bound.
 - `unknown`: the binding could not be read within 3 seconds, or the backend is
   disconnected.
 
 `restore_state` passes the restore's state through, for example `degraded`. A
 fresh status read overrides older memory of the assistant being offline.
+
+**A read-back for an assistant that is not running.**
+
+- When a request or follow-up for the assistant is read back, the companion checks
+  the seat, bounded at 1 second. An amendment reuses that check.
+- If the seat is offline or restoring, the companion says so. It does not promise
+  delivery, because an input to a seat on an unreachable host is not queued.
+- The warning never changes what is sent.
 
 **Claude or Codex CLI reasoning.** The CLI's structured answer has one field
 for every tool argument. This includes the chat tools' provider, model, effort,

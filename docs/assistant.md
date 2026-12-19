@@ -224,6 +224,19 @@ Use the existing authenticated operator or trusted service spawn interface to cr
 
 Private deployments may place an `agents/<role>_baseline.md` in their configured memory root so the existing orchestration CLI prepends it on spawn. The kit ships a starting point for the assistant itself in [`process/agents/assistant_baseline.md`](../process/agents/assistant_baseline.md): what wakes the front desk, context limits, outcome-first decisions, and advisor and external-agent etiquette. Copy it into your private root and adapt it. The daemon does not invent or manage personal memory. The bootstrap should load a compact private context file and link existing work/receipt records. Record new commitments before acknowledging them, and retain dispatch IDs so a successor checks delivery evidence before retrying. A conversation checkpoint is not evidence that a project completed.
 
+## Stop on the assistant's thread
+
+With a direct primary configured, Stop on the assistant's thread sends one Escape to
+the bound seat. This works from the mobile app and any client that honours the
+composite's `interrupt_v1` capability.
+
+- Only the bound seat is interrupted. Work lanes and child agents it started keep
+  running.
+- Stop ends the seat's current turn but does not settle a request the thread is
+  waiting on. The thread can keep showing "Waiting for ..." (and Stop) until the seat
+  replies or the request settles.
+- In router mode there is no bound seat, so Stop is not offered.
+
 ## Continuation and failure
 
 Exactly one assistant holder is admitted, except for the bounded overlap during an existing managed handoff. Concurrent activation and role grants are serialized; unresolved persisted spawn intents also prevent a duplicate activation. Repeating the same spawn request keeps existing idempotent replay semantics.

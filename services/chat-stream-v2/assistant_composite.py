@@ -786,6 +786,8 @@ class AssistantComposite:
                 "terminal": False,
                 COMPOSITE_CAPABILITY: True,
                 "reply_metadata_v1": True,
+                # Stop interrupts the bound seat; only a direct primary has one.
+                **({"interrupt_v1": True} if self.env_config.direct_primary else {}),
             },
         })
         # Store owns composite lifecycle generations too. A projection must

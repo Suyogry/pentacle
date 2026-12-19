@@ -2428,3 +2428,63 @@ Wave 2p implementation review: ACCEPT WITH ADVISORIES, no blocker. All six were 
 5. The route URL must name its port, otherwise the daemon does not use it.
 6. Wording: the live check runs before the body is read and before each chunk. The
    first chunk check follows decoding.
+
+## Wave 2q: an offline seat in status and in the read-back
+
+Two follow-ups:
+- Wave 2o implementation review advisory 1: the seat check misses an offline host.
+- An earlier promise to the operator: warn during the read-back when the assistant
+  is not running.
+
+### Contract
+
+Q1. **Offline host.**
+- `assistantSeat` treats the bound seat as `running` only when its row has all of:
+  - status `open`;
+  - `pane_status` absent or `pane_alive`;
+  - no `presumed_dead_at`;
+  - `online` not `false`;
+  - `host_status` absent or `online`.
+- Otherwise the seat is `offline`.
+- The daemon's summary rows carry `online`, `pane_status` and `host_status`, but not
+  `presumed_dead_at` (server.py `_summary_snapshot_sessions`). So in production the
+  host and pane fields decide; `presumed_dead_at` stays for full-mode rows.
+
+Q2. **Read-back warning.**
+- This applies when `pentacle_request` or `pentacle_follow_up` creates or amends a
+  pending action (a `confirmation_needed` result).
+- The companion then reads the assistant's seat with a 1 s bound (the same check as
+  status, with the bound passed in).
+- If the seat is `offline` or `restoring`, the result gains `assistant_seat` set to
+  that state, and an instruction appended to the existing one: "The assistant is not
+  running right now (<state>). Say so in the read-back: the message may not reach it
+  until it is back, and you will report what happens."
+- The wording promises no delivery. Per docs/assistant.md, an input to a seat on an
+  unreachable remote host is not queued (spec review B1).
+- `running` and `unknown` (including a bound read that times out or fails) add
+  nothing.
+- A disconnected backend gives `unknown` at once, with no binding read and no wait
+  (advisory 1).
+- An amendment reuses the seat state read for the action it amends, so it does not
+  read the binding again (advisory 2).
+- The warning never changes whether or what is sent. Chat tools (`pentacle_*_chat`)
+  and decisions are unaffected.
+- The instructions tell the model to mention an offline or restoring assistant in the
+  read-back when the tool result says so.
+
+### Tests
+- Q1: a seat row with `online: false`, or `host_status: 'offline'` or `'degraded'`, is
+  `offline`. With `online: true` and `host_status: 'online'` it is `running`.
+- Q2:
+  - an offline or restoring seat adds the field and the instruction to a request
+    read-back;
+  - a running seat adds nothing;
+  - a binding read that hangs past 1 s adds nothing and returns within about 1 s;
+  - chat tools do not read the binding;
+  - a confirmed action sends exactly as before.
+
+Wave 2q spec review: Q1 accepted. Q2 rejected (B1: the wording promised that the
+message waits, which is false for a seat on an unreachable remote host). Revised
+above, and both advisories adopted (immediate unknown when disconnected, seat state
+reused on an amendment). Tests: the wording for each state; disconnected gives no read
+and no delay; an amendment does not re-read.

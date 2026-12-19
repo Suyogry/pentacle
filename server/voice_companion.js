@@ -79,6 +79,7 @@ const declined = text => { const p = plainWords(text); return DECLINE.test(p) &&
 const LEADING_YES = /^(?:yes|yeah|yep|sure|okay|ok|confirm|confirmed|correct|go ahead|do it|send it|please do|that'?s right)(?= |$)/;
 const CONTRAST = /\b(?:no|not|don't|never|cancel|wait|but|instead|except|change|rather|actually|only|later|tomorrow|tonight|today|after|before|also|too|plus|as well|hold on)\b|\d/;
 const leadingYes = text => { const p = plainWords(text); const m = p.match(LEADING_YES); return !!m && !CONTRAST.test(p.slice(m[0].length)); };
+const SEAT_WARNED = new Set(['pentacle_request', 'pentacle_follow_up']);
 const PROPOSING = new Set(['pentacle_request', 'pentacle_follow_up', 'pentacle_start_chat', 'pentacle_ask_chat', 'pentacle_tell_chat']);
 const NOTHING_TO_CONFIRM = { error: 'voice_nothing_to_confirm', sent: false,
   instruction: 'Nothing was waiting for this answer and nothing was sent. Ask the operator what they want to send, in their own words.' };
@@ -397,7 +398,11 @@ class VoiceCompanion {
   }
   runTool(r, turn, name, args) {
     if (this.now() - r.lastControl > 20000) throw new VoiceError('voice_control_lease_expired', 403);
-    if (ACTIONS.has(name)) return this.propose(r, turn, name, args);
+    if (ACTIONS.has(name)) {
+      const result = this.propose(r, turn, name, args);
+      // warnSeat acts only on a read-back of the pending action.
+      return SEAT_WARNED.has(name) ? this.warnSeat(r, result) : result;
+    }
     if (name === 'pentacle_confirm_action') return this.confirmAction(r, turn, args.action_id, args.adds_to_action);
     if (name === 'pentacle_chat_options') return this.chatOptions();
     if (name === 'pentacle_ask_chat') return this.askChat(r, turn, args);
@@ -493,6 +498,7 @@ class VoiceCompanion {
       return { ...BARE_ANSWER };
     }
     const action = { action_id: uuid(), kind: amend ? prior.kind : kind, args: amend && !ARG_KINDS.has(kind) ? prior.args : args,
+      ...(amend && prior.seat !== undefined ? { seat: prior.seat } : {}),
       words: amend ? prior.words + '\n[Correction] ' + turn.text : turn.text, group: r.groupSeq, expires: this.now() + ACTION_MS };
     r.pendingAction = action; r.lapsedAction = null;
     return { state: 'confirmation_needed', action_id: action.action_id, ...(amend ? { amended: true } : {}), sent: false,
@@ -866,14 +872,30 @@ class VoiceCompanion {
     });
   }
   // Wave 2o S1: the assistant by name and whether its bound seat runs.
-  async assistantSeat(sessions) {
+  // Wave 2q: a read-back for the assistant says when its seat is not running.
+  // The state is read once per action (an amendment reuses it), bounded at 1 s,
+  // and never changes what is sent.
+  async warnSeat(r, result) {
+    const action = r.pendingAction;
+    if (result?.state !== 'confirmation_needed' || !action || action.action_id !== result.action_id) return result;
+    if (action.seat === undefined) {
+      const sessions = this.chat.snapshot?.({ includeEvents: false })?.sessions || [];
+      action.seat = (await this.assistantSeat(sessions, { timeoutMs: 1000 })).seat;
+    }
+    if (action.seat !== 'offline' && action.seat !== 'restoring') return result;
+    return { ...result, assistant_seat: action.seat, instruction: result.instruction + ' The assistant is not running right now ('
+      + action.seat + '). Say so in the read-back: the message may not reach it until it is back, and you will report what happens.' };
+  }
+  async assistantSeat(sessions, { timeoutMs = 3000 } = {}) {
     const name = this.assistantName();
     const view = { name, stream_id: this.config.assistant, seat: 'unknown' };
+    // Wave 2q: the read-back path reaches this without agentStatus's check.
+    if (this.chat.connected !== true) return view;
     let binding;
     try {
       let timer;
-      binding = await Promise.race([this.chat.sendCommand({ type: 'assistant.binding' }, 'assistant.binding', { timeoutMs: 3000 }),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 3000); })]).finally(() => clearTimeout(timer));
+      binding = await Promise.race([this.chat.sendCommand({ type: 'assistant.binding' }, 'assistant.binding', { timeoutMs }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); })]).finally(() => clearTimeout(timer));
     } catch { return view; }
     if (!binding || typeof binding !== 'object') return view;
     const restore = binding.restore?.state ? String(binding.restore.state) : null;
@@ -883,7 +905,9 @@ class VoiceCompanion {
     view.seat_stream_id = clipped(seatId, 120);
     if (['pending', 'spawning', 'spawned', 'bound'].includes(restore)) return { ...view, seat: 'restoring' };
     const s = sessions.find(row => row.stream_id === seatId);
-    const alive = s && s.status === 'open' && (s.pane_status == null || s.pane_status === 'pane_alive') && !s.presumed_dead_at;
+    // Wave 2q: summary rows carry online and host_status, not presumed_dead_at.
+    const alive = s && s.status === 'open' && (s.pane_status == null || s.pane_status === 'pane_alive') && !s.presumed_dead_at
+      && s.online !== false && (s.host_status == null || s.host_status === 'online');
     return { ...view, seat: alive ? 'running' : 'offline' };
   }
   async agentStatus() {

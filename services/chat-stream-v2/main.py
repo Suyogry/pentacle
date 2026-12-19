@@ -1032,6 +1032,8 @@ async def run(args: argparse.Namespace) -> int:
     from capacity_retry import CapacityRetry
     capacity_retry = CapacityRetry(store, sessions, comms, hosts, outbound=outbound)
     uiverbs.capacity_retry = capacity_retry
+    # Stop on an assistant composite resolves through the server's own lookup.
+    uiverbs.assistant_composites = server._composites
     from queued_send_now import QueuedSendNow
     queued_send_now = QueuedSendNow(store, sessions, comms, tmux, owner=lifecycle.instance_id)
     uiverbs.queued_send_now = comms.queued_send_now = server.queued_send_now = queued_send_now

@@ -389,6 +389,18 @@ Supported identities are held by the daemon's qualified provider/version/executa
 
 Old cached queued-row controls still call generic interrupt, indistinguishable from Stop. Host urgency stripping protects stale new-message urgency only. The existing build-change icon prompts a click to reload; it neither auto-reloads nor blocks an old tab. A deployment requires its authorized operator-tab refresh/closure disposition before a live claim.
 
+`send.interrupt` may also name an assistant composite (for example the
+always-on assistant's thread). The composite has no pane, so the daemon reads
+its current binding and interrupts the bound seat. It uses the binding's
+generation, and every seat check below still applies. The reply keeps the
+composite's `host` and `session_name` and adds `seat_stream_id`.
+
+- Refusals, each sending no key: `assistant_seat_unbound`,
+  `assistant_binding_unavailable`, `assistant_seat_invalid`, and
+  `queued_send_now_unsupported` (for `queued_send_now` on a composite).
+- Composites advertise this with the capability `interrupt_v1`, only when a direct
+  primary is configured. Clients offer Stop on a composite only when it is present.
+
 `send.interrupt` names a session with `host` and `session_name`. For a configured
 remote host, updated web clients also send the selected open row's
 `expected_session_generation`. They capture it when the user requests Stop and

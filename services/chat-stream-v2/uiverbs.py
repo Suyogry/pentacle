@@ -206,8 +206,54 @@ class UIVerbs:
             async with runtime.maintenance_guard(row):yield
         except AccountError as exc:raise VerbError(str(exc),str(exc),**exc.context) from None
 
+    def _composite_owning(self, host: str, name: str) -> Any:
+        lookup = getattr(self, "assistant_composites", None)
+        if not callable(lookup) or not host or not name:
+            return None
+        for composite in (lookup() or {}).values():
+            if composite is not None and getattr(composite, "enabled", False) and composite.is_stream(f"{host}:{name}"):
+                return composite
+        return None
+
+    async def _send_composite_interrupt(self, composite: Any, msg: dict[str, Any]) -> dict[str, Any]:
+        """Stop on an assistant composite interrupts its currently bound seat.
+
+        The composite has no pane. Its binding names the seat and generation,
+        and the ordinary path then applies every seat check (capacity hold,
+        stale generation, pane identity, maintenance guard).
+        """
+        rid = msg.get("request_id")
+        host = str(msg.get("host") or "").strip(); name = str(msg.get("session_name") or "").strip()
+
+        def error(code: str) -> dict[str, Any]:
+            return {"type": "send.interrupt.error", "request_id": rid, "error_code": code, "error": code}
+
+        if msg.get("queued_send_now") is not None:
+            raise VerbError("queued_send_now_unsupported", "A composite has no provider queue rows")
+        try:
+            binding = await composite.binding()
+        except Exception:  # noqa: BLE001 - any read failure refuses without a key
+            return error("assistant_binding_unavailable")
+        seat = str((binding or {}).get("stream_id") or "").strip()
+        generation = str((binding or {}).get("generation") or "").strip()
+        if not seat or not generation:
+            return error("assistant_seat_unbound")
+        seat_host, separator, seat_name = seat.partition(":")
+        if not separator or not seat_host or not seat_name or self._composite_owning(seat_host, seat_name) is not None:
+            return error("assistant_seat_invalid")
+        result = await self.send_interrupt({**msg, "host": seat_host, "session_name": seat_name,
+                                            "expected_session_generation": generation})
+        if isinstance(result, dict) and result.get("type") == "send.interrupt.ok":
+            result = {**result, "host": host, "session_name": name, "seat_stream_id": seat}
+        return result
+
     async def send_interrupt(self, msg: dict[str, Any]) -> dict[str, Any]:
         host=str(msg.get("host") or "").strip();name=str(msg.get("session_name") or "").strip()
+        # Resolve an assistant composite to its bound seat before any guard,
+        # queue or capacity policy sees the composite's own name.
+        composite = self._composite_owning(host, name)
+        if composite is not None:
+            return await self._send_composite_interrupt(composite, msg)
         # Refuse ingress before queue/capacity policy changes, then recheck at
         # the physical key boundary after any remote identity preparation.
         if host and name:
